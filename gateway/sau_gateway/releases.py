@@ -134,6 +134,7 @@ def evidence(db, batch, release, body):
         WHERE worker.session_id=%s AND worker.session_id IS DISTINCT FROM %s AND worker.session_id<>probe.session_id
         AND worker.first_seen_at>=%s AND probe.first_seen_at>=%s AND o.created_at>=%s
         AND worker.last_contact_at>clock_timestamp()-make_interval(secs=>%s)
+        AND worker.client_id=%s AND probe.client_id=worker.client_id
         AND worker.report->>'mode'='worker' AND probe.report->>'mode'='self-check'
         AND worker.report->'installation'=%s AND probe.report->'installation'=%s
         AND worker.report->>'release'=%s AND worker.report->>'cliRelease'=%s
@@ -151,7 +152,7 @@ def evidence(db, batch, release, body):
         AND o.task->>'action'='check' AND o.state='succeeded'
         AND o.receipt @> '{"platformLogin":"valid","cliInvoked":true,"profileVisible":true,"cloudConnected":true,"exitCode":0}'
         """, (body.checkWorkflowId, body.sessionId, batch["prior_session"], batch["created_at"],
-        batch["switched_at"], batch["switched_at"], online_seconds(), Jsonb(expected), Jsonb(expected),
+        batch["switched_at"], batch["switched_at"], online_seconds(), body.machineId, Jsonb(expected), Jsonb(expected),
         release["version"], release["version"], release["version"], release["version"],
         release["contract_version"], release["contract_version"], batch["machine_id"])).fetchone()
 
@@ -202,8 +203,8 @@ def details(db, release_id):
     return release
 
 
-def register(app, store, desktop, internal):
-    @app.put("/internal/releases/packages/{digest}", dependencies=internal)
+def register(desktop, internal, store):
+    @internal.put("/internal/releases/packages/{digest}")
     async def upload(digest: Digest, request: Request):
         # A broken stream or digest mismatch rolls back the whole package. A retry
         # can send the same bytes concurrently without exposing a partial download.
@@ -235,7 +236,7 @@ def register(app, store, desktop, internal):
                 await db.execute("UPDATE desktop_package SET size_bytes=%s WHERE sha256=%s", (size, digest))
         return {"sha256": digest, "bytes": size}
 
-    @app.get("/session/release/packages/{digest}", dependencies=desktop)
+    @desktop.get("/session/release/packages/{digest}")
     def download(digest: Digest):
         with store.connect() as db:
             row = db.execute("""SELECT size_bytes FROM desktop_package WHERE sha256=%s
@@ -253,7 +254,7 @@ def register(app, store, desktop, internal):
 
         return StreamingResponse(chunks(), media_type="application/zip", headers={"Content-Length": str(row["size_bytes"])})
 
-    @app.post("/internal/releases", dependencies=internal)
+    @internal.post("/internal/releases")
     def create(release: NewRelease):
         with store.connect() as db:
             current_lock(db)
@@ -280,15 +281,17 @@ def register(app, store, desktop, internal):
             expire(db)
             return details(db, release_id)
 
-    @app.get("/internal/releases/{release_id}", dependencies=internal)
+    @internal.get("/internal/releases/{release_id}")
     def status(release_id: UUID):
         with store.connect() as db:
             current_lock(db)
             expire(db)
             return details(db, release_id)
 
-    @app.post("/session/release/discover", dependencies=desktop)
-    def discover(body: Discovery):
+    @desktop.post("/session/release/discover")
+    def discover(body: Discovery, request: Request):
+        if body.machineId != request.state.client_id:
+            raise HTTPException(403, "Installation belongs to another client")
         with store.connect() as db:
             current_lock(db)
             expire(db)
@@ -296,10 +299,10 @@ def register(app, store, desktop, internal):
             # reporting the same installation as the source of occupancy information.
             session_id = None
             if body.sessionId:
-                session = db.execute("""SELECT session_id FROM desktop_session WHERE session_id=%s
+                session = db.execute("""SELECT session_id FROM desktop_session WHERE session_id=%s AND client_id=%s
                     AND report->>'mode'='worker' AND report->'installation' @> %s
                     AND last_contact_at>clock_timestamp()-make_interval(secs=>%s)""",
-                    (body.sessionId, Jsonb({"machineId": str(body.machineId), "target": body.target,
+                    (body.sessionId, body.machineId, Jsonb({"machineId": str(body.machineId), "target": body.target,
                      "revision": body.revision, "sha256": body.sha256}), online_seconds())).fetchone()
                 session_id = session["session_id"] if session else None
             observe(db, body.machineId, body.target, body.revision, body.sha256, session_id)
@@ -329,8 +332,10 @@ def register(app, store, desktop, internal):
                 response["assignment"] = {**package(release, batch["target"]), "batchId": batch["batch_id"]}
             return response
 
-    @app.post("/session/release/progress", dependencies=desktop)
-    def progress(body: Progress):
+    @desktop.post("/session/release/progress")
+    def progress(body: Progress, request: Request):
+        if body.machineId != request.state.client_id:
+            raise HTTPException(403, "Installation belongs to another client")
         with store.connect() as db:
             current_lock(db)
             expire(db)

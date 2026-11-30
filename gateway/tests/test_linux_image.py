@@ -1,13 +1,9 @@
 """Verify the released Linux entrypoint over HTTP and a loopback TLS terminator."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 import os
 import socket
-import ssl
 import subprocess
-from threading import Thread
 import time
 from uuid import uuid4
 
@@ -17,47 +13,11 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
-
-@contextmanager
-def tls_ingress(port, tmp):
-    cert, key = tmp / 'loopback.crt', tmp / 'loopback.key'
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
-                    '-keyout', key, '-out', cert], check=True, capture_output=True)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            connection = HTTPConnection('127.0.0.1', port, timeout=8)
-            try:
-                body = self.rfile.read(int(self.headers['Content-Length']))
-                connection.request('POST', self.path, body, dict(self.headers))
-                response = connection.getresponse()
-                self.send_response(response.status)
-                self.end_headers()
-                self.wfile.write(response.read())
-            finally:
-                connection.close()
-
-        def log_message(self, *args):
-            pass
-
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with httpx.Client(base_url=f'https://127.0.0.1:{server.server_port}',
-                              verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
-                yield client
-        finally:
-            server.shutdown()
-            thread.join()
+from gateway_fixture import desktop_auth, tls_ingress, write_registry
 
 
 @pytest.fixture
-def image_fixture():
+def image_fixture(tmp_path):
     image = os.environ.get('GATEWAY_TEST_IMAGE')
     if not image:
         pytest.skip('set GATEWAY_TEST_IMAGE to run the built-image test')
@@ -68,13 +28,13 @@ def image_fixture():
     docker_host = os.environ.get('GATEWAY_TEST_PG_HOST', 'host.docker.internal')
     docker_port = os.environ.get('GATEWAY_TEST_PG_PORT', conninfo_to_dict(admin).get('port', '5432'))
     dsn = make_conninfo(host=docker_host, port=docker_port, dbname=owner, user=owner, password=password)
-    env = dict(os.environ, GATEWAY_DATABASE_URL=dsn, GATEWAY_DESKTOP_TOKEN='desktop-fixture',
-               GATEWAY_INTERNAL_TOKEN='internal-fixture')
+    registry = write_registry(tmp_path / 'clients.json')
+    env = dict(os.environ, GATEWAY_DATABASE_URL=dsn)
 
     def docker(*args, check=True):
         return subprocess.run(['docker', *args], env=env, capture_output=True, text=True, check=check).stdout.strip()
 
-    args = ['-e', 'GATEWAY_DATABASE_URL', '-e', 'GATEWAY_DESKTOP_TOKEN', '-e', 'GATEWAY_INTERNAL_TOKEN']
+    args = ['-e', 'GATEWAY_DATABASE_URL', '-v', f'{registry}:/etc/gateway-auth/clients.json:ro']
     if os.environ.get('GATEWAY_TEST_IMAGE_REDIS_URL'):
         env.update(GATEWAY_REDIS_URL=os.environ['GATEWAY_TEST_IMAGE_REDIS_URL'],
                    GATEWAY_REDIS_CHANNEL='test:publish-task-gateway-web-api:' + container)
@@ -86,7 +46,7 @@ def image_fixture():
             assert docker('image', 'inspect', '-f', '{{.Os}}/{{.Architecture}}', image) == 'linux/amd64'
             for _ in range(2):
                 docker('run', '--rm', *args, image, 'migrate')
-            docker('run', '-d', '--name', container, '-p', '127.0.0.1::8080', *args, image)
+            docker('run', '-d', '--name', container, '-p', '127.0.0.1::8080', '-p', '127.0.0.1::8081', *args, image)
             yield docker, container
         finally:
             docker('rm', '-f', container, check=False)
@@ -111,8 +71,7 @@ def ready_client(docker, name):
 
 def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
     docker, name = image_fixture
-    desktop = {'Authorization': 'Bearer desktop-fixture'}
-    internal = {'Authorization': 'Bearer internal-fixture'}
+    desktop = desktop_auth()
     session = str(uuid4())
     report = {'sessionId': session, 'mode': 'self-check', 'release': '0.1.0', 'contractVersion': 1,
               'capacity': 1, 'freeSlots': 1, 'capabilities': [], 'providers': []}
@@ -121,28 +80,30 @@ def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
     receipt = {'cloudConnected': True, 'profileVisible': False, 'cliInvoked': False,
                'platformLogin': 'unknown', 'exitCode': None}
     port, client = ready_client(docker, name)
-    with closing(client), tls_ingress(port, tmp_path) as tls:
-        tls.post('/session', json=report, headers=desktop).raise_for_status()
+    internal_port = int(docker('port', name, '8081/tcp').rsplit(':', 1)[1])
+    with closing(client), tls_ingress(port, tmp_path) as (tls, _), httpx.Client(
+            base_url=f'http://127.0.0.1:{internal_port}', trust_env=False) as internal:
+        tls.post('/session', json=report, auth=desktop).raise_for_status()
         start = time.monotonic()
-        assert tls.post('/publish-task/claim', json=claim, headers=desktop).json() == {'task': None}
+        assert tls.post('/publish-task/claim', json=claim, auth=desktop).json() == {'task': None}
         assert time.monotonic() - start >= 0.9
-        payload = httpx.Request('POST', '/', json={**claim, 'waitSeconds': 30}).content
+        request = client.build_request('POST', '/publish-task/claim', json={**claim, 'waitSeconds': 30})
+        signed = next(desktop.sync_auth_flow(request))
+        lines = [b'POST /publish-task/claim HTTP/1.1', *(k + b': ' + v for k, v in signed.headers.raw), b'', signed.content]
         with socket.create_connection(('127.0.0.1', port)) as abandoned:
-            abandoned.sendall(b'POST /publish-task/claim HTTP/1.1\r\nHost: localhost\r\n'
-                              b'Authorization: Bearer desktop-fixture\r\nContent-Type: application/json\r\n'
-                              + f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)
+            abandoned.sendall(b'\r\n'.join(lines))
             time.sleep(0.3)
         time.sleep(1)
-        record = tls.post(f'/session/{session}/self-check', json=target, headers=desktop).json()
+        record = tls.post(f'/session/{session}/self-check', json=target, auth=desktop).json()
         lookup = '/internal/occurrences/' + record['workflowId']
         time.sleep(1)
-        assert client.get(lookup, headers=internal).json()['state'] == 'pending'
-        assert tls.post('/publish-task/claim', json=claim, headers=desktop).json()['task']['workflowId'] == record['workflowId']
+        assert internal.get(lookup).json()['state'] == 'pending'
+        assert tls.post('/publish-task/claim', json=claim, auth=desktop).json()['task']['workflowId'] == record['workflowId']
         result = {'sessionId': session, 'workflowId': record['workflowId'], 'receipt': receipt}
-        stored = tls.post('/publish-task/result', json=result, headers=desktop).json()
+        stored = tls.post('/publish-task/result', json=result, auth=desktop).json()
         assert stored['receipt'] == receipt
         with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = pool.submit(client.post, '/publish-task/claim', json={**claim, 'waitSeconds': 30}, headers=desktop)
+            pending = pool.submit(client.post, '/publish-task/claim', json={**claim, 'waitSeconds': 30}, auth=desktop)
             time.sleep(0.5)
             stop = pool.submit(docker, 'stop', '--time', '10', name)
             assert pending.result(timeout=5).json() == {'task': None}
@@ -151,4 +112,5 @@ def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
         docker('start', name)
         _, restarted = ready_client(docker, name)
         with closing(restarted):
-            assert restarted.get(lookup, headers=internal).json() == stored
+            assert restarted.get(lookup).status_code == 404
+            assert internal.get(lookup).json() == stored

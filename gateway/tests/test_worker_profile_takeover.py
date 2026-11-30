@@ -13,9 +13,9 @@ import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
-from test_desktop_publish import live_gateway
+from gateway_fixture import MACHINES, credentials, live_gateway
 from test_profile_leases import enqueue_video
-from test_publish_api import DESKTOP, INTERNAL, postiz
+from test_publish_api import postiz
 
 
 @contextmanager
@@ -123,7 +123,7 @@ class MobileNetwork(httpx.AsyncHTTPTransport):
 
     async def handle_async_request(self, request):
         # FBR dev publishes only these two path prefixes for desktop traffic.
-        if (request.headers.get("Authorization") == DESKTOP["Authorization"]
+        if ("x-hmac" in request.headers
                 and request.url.path.split("/")[1] not in ("session", "publish-task")):
             return httpx.Response(404, request=request)
         if self.offline and request.url.path == '/publish-task/profile-lease/renew':
@@ -140,15 +140,15 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
     monkeypatch.setenv('GATEWAY_PROFILE_RENEW_SECONDS', '1')
     monkeypatch.setenv('GATEWAY_PROFILE_LEASE_SECONDS', '8')
     script = paired_cli(tmp_path)
-    with provider_api(refuse) as (provider, opened), live_gateway() as url, httpx.Client(
-        base_url=url, headers=INTERNAL, trust_env=False, timeout=30
-    ) as api:
+    with provider_api(refuse) as (provider, opened), live_gateway() as api:
         network = MobileNetwork()
         async with httpx.AsyncClient(transport=network) as client_a, httpx.AsyncClient(trust_env=False) as client_b:
-            settings = Settings.from_env({'SAU_GATEWAY_URL': url, 'SAU_DESKTOP_TOKEN': 'fixture-desktop',
-                                          'BITBROWSER_API_KEY': 'fixture', 'BITBROWSER_API_BASE': provider})
-            a = Worker(replace(settings, cli=(sys.executable, str(script), 'A')), client_a)
-            b = Worker(replace(settings, cli=(sys.executable, str(script), 'B')), client_b)
+            settings = {'SAU_GATEWAY_URL': str(api.public.base_url), 'BITBROWSER_API_KEY': 'fixture',
+                        'BITBROWSER_API_BASE': provider}
+            a = Worker(replace(Settings.from_env({**settings, **credentials(MACHINES[0])}),
+                               cli=(sys.executable, str(script), 'A')), client_a)
+            b = Worker(replace(Settings.from_env({**settings, **credentials(MACHINES[1])}),
+                               cli=(sys.executable, str(script), 'B')), client_b)
             await asyncio.gather(a.report(), b.report())
             earliest = (datetime.now(timezone.utc) + timedelta(seconds=12)).strftime('%Y-%m-%dT%H:%M:%SZ')
             original = await asyncio.to_thread(enqueue_video, api, 'merchant-A', earliest=earliest)
@@ -177,7 +177,7 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
                 late = {k: first[k] for k in ('sessionId', 'workflowId', 'leaseGrantId')}
                 for method in ('renew', 'complete', 'release'):
                     event = {**late, 'windowClosed': True} if method == 'release' else late
-                    stale = await asyncio.to_thread(api.post, '/publish-task/profile-lease/' + method, json=event, headers=DESKTOP)
+                    stale = await asyncio.to_thread(api.public.post, '/publish-task/profile-lease/' + method, json=event)
                     assert stale.status_code == 409
                 (tmp_path / 'A.finish').touch()
                 old_result = await job_a

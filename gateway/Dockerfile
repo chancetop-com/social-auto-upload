@@ -9,7 +9,7 @@ FROM base
 COPY --from=build /opt/gateway /opt/gateway
 ENV PATH="/opt/gateway/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 65532:65532
-EXPOSE 8080
+EXPOSE 8080 8081
 ENTRYPOINT ["publish-task-gateway-web-api"]
 CMD ["serve"]
 ARG SOURCE_REVISION

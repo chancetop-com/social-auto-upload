@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 
 from . import __version__
+from .auth import GatewayAuth
 from .children import Children
 from .state import read, write
 from .rollout import installation, progress_body
@@ -43,7 +44,7 @@ def endpoint(value, *, local=False):
 @dataclass
 class Settings:
     gateway: str
-    token: str = field(repr=False)
+    auth: GatewayAuth
     cli: tuple[str, ...]
     capacity: int
     providers: dict[str, tuple[str, str]] = field(repr=False)
@@ -51,9 +52,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, env):
-        token = env.get("SAU_DESKTOP_TOKEN", "").strip()
-        if not token:
-            raise ValueError("SAU_DESKTOP_TOKEN is required")
+        auth = GatewayAuth.from_env(env)
         cli_path = env.get("SAU_CLI_PATH")
         python = env.get("SAU_CLI_PYTHON", sys.executable)
         cli = (cli_path,) if cli_path else (python, "-I", "-X", "utf8", "-m", "sau_cli")
@@ -73,7 +72,7 @@ class Settings:
             providers[name] = (base, env.get(name.upper() + "_API_KEY", ""))
         aliases = tuple(dict.fromkeys(alias.strip() for alias in env.get("SAU_DEV_CHROME_ALIASES", "").split(",")
                                      if alias.strip()))
-        return cls(endpoint(env.get("SAU_GATEWAY_URL", DEFAULT_GATEWAY)), token, cli, capacity, providers, aliases)
+        return cls(endpoint(env.get("SAU_GATEWAY_URL", DEFAULT_GATEWAY)), auth, cli, capacity, providers, aliases)
 
 
 class Worker:
@@ -89,7 +88,7 @@ class Worker:
         self.report_lock = asyncio.Lock()
         root = os.environ.get("SAU_INSTALL_ROOT")
         self.state = Path(root) / "state" if root else None
-        self.installation = installation(Path(root)) if self.state else None
+        self.installation = installation(Path(root), settings.auth.client_id) if self.state else None
         self.generation = os.environ.get("SAU_WORKER_GENERATION")
         self.children = Children(self.state) if self.state else None
 
@@ -142,7 +141,7 @@ class Worker:
 
     async def post(self, path, body):
         response = await self.client.post(self.settings.gateway + path, json=body,
-                                          headers={"Authorization": "Bearer " + self.settings.token}, timeout=40)
+                                          auth=self.settings.auth, follow_redirects=False, timeout=40)
         response.raise_for_status()
         self.connected = True
         try:
@@ -154,13 +153,13 @@ class Worker:
         return body
 
     def command(self, args, provider=None, timeout=120, on_processing=None):
-        env = os.environ.copy()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GATEWAY_")}
         env.pop("SAU_WINDOW_CLOSED_FILE", None)
         if provider == "local-chrome" and (marker := local_close_marker.get()):
             env["SAU_WINDOW_CLOSED_FILE"] = str(marker)
         env["PYTHONIOENCODING"] = "utf-8"
-        for key in ("MLX_API_TOKEN", "SAU_DESKTOP_TOKEN", "GATEWAY_DESKTOP_TOKEN", "GATEWAY_INTERNAL_TOKEN",
-                    "GATEWAY_DATABASE_URL", "ADSPOWER_API_KEY", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "BITBROWSER_API_BASE"):
+        for key in ("MLX_API_TOKEN", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET", "SAU_DESKTOP_TOKEN",
+                    "ADSPOWER_API_KEY", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "BITBROWSER_API_BASE"):
             env.pop(key, None)
         if provider and provider != "local-chrome":
             base, key = self.settings.providers[provider]
@@ -372,7 +371,7 @@ class Worker:
         if self.installation.get("batchId") != batch["batchId"]:
             return True
         response = await self.post("/session/release/progress", progress_body(
-            self.state.parent, batch, "switched", sessionId=self.session_id))
+            self.state.parent, batch, "switched", client_id=self.settings.auth.client_id, sessionId=self.session_id))
         receipt = read(self.state / "release-check-result.json")
         if not response["active"] or (
             receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id

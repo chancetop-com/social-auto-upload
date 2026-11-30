@@ -1,40 +1,15 @@
 """Run the worker entry point against a live Gateway and a controlled private CLI."""
-from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
-import threading
 import time
 import venv
 
-import httpx
-import uvicorn
-
-from sau_gateway.app import create_app
-from test_publish_api import INTERNAL, postiz, video
-
-
-@contextmanager
-def live_gateway():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 5
-            while not server.started:
-                assert thread.is_alive() and time.monotonic() < deadline
-                time.sleep(.01)
-            yield "http://127.0.0.1:" + str(listener.getsockname()[1])
-        finally:
-            server.should_exit = True
-            thread.join(timeout=5)
-            assert not thread.is_alive()
+from gateway_fixture import credentials, live_gateway
+from test_publish_api import postiz, video
 
 
 def test_worker_run_prepares_then_publishes_the_edited_occurrence_once(postiz, gateway_env, tmp_path):
@@ -56,11 +31,12 @@ def test_worker_run_prepares_then_publishes_the_edited_occurrence_once(postiz, g
         encoding="utf-8")
     task = video("temporal-repeating-414")
     postiz[1]["task"] = {**task, "caption": "edited before start", "earliestPublishAt": "2026-11-28T01:00:00Z"}
-    with live_gateway() as url, httpx.Client(base_url=url, headers=INTERNAL, trust_env=False) as api:
+    with live_gateway() as gateway:
+        api = gateway.internal
         assert api.post("/internal/occurrences", json=task).json()["state"] == "pending"
         env = {key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ}
-        env.update({"HOME": str(tmp_path), "SAU_CLI_PYTHON": str(python), "SAU_DESKTOP_TOKEN": "fixture-desktop",
-                    "SAU_DEV_CHROME_ALIASES": "operator-selected,operator-approved", "SAU_GATEWAY_URL": url})
+        env.update({"HOME": str(tmp_path), "SAU_CLI_PYTHON": str(python), **credentials(),
+                    "SAU_DEV_CHROME_ALIASES": "operator-selected,operator-approved", "SAU_GATEWAY_URL": str(gateway.public.base_url)})
         worker = subprocess.Popen([sys.executable, "-m", "sau_worker", "run"], env=env,
                                   cwd=Path(__file__).resolve().parents[2] / "cli-service")
         try:

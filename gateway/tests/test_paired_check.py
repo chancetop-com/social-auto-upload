@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import ssl
 import subprocess
 import sys
 import time
@@ -11,6 +10,8 @@ import venv
 
 import httpx
 import pytest
+
+from gateway_fixture import credentials, tls_ingress
 
 if sys.platform == "win32" or os.environ.get("SAU_TEST_PAIRED_CHECK") != "1":
     pytest.skip("set SAU_TEST_PAIRED_CHECK=1 to run the installed desktop/browser fixture", allow_module_level=True)
@@ -55,34 +56,31 @@ def installed_services(tmp_path_factory, installations):
 @pytest.fixture
 def installed_gateway(gateway_env, installed_services, tmp_path):
     _, python = installed_services
-    cert, key = tmp_path / "fixture.pem", tmp_path / "fixture-key.pem"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-keyout", key, "-out", cert], check=True, capture_output=True)
-    env = {k: os.environ[k] for k in ("PATH", "GATEWAY_INTERNAL_TOKEN", "GATEWAY_DESKTOP_TOKEN", "GATEWAY_DATABASE_URL")}
-    subprocess.run([python.parent / "publish-task-gateway-web-api", "migrate"], env=env, cwd=tmp_path, check=True)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        url = "https://127.0.0.1:" + str(sock.getsockname()[1])
-        proc = subprocess.Popen([python, "-I", "-m", "uvicorn", "sau_gateway.app:create_app", "--factory",
-                                 "--fd", str(sock.fileno()), "--ssl-keyfile", key, "--ssl-certfile", cert],
-                                env=env, cwd=tmp_path, pass_fds=(sock.fileno(),))
-        try:
-            with httpx.Client(base_url=url, verify=ssl.create_default_context(cafile=cert), trust_env=False,
-                              headers={"Authorization": "Bearer fixture-internal"}) as client:
-                deadline = time.monotonic() + 10
-                while True:
-                    try:
-                        if client.get("/health-check").json()["status"] == "ready":
-                            break
-                    except httpx.TransportError:
-                        pass
-                    assert proc.poll() is None and time.monotonic() < deadline
-                    time.sleep(0.05)
-                yield url, cert, client
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+    env = {k: os.environ[k] for k in ("PATH", "GATEWAY_CLIENTS_FILE", "GATEWAY_DATABASE_URL")}
+    gateway_cli = python.parent / "publish-task-gateway-web-api"
+    subprocess.run([gateway_cli, "migrate"], env=env, cwd=tmp_path, check=True)
+    with socket.socket() as public_sock, socket.socket() as internal_sock:
+        public_sock.bind(("127.0.0.1", 0))
+        internal_sock.bind(("127.0.0.1", 0))
+        public_port, internal_port = public_sock.getsockname()[1], internal_sock.getsockname()[1]
+    proc = subprocess.Popen([gateway_cli, "serve", "--host", "127.0.0.1", "--port", str(public_port),
+                             "--internal-port", str(internal_port)], env=env, cwd=tmp_path)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{internal_port}", trust_env=False) as internal:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    if httpx.get(f"http://127.0.0.1:{public_port}/health-check", trust_env=False).is_success:
+                        break
+                except httpx.TransportError:
+                    pass
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            with tls_ingress(public_port, tmp_path) as (public, cert):
+                yield str(public.base_url), cert, internal
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
 
 
 @pytest.mark.parametrize(("outcome", "state", "login"), [
@@ -98,7 +96,7 @@ def test_installed_self_check_reports_only_offline_login_evidence(
     harness.api.queue("/browser/list", status=503 if outcome == "offline" else 200, payload={"success": True, "data": {"list": [{"id": WINDOW_ID, "name": "Shop"}]}})
     env = {"PATH": os.environ["PATH"], "HOME": str(harness.profile.home), "OFFLINE_OS_PROFILE": str(harness.profile.home),
            "SAU_HOME": str(tmp_path / "private CLI data"), "SAU_GATEWAY_URL": url, "SAU_GATEWAY_CA_FILE": str(cert),
-           "SAU_DESKTOP_TOKEN": "fixture-desktop", "BITBROWSER_API_BASE": f"http://127.0.0.1:{harness.api_port}",
+           **credentials(), "BITBROWSER_API_BASE": f"http://127.0.0.1:{harness.api_port}",
            "BITBROWSER_API_KEY": KEY}
     result = subprocess.run([worker, "check", "--provider", "bitbrowser", "--platform", platform, "--profile-id", profile_id],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45)

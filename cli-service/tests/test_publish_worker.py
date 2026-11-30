@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
+from gateway_credentials import CLIENT_ENV, assert_signed_post
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ if sys.argv[1:3] == ["media", "predownload"] and "--wait" in sys.argv:
     sys.exit(0)
 with (root / "calls").open("a", encoding="utf-8") as output:
     print(json.dumps({"argv": sys.argv[1:], "credentials": sorted(k for k in os.environ
-          if k in ("BITBROWSER_API_KEY", "ADSPOWER_API_KEY", "MLX_API_TOKEN", "SAU_DESKTOP_TOKEN"))}), file=output)
+          if k in ("BITBROWSER_API_KEY", "ADSPOWER_API_KEY", "MLX_API_TOKEN", "SAU_CLIENT_SECRET", "SAU_CLIENT_ID"))}), file=output)
 result = json.loads((root / "controlled-result").read_text(encoding="utf-8"))
 for line in result["stdout"].splitlines():
     if line.startswith("FIXTURE_EVENT "):
@@ -70,7 +71,7 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
             assert request.url.path == "/browser/list"
             return httpx.Response(200, json={"success": True, "data": {
                 "list": [{"id": "operator-selected", "name": "test"}]}})
-        assert request.headers["Authorization"] == "Bearer fixture"
+        assert_signed_post(request)
         path = request.url.path
         if path == "/session":
             reports.append(body)
@@ -90,7 +91,7 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
             (root / "progress-seen").touch()
         return httpx.Response(200, json={})
 
-    config = Settings.from_env({"SAU_DESKTOP_TOKEN": "fixture", "SAU_GATEWAY_URL": "https://gateway.test",
+    config = Settings.from_env({**CLIENT_ENV, "SAU_GATEWAY_URL": "https://gateway.test",
                                 "BITBROWSER_API_KEY": "fixture-local",
                                 "SAU_DEV_CHROME_ALIASES": aliases})
     config = replace(config, cli=(sys.executable, str(script)))
@@ -109,7 +110,7 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
 
 @pytest.mark.asyncio
 async def test_desktop_uses_one_fresh_authorization_and_complete_argv(child, monkeypatch):
-    for variable in ("MLX_API_TOKEN", "SAU_DESKTOP_TOKEN", "ADSPOWER_API_KEY", "BITBROWSER_API_KEY"):
+    for variable in ("MLX_API_TOKEN", "SAU_CLIENT_SECRET", "SAU_CLIENT_ID", "ADSPOWER_API_KEY", "BITBROWSER_API_KEY"):
         monkeypatch.setenv(variable, "fixture-must-stay-out-of-child")
     reports, starts, receipts, calls = await desktop(child)
     assert {"platform": "tiktok", "action": "upload-video"} in reports[0]["capabilities"]
@@ -308,7 +309,7 @@ async def test_optional_preparation_runs_only_media_enqueue(child):
         assert request.url.path == "/session"
         return httpx.Response(200, json={})
 
-    settings = replace(Settings.from_env({"SAU_DESKTOP_TOKEN": "fixture", "SAU_DEV_CHROME_ALIASES": "alias"}),
+    settings = replace(Settings.from_env({**CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "alias"}),
                        cli=(sys.executable, str(child)))
     root = child.parent
     (root / "controlled-result").write_text(json.dumps({"code": 0, "stdout": "accepted", "stderr": ""}))

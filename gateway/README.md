@@ -4,11 +4,13 @@ Build the Gateway from this directory and the desktop service from `cli-service/
 
 ## Start the services
 
-Set `GATEWAY_DATABASE_URL` to the Gateway account’s PostgreSQL database. Set separate `GATEWAY_DESKTOP_TOKEN` and `GATEWAY_INTERNAL_TOKEN` values in the service environment. Set `POSTIZ_INTERNAL_URL` to the internal Postiz API base, including its API prefix, for example `http://postiz-backend:3000/api`. Postiz must accept the same internal bearer token on its authorize-start route. Run `publish-task-gateway-web-api migrate` with that database account, then `publish-task-gateway-web-api serve`. The default listener is port 8080. Terminate HTTPS at the ingress and expose only the desktop routes listed below. The readiness probe `GET /health-check` reads the migrated database and returns `{"status":"ready"}`.
+Set `GATEWAY_DATABASE_URL` to the Gateway account’s PostgreSQL database and `POSTIZ_INTERNAL_URL` to the private callback base, such as `http://postiz:3001/api`. The dev Deployment provisions the dedicated database and applies migrations before the Gateway starts. For an already provisioned standalone database, run `publish-task-gateway-web-api migrate`, then `publish-task-gateway-web-api serve`. The public listener on port 8080 serves desktop requests and the private listener on 8081 serves Postiz and release operators. Restrict the private port to authorized workloads and operator port-forwards. Both listeners support `GET /health-check`, which checks the client registry and the migrated database.
+
+Mount the client registry at `/etc/gateway-auth/clients.json` or set `GATEWAY_CLIENTS_FILE`. It contains a JSON object keyed by the canonical installation UUID. Each entry has the matching `id`, a standard Base64-encoded random `secret_key`, a descriptive `platform` and a boolean `active`. The registry is read on each signed request. To revoke a machine, set its entry to `active: false`. An empty registry or an absent optional Secret permits service startup before the first enrollment. Signed routes require an active entry.
 
 Set `GATEWAY_REDIS_URL` and `GATEWAY_REDIS_CHANNEL` on the Gateway. Use the service’s assigned Redis database and an environment-specific channel, for example `dev:publish-task-gateway-web-api:publish-task`. Redis channels span logical databases. After a commit the Gateway wakes long polls. Reconnection triggers a new database check. During Redis outages the Gateway also checks every `GATEWAY_RECHECK_SECONDS` (default 5, maximum 30) while a poll is open.
 
-Set `SAU_DESKTOP_TOKEN` on the desktop to the Gateway’s desktop token. `SAU_GATEWAY_URL` defaults to `https://publish-task-gateway-web-api.connexup-dev.net`. For local verification, set an explicit loopback URL. A private HTTPS fixture CA can be supplied via `SAU_GATEWAY_CA_FILE`. The worker’s default CLI argument vector starts with its absolute interpreter and `-I -X utf8 -m sau_cli`. Alternatively, pin `SAU_CLI_PYTHON` to a private absolute interpreter or `SAU_CLI_PATH` to its installed absolute `sau` entry. Paths containing spaces are supported. Set `SAU_HOME` for writable CLI data. `sau --version` must report the worker package version for it to advertise capabilities.
+Set `SAU_CLIENT_ID` and `SAU_CLIENT_SECRET` on each desktop to its enrolled installation UUID and Base64 signing key. `SAU_GATEWAY_URL` defaults to `https://publish-task-gateway-web-api.connexup-dev.net`. For local verification, set an explicit loopback URL. A private HTTPS fixture CA can be supplied via `SAU_GATEWAY_CA_FILE`. The worker’s default CLI argument vector starts with its absolute interpreter and `-I -X utf8 -m sau_cli`. Alternatively, pin `SAU_CLI_PYTHON` to a private absolute interpreter or `SAU_CLI_PATH` to its installed absolute `sau` entry. Paths containing spaces are supported. Set `SAU_HOME` for writable CLI data. `sau --version` must report the worker package version for it to advertise capabilities.
 
 The worker discovers providers with a configured `BITBROWSER_API_KEY` or `ADSPOWER_API_KEY`. Set `SAU_PROVIDERS=bitbrowser,adspower` to choose providers explicitly. Use `BITBROWSER_API_BASE` and `ADSPOWER_API_BASE` for local port overrides. Enumeration starts at page 0 for BitBrowser and page 1 for AdsPower. Only profile IDs and names go into Gateway reports. The selected check receives its own provider configuration. [BitBrowser Local API](https://doc.bitbrowser.net/api-docs/browser-profiles) · [AdsPower Local API](https://localapi-doc-en.adspower.com/docs/Query-Profile-V2)
 
@@ -22,7 +24,7 @@ The command starts a dedicated in-memory session, queues a session-specific chec
 
 ## HTTP contract, version 1
 
-Send JSON and an `Authorization: Bearer …` header. The desktop token authenticates the trusted worker fleet. Keep the internal token in the cluster.
+Desktop requests use the Location Hub headers `x-client-id`, `x-timestamp` (epoch milliseconds) and `x-hmac`. Sign the method, hostname, raw path and timestamp on separate lines. If present, append a line of sorted query parameters and a line with the exact UTF-8 request body. Use the first value for each query name, sort decoded names in Java string order, leave names as-is and encode nonblank values with `encodeURIComponent`. Compute HMAC-SHA256 with the decoded client key and send the standard Base64 result. The Gateway accepts timestamps within five minutes and binds each reported session to the authenticated machine. On upgrade, restart standalone workers that lack an installation record after draining their claims.
 
 | Scope | Method and path | Request and response |
 | --- | --- | --- |
@@ -110,7 +112,7 @@ The built-image test requires Docker Desktop, OpenSSL, the Gateway test dependen
 
 Claims for the same provider and profile ID share one physical lease across merchant bindings. The Gateway returns the occurrence's `leaseGrantId`, `leaseExpiresAt` at claim time and `renewAfterSeconds`. Each command occupies one desktop slot and one platform on this grant. The holder can run another platform on the same profile when it has capacity.
 
-Send the desktop bearer and the original `sessionId`, `workflowId` and `leaseGrantId` to these endpoints.
+Sign each request and send the original `sessionId`, `workflowId` and `leaseGrantId` to these endpoints.
 
 | Request | Effect |
 | --- | --- |
@@ -118,7 +120,7 @@ Send the desktop bearer and the original `sessionId`, `workflowId` and `leaseGra
 | `POST /publish-task/profile-lease/complete` | End this command and free its slot and platform. Returns `{"idle":true}` if it was the last member. |
 | `POST /publish-task/profile-lease/release` | Include `"windowClosed":true` after observing closure for the idle grant. A subsequent claim or completion fences old closure messages. |
 
-The dev ingress exposes the `/session` and `/publish-task` prefixes. Direct Gateway callers can still use the legacy `/profile-lease/{renew,complete,release}` paths with the same desktop bearer and grant identity.
+The dev ingress exposes the `/session` and `/publish-task` prefixes. Direct Gateway callers can still use the legacy `/profile-lease/{renew,complete,release}` paths with the same desktop signature and grant identity.
 
 Configure `GATEWAY_PROFILE_RENEW_SECONDS` (default 300) and `GATEWAY_PROFILE_LEASE_SECONDS` (default 900). Both are positive integer seconds, with renewal strictly shorter than validity. If the window state cannot be confirmed, the idle grant expires. After expiry, the next eligible session can claim another pending occurrence. Each original claim keeps its claimant, result history and deadline.
 
@@ -130,9 +132,9 @@ The paired CLI accepts positive numbers of seconds in `SAU_DOWNLOAD_CONNECT_SECO
 
 ## Managed desktop releases
 
-Apply the bundled Gateway migrations, including `038_desktop_releases.sql` and `038b_defective_desktop_packages.sql`. PostgreSQL stores the release, batches, receipts and package contents. Uploads commit atomically after the SHA-256 matches. Downloads stream the immutable package in bounded chunks. Budget database and backup storage for all retained native packages. Both public release operations and package downloads use the existing desktop bearer under `/session/release`.
+Apply the bundled Gateway migrations, including `038_desktop_releases.sql` and `038b_defective_desktop_packages.sql`. PostgreSQL stores the release, batches, receipts and package contents. Uploads commit atomically after the SHA-256 matches. Downloads stream the immutable package in bounded chunks. Budget database and backup storage for all retained native packages. Public release operations and package downloads require a desktop signature under `/session/release`.
 
-From the canonical `chancetop-com/social-auto-upload` checkout, prepare `desktop/build.py` ZIP and matching `.sha256` files for each intended OS/CPU from the same revision. The operator command resolves a local branch or commit, defaulting to `main`. Use a current checkout. Point `SAU_RELEASE_GATEWAY_URL` at the internal dev Gateway HTTPS origin or a loopback port-forward to its Service. Supply the internal bearer in `GATEWAY_INTERNAL_TOKEN`. Keep the internal endpoints off the public ingress.
+From the canonical `chancetop-com/social-auto-upload` checkout, prepare `desktop/build.py` ZIP and matching `.sha256` files for each intended OS/CPU from the same revision. The operator command resolves a local branch or commit, defaulting to `main`. Use a current checkout. Point `SAU_RELEASE_GATEWAY_URL` at an operator loopback port-forward to the private port (8081).
 
 ```sh
 python3 desktop/release.py worker --env dev --ref main --artifacts /path/to/packages --watch

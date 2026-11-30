@@ -1,17 +1,27 @@
 import argparse
 import asyncio
 import os
+import socket
 
 import uvicorn
-from .app import create_app
+
+from .app import create_apps
 from .database import migrate
 
 
 class GatewayServer(uvicorn.Server):
-    def __init__(self, host, port):
+    def __init__(self, internal_port):
         self.stopping = asyncio.Event()
-        super().__init__(uvicorn.Config(create_app(self.stopping), host=host, port=port,
-                                        workers=1, timeout_graceful_shutdown=20))
+        public, internal = create_apps(self.stopping)
+
+        async def dispatch(scope, receive, send):
+            # Only the local socket accepted by Uvicorn determines the route set.
+            # The public app also owns the single shared Redis listener's lifespan.
+            private_connection = scope["type"] == "http" and scope["server"][1] == internal_port
+            app = internal if private_connection else public
+            await app(scope, receive, send)
+
+        super().__init__(uvicorn.Config(dispatch, timeout_graceful_shutdown=20))
 
     async def shutdown(self, sockets=None):
         # Uvicorn waits for open HTTP requests before ASGI lifespan shutdown.
@@ -24,11 +34,16 @@ def main():
     parser.add_argument("command", choices=["migrate", "serve"])
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", default=8080, type=int)
+    parser.add_argument("--internal-port", default=8081, type=int)
     args = parser.parse_args()
     if args.command == "migrate":
         migrate(os.environ["GATEWAY_DATABASE_URL"])
-    else:
-        GatewayServer(args.host, args.port).run()
+        return
+
+    family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+    with socket.create_server((args.host, args.port), family=family) as public:
+        with socket.create_server((args.host, args.internal_port), family=family) as internal:
+            GatewayServer(internal.getsockname()[1]).run(sockets=[public, internal])
 
 
 if __name__ == "__main__":

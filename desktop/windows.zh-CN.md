@@ -1,6 +1,6 @@
 # Windows 桌面发布节点
 
-在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、桌面端 Token及目标平台的现有登录态。默认引导从 Gateway 取得本机的 `windows-x86_64` 私有运行时包。
+在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、分配给本机的客户端 ID、签名密钥及目标平台的现有登录态。默认引导从 Gateway 取得本机的 `windows-x86_64` 私有运行时包。
 
 ## 准备窗口和安装来源
 
@@ -12,13 +12,16 @@
 $Revision = '替换为40位提交SHA'
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'social-auto-upload'
 $env:SAU_PROVIDERS = 'bitbrowser'
-$token = Read-Host '桌面 Token' -AsSecureString
-$env:SAU_DESKTOP_TOKEN = ([pscredential]::new('desktop', $token)).GetNetworkCredential().Password
+$env:SAU_CLIENT_ID = '替换为本机登记的小写 UUID'
+$key = Read-Host '本机 Base64 签名密钥' -AsSecureString
+$env:SAU_CLIENT_SECRET = ([pscredential]::new('desktop', $key)).GetNetworkCredential().Password
 $env:SAU_RELEASE_CHECK_PROVIDER = 'bitbrowser'
 $env:SAU_RELEASE_CHECK_PLATFORM = 'tiktok'
 $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
 ```
+
+首次安装前请向负责人取得专属于本机的 UUID 和 Base64 密钥，开启系统自动校时。密钥轮换时由负责人更新登记，在本机设置新的 `SAU_CLIENT_SECRET` 后执行 `& (Join-Path $InstallRoot 'cli-service.cmd') restart`。
 
 省略全部命令行参数使用默认目录从 Gateway 安装。发布负责人核验本地制品时，可使用固定参数 `& .\desktop\bootstrap.ps1 -Revision $Revision -Sha256 $Digest -ArtifactDir $ArtifactDir -InstallRoot $InstallRoot`。
 
@@ -34,7 +37,7 @@ $Ctl = Join-Path $InstallRoot 'cli-service.cmd'
 & $Ctl check --provider bitbrowser --profile-id '复制的窗口ID' --platform tiktok
 ```
 
-`status` 返回版本和提交（`release`、`revision`）、`running`、`claimReady`、`activeCount`、`capacity`、`sessionId`、`lastExit`、`nextAttempt`。时间是 Unix 秒。自检只检查登录态，不上传、不发布。确认回执中的 `cloudConnected=true`、`profileVisible=true`、`cliInvoked=true`、`platformLogin="valid"`。可换用 `--provider adspower`，或将平台换为 `rednote`、`xiaohongshu`、`instagram`。未连云端时检查 Gateway 地址和 Token；窗口不可见时核对 Local API、密钥及窗口 ID；`verification-required` 时打开该窗口完成平台验证。`login-or-verification-required` 表示需按平台提示登录或完成验证，完成后重新自检。
+`status` 返回版本和提交（`release`、`revision`）、`running`、`claimReady`、`activeCount`、`capacity`、`sessionId`、`lastExit`、`nextAttempt`。时间是 Unix 秒。自检只检查登录态，不上传、不发布。确认回执中的 `cloudConnected=true`、`profileVisible=true`、`cliInvoked=true`、`platformLogin="valid"`。可换用 `--provider adspower`，或将平台换为 `rednote`、`xiaohongshu`、`instagram`。未连云端时检查 Gateway 地址、签名凭据和系统时间；窗口不可见时核对 Local API、密钥及窗口 ID；`verification-required` 时打开该窗口完成平台验证。`login-or-verification-required` 表示需按平台提示登录或完成验证，完成后重新自检。
 
 ## 日常维护和恢复
 
@@ -64,11 +67,11 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & (Join-Path $InstallRoot 'cli-service.cmd') status
 ```
 
-旧安装中没有 `release-host.ps1` 时，先用原浏览器用户执行一次上面的 `-Approved` 引导，等待旧监督进程排空。支持自动更新的版本在登录或重连时自行查询。
+旧节点升级时，先让负责人用原安装目录 `state\machine-id` 中的 UUID 登记本机签名密钥，再由原浏览器用户执行一次新版的 `-Approved` 引导。取得升级批次后，旧监督进程排空，再切换版本。支持自动更新的版本在登录或重连时自行查询。
 
-引导程序从配置的 Gateway 查询已批准的 Windows x64 包，核验 SHA-256 后安装。全新环境可以由首台参加验证。`state\machine-id` 自动生成，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
+引导程序从配置的 Gateway 查询已批准的 Windows x64 包，核验 SHA-256 后安装。全新环境可以由首台参加验证。`state\machine-id` 保存登记的客户端 ID，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
 
-发布负责人在内网终端使用已配置的 `SAU_RELEASE_GATEWAY_URL` 和 `GATEWAY_INTERNAL_TOKEN`。把同一提交各目标 ZIP 和配套 `.sha256` 放入 `$ArtifactDir`。
+发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例）。把同一提交各目标 ZIP 和配套 `.sha256` 放入 `$ArtifactDir`。
 
 ```powershell
 $ArtifactDir = '\\fileserver\releases\dev'

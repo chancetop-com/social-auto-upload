@@ -12,7 +12,7 @@ import sys
 import threading
 import zipfile
 from importlib.metadata import version
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 
@@ -150,23 +150,29 @@ def stage(root, assignment, chunks, check=probe):
     atomic_write(versions / "switch", assignment["sha256"])
 
 
-def installation(root):
+def enroll_machine(state, client_id):
+    identity = state / "machine-id"
+    if not identity.exists():
+        with lock(state / "machine.lock") as acquired:
+            if acquired and not identity.exists():
+                atomic_write(identity, client_id)
+    if not identity.is_file():
+        raise ValueError("Another process is initializing the machine identity; retry")
+    if str(UUID(identity.read_text().strip())) != client_id:
+        raise ValueError("SAU_CLIENT_ID does not match this installation's machine-id")
+
+
+def installation(root, client_id):
 
     program = root / "program"
     marker = program / "package.sha256"
     if not marker.exists():
         return None
     state = root / "state"
-    identity = state / "machine-id"
-    if not identity.exists():
-        with lock(state / "machine.lock") as acquired:
-            if acquired and not identity.exists():
-                atomic_write(identity, str(uuid4()))
-        if not identity.exists():
-            return None
+    enroll_machine(state, client_id)
     manifest = read(program / "release.json")
     observed = {
-        "machineId": str(UUID(identity.read_text().strip())),
+        "machineId": client_id,
         "revision": manifest["revision"],
         "target": manifest["target"],
         "sha256": marker.read_text().strip(),
@@ -197,30 +203,30 @@ def assignment_for(value, target):
     return result
 
 
-def progress_body(root, batch, phase, **extra):
+def progress_body(root, batch, phase, *, client_id, **extra):
     return {key: batch[key] for key in ("releaseId", "batchId")} | {
-        "machineId": installation(root)["machineId"],
+        "machineId": installation(root, client_id)["machineId"],
         "phase": phase,
         **extra,
     }
 
 
 class ReleaseAgent:
-    def __init__(self, root, client, token):
+    def __init__(self, root, client, auth):
         self.root = root
         self.client = client
-        self.headers = {"Authorization": "Bearer " + token}
+        self.auth = auth
         self.state = root / "state"
         self.pending = self.state / "upgrade.json"
         self.versions = root / ".versions"
 
     def post(self, path, body):
-        response = self.client.post("/session/release/" + path, headers=self.headers, json=body)
+        response = self.client.post("/session/release/" + path, auth=self.auth, follow_redirects=False, json=body)
         response.raise_for_status()
         return response.json()
 
     def progress(self, batch, phase, **extra):
-        return self.post("progress", progress_body(self.root, batch, phase, **extra))
+        return self.post("progress", progress_body(self.root, batch, phase, client_id=self.auth.client_id, **extra))
 
     def clear(self):
         # Only the supervisor clears the previous program and the assignment.
@@ -235,7 +241,7 @@ class ReleaseAgent:
 
     def discover(self):
 
-        observed = installation(self.root)
+        observed = installation(self.root, self.auth.client_id)
         if not observed:
             return
         observed.pop("batchId", None)
@@ -301,7 +307,7 @@ class ReleaseAgent:
             if not self.progress(batch, "staging")["active"]:
                 self.clear()
                 return False
-            actual = installation(self.root)
+            actual = installation(self.root, self.auth.client_id)
             if any(batch[k] != actual[k] for k in ("revision", "target", "sha256")):
 
                 def check_grant(image, pinned):
@@ -309,7 +315,7 @@ class ReleaseAgent:
                     if not self.progress(batch, "staging")["active"]:
                         raise BatchClosed("Release batch expired during download")
 
-                with self.client.stream("GET", batch["url"], headers=self.headers) as response:
+                with self.client.stream("GET", batch["url"], auth=self.auth, follow_redirects=False) as response:
                     response.raise_for_status()
                     stage(self.root, batch, response.iter_bytes(chunk_size=512 * 1024), check_grant)
             batch["step"] = "validating"
@@ -324,12 +330,9 @@ class ReleaseAgent:
         return False
 
 
-def start_monitor(root):
-
+def release_agent(root):
     from .worker import Settings
 
-    if not (root / "program/package.sha256").is_file():
-        return None
     settings = Settings.from_env(os.environ)
     ca = os.environ.get("SAU_GATEWAY_CA_FILE")
     client = httpx.Client(
@@ -338,7 +341,13 @@ def start_monitor(root):
         timeout=20,
         verify=ssl.create_default_context(cafile=ca) if ca else True,
     )
-    agent = ReleaseAgent(root, client, settings.token)
+    return ReleaseAgent(root, client, settings.auth)
+
+
+def start_monitor(root):
+    if not (root / "program/package.sha256").is_file():
+        return None
+    agent = release_agent(root)
     stop = threading.Event()
 
     def watch():
@@ -350,7 +359,7 @@ def start_monitor(root):
                     print(f"Release discovery will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
                 stop.wait(5)
         finally:
-            client.close()
+            agent.client.close()
 
     threading.Thread(target=watch, daemon=True).start()
     return agent, stop

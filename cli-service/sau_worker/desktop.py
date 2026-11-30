@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from . import __version__
 from .state import atomic_write, lock, read, write
 from .host import write_host
-from .rollout import assignment_for, verify_image
+from .rollout import assignment_for, enroll_machine, verify_image
 from .login import native_login
 from .supervisor import claimed_worker, drain, interpreter, local_status, start, supervise
 from .__main__ import main as worker_main
@@ -22,7 +22,7 @@ from .providers import DEFAULT_BASES
 from .worker import Settings
 
 
-CONFIG_KEYS = {"SAU_RELEASE_CHECK_PROVIDER", "SAU_RELEASE_CHECK_PROFILE", "SAU_RELEASE_CHECK_PLATFORM", "SAU_GATEWAY_URL", "SAU_GATEWAY_CA_FILE", "SAU_DESKTOP_TOKEN", "WORKER_MAX_CONCURRENCY",
+CONFIG_KEYS = {"SAU_RELEASE_CHECK_PROVIDER", "SAU_RELEASE_CHECK_PROFILE", "SAU_RELEASE_CHECK_PLATFORM", "SAU_GATEWAY_URL", "SAU_GATEWAY_CA_FILE", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET", "WORKER_MAX_CONCURRENCY",
                "SAU_PROVIDERS", "SAU_DEV_CHROME_ALIASES", "BITBROWSER_APP_PATH", "ADSPOWER_APP_PATH", "BITBROWSER_API_BASE", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "ADSPOWER_API_KEY"}
 
 
@@ -51,6 +51,7 @@ def configure(state, env, prompt=getpass):
             values[key] = prompt(f"{key}: ").strip()
             if not values[key]:
                 raise ValueError(f"Missing {key}")
+    enroll_machine(state, selected.auth.client_id)
     atomic_write(state / "settings.json", json.dumps(values))
     return values
 
@@ -136,13 +137,15 @@ def install(root, revision, sha256, target):
         batch = assignment_for(read(Path(assignment_path)), target) if assignment_path else None
         if batch and (batch["sha256"] != sha256 or batch["revision"] != revision):
             raise ValueError("Installer pin differs from the Gateway assignment")
-        if batch and program.exists() and not (root / ("release-host.ps1" if os.name == "nt" else "release-host.sh")).exists():
+        if program.exists():
             if not marker.is_file() or not interpreter(root).is_file() or not (program / "release.json").is_file():
                 raise ValueError("Expected an existing paired desktop installation")
-            return adopt(root, image, batch)
-
-        if program.exists() and (not marker.is_file() or marker.read_text(encoding="ascii") != sha256):
-            raise ValueError("Another release occupies this root; use the managed upgrade")
+            same_image = marker.read_text(encoding="ascii") == sha256
+            host = root / ("release-host.ps1" if os.name == "nt" else "release-host.sh")
+            if batch and (not same_image or not host.exists()):
+                return adopt(root, image, batch)
+            if not same_image:
+                raise ValueError("Another release occupies this root; use the managed upgrade")
         configure(state, os.environ)
         if batch and not read(state / "upgrade.json"):
             write(state / "upgrade.json", {**batch, "step": "draining"})
@@ -161,10 +164,10 @@ def install(root, revision, sha256, target):
 
 
 def adopt(root, image, batch):
-    """Use a verified new bootstrap to enroll a pre-rollout supervisor in its first batch."""
+    """Use a signed grant to upgrade an installation whose supervisor cannot enroll itself."""
     from .state import held
     from .supervisor import owner_directory
-    from .rollout import start_monitor
+    from .rollout import release_agent
     state = root / "state"
     if (state / "disabled").exists() or (state / "uninstalled").exists():
         raise ValueError("This installation is disabled")
@@ -174,7 +177,7 @@ def adopt(root, image, batch):
         configure(state, os.environ)
         apply_settings(root)
         write(state / "upgrade.json", {**batch, "step": "draining"})
-        monitor, stopping = start_monitor(root)
+        monitor = release_agent(root)
         try:
             if not monitor.progress(batch, "draining")["active"]:
                 raise ValueError("Validation batch has expired; run approved install again")
@@ -184,26 +187,34 @@ def adopt(root, image, batch):
             if not monitor.progress(batch, "staging")["active"]:
                 raise ValueError("Validation batch has expired; run approved install again")
             verify_image(image, batch)
-            versions = root / ".versions"
-            versions.mkdir(mode=0o700, exist_ok=True)
-            archive = versions / "download/package.zip"
-            archive.parent.mkdir(mode=0o700, exist_ok=True)
-            shutil.copyfile(os.environ["SAU_VERIFIED_ARCHIVE"], archive)
-            staged = versions / "next"
-            if staged.is_dir():
-                shutil.rmtree(staged)
-            shutil.copytree(image, staged)
-            atomic_write(staged / "package.sha256", batch["sha256"])
+            with TemporaryDirectory(dir=root, prefix=".adopt-") as scratch:
+                staged = Path(scratch) / "versions"
+                staged.mkdir(mode=0o700)
+                archive = staged / "download/package.zip"
+                archive.parent.mkdir(mode=0o700)
+                shutil.copyfile(os.environ["SAU_VERIFIED_ARCHIVE"], archive)
+                shutil.copytree(image, staged / "next")
+                atomic_write(staged / "next/package.sha256", batch["sha256"])
+                atomic_write(staged / "switch", batch["sha256"])
+                if not monitor.progress(batch, "staging")["active"]:
+                    raise ValueError("Validation batch expired while staging; run approved install again")
+                # A managed legacy host may have an old rollback marker or previous
+                # image. Activate this complete staging directory as a unit.
+                native_login(root, remove=True)
+                versions = root / ".versions"
+                retired = root / ".retired-release"
+                if versions.exists():
+                    if retired.exists():
+                        shutil.rmtree(retired)
+                    versions.rename(retired)
+                staged.rename(versions)
             write(state / "upgrade.json", {**batch, "step": "validating"})
             write_host(root, windows=os.name == "nt")
             launcher = root / ("cli-service.cmd" if os.name == "nt" else "cli-service")
             atomic_write(launcher, launcher_script(windows=os.name == "nt"), executable=True)
-            atomic_write(versions / "switch", batch["sha256"])
-            # Change the old native registration only after its claiming process has exited.
-            native_login(root, remove=True)
             native_login(root, start=True)
         finally:
-            stopping.set()
+            monitor.client.close()
     return 0
 
 
@@ -254,6 +265,8 @@ def main():
                 return 0
             if args == ["disable"]:
                 (state / "disabled").touch()
+            if args[0] in {"enable", "restart"}:
+                configure(state, os.environ)
             if args[0] in {"stop", "disable", "restart"}:
                 drain(root)
             if args == ["disable"]:
@@ -261,8 +274,6 @@ def main():
             if args == ["enable"]:
                 (state / "disabled").unlink(missing_ok=True)
             if args[0] in {"start", "enable", "restart"}:
-                if args[0] in {"enable", "restart"}:
-                    configure(state, os.environ)
                 print(json.dumps(start(root)))
             return 0
     result = worker_main()

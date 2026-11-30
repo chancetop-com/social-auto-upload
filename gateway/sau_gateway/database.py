@@ -48,9 +48,16 @@ class Store:
 
     def ready(self):
         with self.connect() as db:
-            db.execute("SELECT 1 FROM desktop_session LIMIT 0")
+            db.execute("SELECT client_id FROM desktop_session LIMIT 0")
 
-    def report(self, session):
+    def require_owner(self, session_id, client_id):
+        # The owner is immutable for the lifetime of the session.
+        with self.connect() as db:
+            if not db.execute("SELECT 1 FROM desktop_session WHERE session_id=%s AND client_id=%s",
+                              (session_id, client_id)).fetchone():
+                raise Missing()
+
+    def report(self, session, client_id):
         with self.connect() as db:
             if session.installation:
                 releases.current_lock(db)
@@ -58,12 +65,13 @@ class Store:
             if not session.installation:
                 payload.pop("installation")
             result = db.execute("""
-                INSERT INTO desktop_session(session_id, report) VALUES (%s,%s)
+                INSERT INTO desktop_session(session_id, client_id, report) VALUES (%s,%s,%s)
                 ON CONFLICT (session_id) DO UPDATE SET report=excluded.report, last_contact_at=clock_timestamp()
-                WHERE desktop_session.report->>'mode'=excluded.report->>'mode'
+                WHERE desktop_session.client_id=excluded.client_id
+                AND desktop_session.report->>'mode'=excluded.report->>'mode'
                 AND (desktop_session.report->'installation') IS NOT DISTINCT FROM (excluded.report->'installation')
                 RETURNING session_id AS "sessionId", last_contact_at AS "lastContactAt"
-            """, (session.sessionId, Jsonb(payload))).fetchone()
+            """, (session.sessionId, client_id, Jsonb(payload))).fetchone()
             if not result:
                 raise Conflict()
             if (install := session.installation) and session.mode == "worker":

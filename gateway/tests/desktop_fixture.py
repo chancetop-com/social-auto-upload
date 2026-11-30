@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from gateway_fixture import credentials
 from desktop.tests.native_login_fixture import stub_commands
 
 
@@ -23,7 +24,7 @@ def bootstrapped_worker(root, build, artifact):
                 command.append(selected)
             env = {"HOME": str(home), "PATH": stub_commands(home / "native"),
                    "SAU_GATEWAY_URL": "http://127.0.0.1:1", "BITBROWSER_API_BASE": "http://127.0.0.1:1",
-                   "SAU_DESKTOP_TOKEN": "fixture-only", "BITBROWSER_API_KEY": "fixture-only",
+                   **credentials(), "BITBROWSER_API_KEY": "fixture-only",
                    "WORKER_MAX_CONCURRENCY": "3", "SAU_CLI_PATH": "/unrelated/sau"}
             def bootstrap(environment):
                 completed = subprocess.run(command, env=environment, cwd=build, text=True,

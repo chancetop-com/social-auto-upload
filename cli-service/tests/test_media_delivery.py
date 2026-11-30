@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
+from gateway_credentials import CLIENT_ENV
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,7 +108,7 @@ if sys.argv[0].endswith("sau_cli.py"):
             receipts.append(json.loads(request.content)["receipt"])
         return httpx.Response(200, json={})
 
-    settings = replace(Settings.from_env({"SAU_DESKTOP_TOKEN": "fixture", "SAU_DEV_CHROME_ALIASES": "alias"}),
+    settings = replace(Settings.from_env({**CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "alias"}),
                        cli=(CLI_PYTHON, str(ROOT / "cli/sau_cli.py")))
     path = root / "state/downloads" / sha256(workflow.encode()).hexdigest()
     old = time.time() - 8 * 86400

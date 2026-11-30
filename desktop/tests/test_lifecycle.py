@@ -14,6 +14,7 @@ import venv
 import pytest
 
 from desktop.tests.test_supervision import wait_for
+from desktop.tests.signing_fixture import CREDENTIALS, assert_signed
 from desktop.tests.native_login_fixture import stub_commands
 
 
@@ -47,8 +48,12 @@ def installation(tmp_path):
 
     class Gateway(BaseHTTPRequestHandler):
         def do_POST(self):
-            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            data = json.loads(body)
+            if self.path.startswith(("/session", "/publish-task")):
+                assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
             if self.path == "/browser/list":
+                assert self.headers.get("x-hmac") is None
                 reply = {"success": True, "data": {"list": [{"id": "win"}]}} if local.ready else {"success": False}
             elif not local.online:
                 self.send_error(503)
@@ -105,7 +110,7 @@ def installation(tmp_path):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         url = "http://127.0.0.1:" + str(http.server_port)
-        (root / "state/settings.json").write_text(json.dumps({"SAU_GATEWAY_URL": url, "SAU_DESKTOP_TOKEN": "test",
+        (root / "state/settings.json").write_text(json.dumps({"SAU_GATEWAY_URL": url, **CREDENTIALS,
                      "BITBROWSER_API_KEY": "test", "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser"}))
         def control(*args, wait=True):
             p = subprocess.Popen([py, "-IB", "-m", "sau_worker.desktop", *args], env=env, cwd=root,

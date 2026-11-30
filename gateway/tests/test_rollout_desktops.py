@@ -10,12 +10,12 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 
-import httpx
 import pytest
 
 from desktop.build import member
 from desktop.tests.native_login_fixture import stub_commands
-from gateway.tests.test_release_command import ROOT, run, serving
+from gateway_fixture import MACHINES, credentials, live_gateway
+from test_release_command import ROOT, run
 
 
 def fixture_bundle(directory, source, revision, *, defective=False, worker_tree=None):
@@ -103,12 +103,10 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
     ).splitlines()[::-1]
     for revision in revisions:
         fixture_bundle(tmp_path, source, revision, defective=revision == revisions[-1])
-    with serving() as url, ExitStack() as cleanup:
-        internal = {"Authorization": "Bearer fixture-internal"}
+    with live_gateway() as gateway, ExitStack() as cleanup:
         operator = {
             "PATH": os.environ["PATH"],
-            "SAU_RELEASE_GATEWAY_URL": url,
-            "GATEWAY_INTERNAL_TOKEN": "fixture-internal",
+            "SAU_RELEASE_GATEWAY_URL": str(gateway.internal.base_url),
         }
 
         def release(revision):
@@ -117,20 +115,20 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
             return json.loads(result.stdout)["releaseId"]
 
         def status(release_id):
-            return httpx.get(url + "/internal/releases/" + release_id, headers=internal, trust_env=False).json()
+            return gateway.internal.get("/internal/releases/" + release_id).json()
 
         first = release(revisions[0])
         roots = []
         machine_roots = {}
-        for name in ("A", "B"):
+        for name, machine in zip(("A", "B"), MACHINES):
             home = tmp_path / ("User " + name)
             root = tmp_path / ("Worker " + name)
             home.mkdir()
             env = {
                 "HOME": str(home),
                 "PATH": stub_commands(home / "commands-bin"),
-                "SAU_GATEWAY_URL": url,
-                "SAU_DESKTOP_TOKEN": "fixture-desktop",
+                "SAU_GATEWAY_URL": str(gateway.public.base_url),
+                **credentials(machine),
                 "SAU_DEV_CHROME_ALIASES": name,
                 "SAU_RELEASE_CHECK_PROVIDER": "local-chrome",
                 "SAU_RELEASE_CHECK_PROFILE": name,
@@ -173,7 +171,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
                 "contractVersion": 1,
                 "requiredCapability": "tiktok.check",
             }
-            response = httpx.post(url + "/internal/occurrences", headers=internal, json=record, trust_env=False)
+            response = gateway.internal.post("/internal/occurrences", json=record)
             response.raise_for_status()
             until((root / "state/fixture-check").exists)
         second = release(revisions[1])
@@ -197,10 +195,8 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
             assert json.loads((root / "state/worker.json").read_text())["sessionId"] != old_session
             assert json.loads((root / "program/release.json").read_text())["revision"] == revisions[1]
             assert (
-                httpx.get(
-                    url + "/internal/occurrences/fixture-old-" + root.name[-1],
-                    headers=internal,
-                    trust_env=False,
+                gateway.internal.get(
+                    "/internal/occurrences/fixture-old-" + root.name[-1],
                 ).json()["state"]
                 == "succeeded"
             )
@@ -240,25 +236,27 @@ def test_existing_supervisor_adopts_first_gateway_batch(tmp_path, gateway_env):
     home = tmp_path / "Old home"
     home.mkdir()
     root = tmp_path / "Old install"
-    with serving() as url, ExitStack() as cleanup:
+    with live_gateway() as gateway, ExitStack() as cleanup:
         env = {
             "HOME": str(home),
             "PATH": stub_commands(home / "commands-bin"),
-            "SAU_GATEWAY_URL": url,
-            "SAU_DESKTOP_TOKEN": "fixture-desktop",
+            "SAU_GATEWAY_URL": str(gateway.public.base_url),
+            **credentials(),
+            "SAU_DESKTOP_TOKEN": "legacy-credential",  # Only the historical first installation uses this.
             "SAU_DEV_CHROME_ALIASES": "old",
             "SAU_RELEASE_CHECK_PROVIDER": "local-chrome",
             "SAU_RELEASE_CHECK_PROFILE": "old",
             "SAU_RELEASE_CHECK_PLATFORM": "tiktok",
         }
+        (root / "state").mkdir(parents=True)
+        (root / "state/machine-id").write_text(MACHINES[0])
         bootstrap = ROOT / "desktop/bootstrap.sh"
         subprocess.run([bootstrap, legacy, old_digest, tmp_path, root], env=env, timeout=40, check=True)
         cleanup.callback(subprocess.run, [root / "cli-service", "stop"], env=env, timeout=35)
         assert not (root / "release-host.sh").exists()
         operator = {
             "PATH": os.environ["PATH"],
-            "SAU_RELEASE_GATEWAY_URL": url,
-            "GATEWAY_INTERNAL_TOKEN": "fixture-internal",
+            "SAU_RELEASE_GATEWAY_URL": str(gateway.internal.base_url),
         }
         record = run(operator, "worker", "--env", "dev", "--artifacts", str(tmp_path), "--ref", current)
         release_id = json.loads(record.stdout)["releaseId"]

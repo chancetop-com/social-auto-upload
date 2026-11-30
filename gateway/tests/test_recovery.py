@@ -11,9 +11,8 @@ import httpx
 import time
 
 import psycopg
-from fastapi.testclient import TestClient
-from sau_gateway.app import create_app
-from test_publish_api import DESKTOP, INTERNAL, claim, register, video
+from gateway_fixture import credentials, live_gateway
+from test_publish_api import claim, register, video
 
 
 def db_now(dsn):
@@ -23,13 +22,13 @@ def db_now(dsn):
 
 def enqueue(client, workflow, cutoff):
     task = {**video(workflow), "earliestPublishAt": None, "claimDeadlineAt": cutoff.isoformat()}
-    reply = client.post("/internal/occurrences", headers=INTERNAL, json=task)
+    reply = client.internal.post("/internal/occurrences", json=task)
     reply.raise_for_status()
     return reply.json()
 
 
 def lookup(client, workflow):
-    return client.get("/internal/occurrences/" + workflow, headers=INTERNAL).json()
+    return client.internal.get("/internal/occurrences/" + workflow).json()
 
 
 def test_original_cutoff_wins_when_a_claim_is_blocked_until_expiry(gateway_env, gateway):
@@ -63,13 +62,13 @@ def test_redis_wakeup_during_first_check_survives_duplicate_notifications(gatewa
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "15")
     tag = uuid4().hex
     monkeypatch.setenv("PGAPPNAME", tag)
-    with redis.Redis.from_url(url) as observer, TestClient(create_app()) as waiting_gateway:
+    with redis.Redis.from_url(url) as observer, live_gateway() as waiting_gateway:
         until = time.monotonic() + 2
         while observer.pubsub_numsub(channel)[0][1] == 0 and time.monotonic() < until:
             time.sleep(.02)
         assert observer.pubsub_numsub(channel)[0][1] == 1
         # Another Gateway process commits the work. Only Redis connects these waiters.
-        with TestClient(create_app()) as publisher:
+        with live_gateway() as publisher:
             session = register(waiting_gateway)
             original = Store.claim
             first = threading.Event()
@@ -86,7 +85,7 @@ def test_redis_wakeup_during_first_check_survives_duplicate_notifications(gatewa
             with ThreadPoolExecutor() as pool, observer.pubsub() as messages:
                 messages.subscribe(channel)
                 assert messages.get_message(timeout=2)["type"] == "subscribe"
-                response = pool.submit(waiting_gateway.post, "/publish-task/claim", headers=DESKTOP,
+                response = pool.submit(waiting_gateway.public.post, "/publish-task/claim",
                                        json={"sessionId": session, "waitSeconds": 10})
                 try:
                     assert first.wait(2)
@@ -124,9 +123,9 @@ def test_silent_commit_discovered_on_resubscribe_or_bounded_recheck(gateway_env,
     monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url + "?client_name=" + tag if resubscribe
                        else "redis://127.0.0.1:1/15")
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "25" if resubscribe else "1")
-    with TestClient(create_app()) as subscriber, redis.Redis.from_url(redis_url) as observer:
+    with live_gateway() as subscriber, redis.Redis.from_url(redis_url) as observer:
         monkeypatch.delenv("GATEWAY_REDIS_URL")
-        with TestClient(create_app()) as publisher, ThreadPoolExecutor() as pool:
+        with live_gateway() as publisher, ThreadPoolExecutor() as pool:
             # Publisher's local wakeups do not reach this subscriber.
             session = register(subscriber)
             if resubscribe:
@@ -137,7 +136,7 @@ def test_silent_commit_discovered_on_resubscribe_or_bounded_recheck(gateway_env,
                         break
                     time.sleep(.02)
                 assert len(connections) == 1
-            response = pool.submit(subscriber.post, "/publish-task/claim", headers=DESKTOP,
+            response = pool.submit(subscriber.public.post, "/publish-task/claim",
                                    json={"sessionId": session, "waitSeconds": 10})
             assert first.wait(2)
             enqueue(publisher, "silent", db_now(gateway_env) + timedelta(minutes=2))
@@ -149,14 +148,13 @@ def test_silent_commit_discovered_on_resubscribe_or_bounded_recheck(gateway_env,
 @pytest.mark.asyncio
 async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_gateway_restart(gateway_env, monkeypatch):
     from sau_worker.worker import Settings, Worker
-    from test_desktop_publish import live_gateway
 
     monkeypatch.setenv("GATEWAY_RESULT_TIMEOUT_SECONDS", "120")
-    with live_gateway() as url, httpx.Client(base_url=url, trust_env=False) as api:
+    with live_gateway() as api:
         task = {**video("lost-claim"), "earliestPublishAt": None,
                 "claimDeadlineAt": (db_now(gateway_env) + timedelta(seconds=2)).isoformat()}
-        api.post("/internal/occurrences", json=task, headers=INTERNAL).raise_for_status()
-        config = Settings.from_env({"SAU_GATEWAY_URL": url, "SAU_DESKTOP_TOKEN": "fixture-desktop",
+        api.internal.post("/internal/occurrences", json=task).raise_for_status()
+        config = Settings.from_env({"SAU_GATEWAY_URL": str(api.public.base_url), **credentials(),
                                     "SAU_DEV_CHROME_ALIASES": "operator-approved"})
 
         async with httpx.AsyncClient(trust_env=False) as wire:
@@ -179,9 +177,9 @@ async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_ga
                 deadline = datetime.fromisoformat(original["resultDeadlineAt"].replace("Z", "+00:00"))
                 assert before + timedelta(seconds=120) <= deadline <= db_now(gateway_env) + timedelta(seconds=120)
     monkeypatch.setenv("GATEWAY_RESULT_TIMEOUT_SECONDS", "1800")
-    with live_gateway() as restarted, httpx.Client(base_url=restarted, trust_env=False) as api:
+    with live_gateway() as api:
         await wait_until_cutoff(gateway_env, task["claimDeadlineAt"])
-        config.gateway = restarted
+        config.gateway = str(api.public.base_url)
         async with httpx.AsyncClient(trust_env=False) as reconnected:
             worker.client = reconnected
             await worker.report()
@@ -190,7 +188,7 @@ async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_ga
             peer.cli_release = "0.1.0"
             await peer.report()
             assert await peer.claim(0) is None
-        replay = api.post("/internal/occurrences", json=task, headers=INTERNAL).json()
+        replay = api.internal.post("/internal/occurrences", json=task).json()
         assert replay == original
 
 

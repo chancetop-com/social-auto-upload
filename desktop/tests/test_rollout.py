@@ -7,6 +7,8 @@ import zipfile
 
 import pytest
 
+from desktop.tests.signing_fixture import CLIENT_ID, CREDENTIALS, assert_signed
+
 
 def test_staging_authenticates_bytes_and_probes_complete_pair_before_switch(tmp_path):
     from sau_worker.rollout import DownloadError, PackageDefect, stage
@@ -89,8 +91,8 @@ def test_observation_reads_current_image_and_keeps_machine_id_across_sessions(tm
     program.mkdir()
     (program / "release.json").write_text(json.dumps({"revision": "a" * 40, "target": "macos-arm64"}))
     (program / "package.sha256").write_text("c" * 64)
-    before = installation(tmp_path)
-    assert len(before["machineId"]) == 36
+    before = installation(tmp_path, CLIENT_ID)
+    assert before["machineId"] == CLIENT_ID
     assert before["sha256"] == "c" * 64 and before["revision"] == "a" * 40
     (state / "upgrade.json").write_text(
         json.dumps(
@@ -103,14 +105,15 @@ def test_observation_reads_current_image_and_keeps_machine_id_across_sessions(tm
             }
         )
     )
-    assert installation(tmp_path) == before
+    assert installation(tmp_path, CLIENT_ID) == before
     (program / "release.json").write_text(json.dumps({"revision": "b" * 40, "target": "macos-arm64"}))
     (program / "package.sha256").write_text("e" * 64)
-    assert installation(tmp_path) == {**before, "batchId": "batch", "revision": "b" * 40, "sha256": "e" * 64}
+    assert installation(tmp_path, CLIENT_ID) == {**before, "batchId": "batch", "revision": "b" * 40, "sha256": "e" * 64}
 
 
 def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path):
     import httpx
+    from sau_worker.auth import GatewayAuth
     from sau_worker.rollout import ReleaseAgent
 
     (tmp_path / "state").mkdir()
@@ -129,7 +132,7 @@ def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path
     phases = []
 
     def send(request):
-        assert request.headers["authorization"] == "Bearer fixture"
+        assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
         if request.url.path.endswith("/discover"):
             return httpx.Response(200, json={"assignment": batch, "approved": None})
         if request.method == "GET":
@@ -138,7 +141,7 @@ def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path
         return httpx.Response(200, json={"active": True, "confirmed": False})
 
     client = httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send))
-    agent = ReleaseAgent(tmp_path, client, "fixture")
+    agent = ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS))
     agent.discover()
     assert agent.needs_drain() and phases == ["draining"]
     assert not agent.after_drain()
@@ -187,7 +190,7 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(post)) as client:
-            worker = Worker(Settings.from_env({"SAU_DESKTOP_TOKEN": "test"}), client)
+            worker = Worker(Settings.from_env(CREDENTIALS), client)
             worker.cli_release = "0.1.0"
             await worker.report(discover=False)
             assert seen[-1][1]["installation"]["batchId"] == batch["batchId"]
@@ -212,7 +215,8 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("windows", [False, True])
-def test_approved_bootstrap_rejects_cross_origin_package_before_execution(tmp_path, windows):
+@pytest.mark.parametrize("enrolled_legacy", [False, True], ids=["cross-origin", "upgrade-signed-download"])
+def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows, enrolled_legacy):
     import os
     import platform
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -228,19 +232,20 @@ def test_approved_bootstrap_rejects_cross_origin_package_before_execution(tmp_pa
             pass
 
         def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((self.path, self.headers["Authorization"], request))
+            wire_body = self.rfile.read(int(self.headers["Content-Length"]))
+            assert_signed(self.headers, "POST", "127.0.0.1", self.path, wire_body)
+            requests.append((self.path, json.loads(wire_body)))
             target = "windows-x86_64" if windows else "macos-" + platform.machine()
             body = json.dumps(
                 {
-                    "approved": {
+                    ("assignment" if enrolled_legacy else "approved"): {
                         "releaseId": str(uuid4()),
+                        "batchId": str(uuid4()),
                         "revision": "b" * 40,
                         "sha256": "c" * 64,
                         "target": target,
-                        "url": "https://untrusted.invalid/package",
+                        "url": "/session/release/packages/" + "c" * 64 if enrolled_legacy else "https://untrusted.invalid/package",
                     },
-                    "assignment": None,
                 }
             ).encode()
             self.send_response(200)
@@ -248,11 +253,25 @@ def test_approved_bootstrap_rejects_cross_origin_package_before_execution(tmp_pa
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            assert_signed(self.headers, "GET", "127.0.0.1", self.path, b"")
+            requests.append((self.path, None))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"truncated download")
+
     if windows and not os.environ.get("SAU_TEST_PWSH"):
         pytest.skip("PowerShell required")
     if not windows and platform.system() != "Darwin":
         pytest.skip("macOS bootstrap required")
     root = tmp_path / "Worker root"
+    if enrolled_legacy:
+        (root / "state").mkdir(parents=True)
+        (root / "program").mkdir()
+        (root / ("release-host.ps1" if windows else "release-host.sh")).touch()
+        (root / "state/machine-id").write_text(CLIENT_ID)
+        (root / "program/package.sha256").write_text("d" * 64)
+        (root / "program/release.json").write_text(json.dumps({"revision": "e" * 40}))
     args = (
         [
             os.environ["SAU_TEST_PWSH"],
@@ -272,7 +291,7 @@ def test_approved_bootstrap_rejects_cross_origin_package_before_execution(tmp_pa
         env = {
             **os.environ,
             "HOME": str(tmp_path),
-            "SAU_DESKTOP_TOKEN": "fixture",
+            **CREDENTIALS,
             "SAU_GATEWAY_URL": f"http://127.0.0.1:{peer.server_port}",
             "LOCALAPPDATA": str(tmp_path),
             "PROCESSOR_ARCHITECTURE": "AMD64",
@@ -281,10 +300,20 @@ def test_approved_bootstrap_rejects_cross_origin_package_before_execution(tmp_pa
             run = subprocess.run(args, env=env, text=True, capture_output=True, timeout=20, check=False)
         finally:
             peer.shutdown()
-    assert run.returncode and "package source" in run.stderr.lower()
-    assert len(requests) == 1 and requests[0][0:2] == ("/session/release/discover", "Bearer fixture")
-    assert requests[0][2]["machineId"] == (root / "state/machine-id").read_text().strip()
-    assert not (root / "program").exists()
+    assert run.returncode, run.stdout
+    assert requests[0][0] == "/session/release/discover"
+    assert requests[0][1]["machineId"] == CLIENT_ID
+    if enrolled_legacy:
+        assert (root / "state/machine-id").read_text().strip() == CLIENT_ID
+        assert requests[0][1]["revision"] == "e" * 40
+        assert requests[1:] == [("/session/release/packages/" + "c" * 64, None)]
+        assert "sha-256 mismatch" in run.stderr.lower()
+        assert (root / "program/package.sha256").read_text() == "d" * 64
+    else:
+        assert "package source" in run.stderr.lower()
+        assert len(requests) == 1
+        assert not (root / "state/machine-id").exists()
+        assert not (root / "program").exists()
 
 
 def test_recovery_rejects_incomplete_installed_tree_even_with_its_correct_digest_marker(tmp_path):
@@ -379,6 +408,7 @@ def test_late_validation_keeps_the_approved_installed_program(tmp_path):
     from uuid import uuid4
 
     import httpx
+    from sau_worker.auth import GatewayAuth
     from sau_worker.rollout import ReleaseAgent
     from sau_worker.state import write
 
@@ -406,7 +436,7 @@ def test_late_validation_keeps_the_approved_installed_program(tmp_path):
         return httpx.Response(200, json={"active": False, "confirmed": False})
 
     with httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(gateway)) as client:
-        agent = ReleaseAgent(tmp_path, client, "fixture")
+        agent = ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS))
         agent.discover()
         assert not agent.needs_drain()
         agent.discover()

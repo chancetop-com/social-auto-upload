@@ -1,6 +1,6 @@
 # macOS 桌面发布节点
 
-使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和桌面端 Token。默认引导按本机芯片取得 Gateway 批准的包（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`）。包内含 Python、worker 和配套 CLI。
+使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和分配给本机的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的包（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`）。包内含 Python、worker 和配套 CLI。
 
 ## 准备浏览器、窗口和安装包
 
@@ -12,13 +12,16 @@
 REVISION='替换为40位提交SHA'
 INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload"
 export SAU_PROVIDERS=bitbrowser
-read -rs 'SAU_DESKTOP_TOKEN?桌面 Token：'; echo
-export SAU_DESKTOP_TOKEN
+export SAU_CLIENT_ID='替换为本机登记的小写 UUID'
+read -rs 'SAU_CLIENT_SECRET?本机 Base64 签名密钥：'; echo
+export SAU_CLIENT_SECRET
 # 同时使用两个浏览器时设置 SAU_PROVIDERS=bitbrowser,adspower
 export SAU_RELEASE_CHECK_PROVIDER=bitbrowser SAU_RELEASE_CHECK_PLATFORM=tiktok
 export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
 ```
+
+首次安装前请向负责人取得专属于本机的 UUID 和 Base64 密钥，开启系统自动校时。密钥轮换时由负责人更新登记，在本机导出新的 `SAU_CLIENT_SECRET` 后执行 `"$INSTALL_ROOT/cli-service" restart`。
 
 省略全部命令行参数使用默认目录从 Gateway 安装。发布负责人使用本地制品做离线包核验时，可另外指定完整固定参数 `./desktop/bootstrap.sh "$REVISION" "$SHA256" "$ARTIFACT_DIR" "$INSTALL_ROOT"`。
 
@@ -56,7 +59,7 @@ ctl="$INSTALL_ROOT/cli-service"
 
 ### 从 Gateway 首装和滚动升级
 
-在首次安装前选定一个已登录、允许运维自检的窗口。以下变量与 Gateway 地址、桌面 Token 和提供方 Key 一起由安装器保存。也可在已装节点成功运行上面的 `check` 命令，记住本次自检目标。
+在首次安装前选定一个已登录、允许运维自检的窗口。以下变量与 Gateway 地址、本机签名凭据和提供方 Key 一起由安装器保存。也可在已装节点成功运行上面的 `check` 命令，记住本次自检目标。
 
 ```zsh
 export SAU_RELEASE_CHECK_PROVIDER=bitbrowser SAU_RELEASE_CHECK_PLATFORM=tiktok
@@ -65,11 +68,11 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 "$INSTALL_ROOT/cli-service" status
 ```
 
-已装旧版且没有 `release-host.sh` 的节点，需由原浏览器用户执行一次上面的 `--approved` 引导，让旧监督进程排空并迁入分批流程。支持自动更新的版本随后在登录或重连时自行查版本。
+旧节点升级时，先让负责人用原安装目录 `state/machine-id` 中的 UUID 登记本机签名密钥，再由原浏览器用户执行一次新版的 `--approved` 引导。取得升级批次后，旧监督进程排空，再切换版本。支持自动更新的版本随后在登录或重连时自行查版本。
 
-首次安装从所连 Gateway 取本机芯片已批准的 ZIP 并验证 SHA-256。全新环境首台可取得验证批次。根目录的 `state/machine-id` 自动生成，关机返场、重启和升级沿用同一标识。不要把此文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验、切换整包。新的 worker 会话与单独的检查会话均上报实际安装的摘要，Gateway 收到该窗口的成功回执后继续下一台。
+首次安装从所连 Gateway 取本机芯片已批准的 ZIP 并验证 SHA-256。全新环境首台可取得验证批次。根目录的 `state/machine-id` 保存登记的客户端 ID，关机返场、重启和升级沿用同一标识。不要把此文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验、切换整包。新的 worker 会话与单独的检查会话均上报实际安装的摘要，Gateway 收到该窗口的成功回执后继续下一台。
 
-发布负责人在有内网 Gateway 访问权的终端运行以下命令。先设置 `SAU_RELEASE_GATEWAY_URL` 为内网 HTTPS 地址或本地端口转发地址，安全注入 `GATEWAY_INTERNAL_TOKEN`。制品目录放置相同提交的各目标 ZIP 及配套 `.sha256`。
+发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例）。制品目录放置相同提交的各目标 ZIP 及配套 `.sha256`。
 
 ```zsh
 ARTIFACT_DIR='/Volumes/Release Share/dev'

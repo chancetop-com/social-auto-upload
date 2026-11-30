@@ -71,14 +71,11 @@ def packages(directory, revision):
 class Gateway:
     def __init__(self):
         address = urlsplit(os.environ.get("SAU_RELEASE_GATEWAY_URL", ""))
-        if (not address.hostname or address.username or address.password or address.query or address.fragment
-                or address.path not in ("", "/") or (address.scheme != "https"
-                and not (address.scheme == "http" and address.hostname in ("localhost", "127.0.0.1", "::1")))):
-            raise ValueError("Set SAU_RELEASE_GATEWAY_URL to the internal HTTPS Gateway or a loopback port-forward")
+        if (address.hostname not in ("localhost", "127.0.0.1", "::1") or address.scheme not in ("http", "https")
+                or address.username or address.password or address.query or address.fragment
+                or address.path not in ("", "/")):
+            raise ValueError("Set SAU_RELEASE_GATEWAY_URL to a loopback port-forward to the Gateway internal port")
         self.address = address
-        self.token = os.environ.get("GATEWAY_INTERNAL_TOKEN", "")
-        if not self.token.strip():
-            raise ValueError("Set GATEWAY_INTERNAL_TOKEN for the release operator")
 
     def request(self, method, path, *, body=None, length=None, content_type="application/json"):
         address = self.address
@@ -88,7 +85,7 @@ class Gateway:
         else:
             client = http.client.HTTPConnection(address.hostname, address.port, timeout=120)
         try:
-            headers = {"Authorization": "Bearer " + self.token, "Content-Type": content_type}
+            headers = {"Content-Type": content_type}
             if length is not None:
                 headers["Content-Length"] = str(length)
             client.request(method, path, body=body, headers=headers)
