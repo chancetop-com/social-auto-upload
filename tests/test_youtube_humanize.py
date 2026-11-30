@@ -174,8 +174,10 @@ class ClickableLocator(RecordingLocator):
     async def bounding_box(self):
         return dict(self._box)
 
-    async def evaluate(self, expression, arg=None):
+    async def evaluate(self, expression, arg=None, **kwargs):
         self.evaluate_calls.append((expression, arg))
+        if expression == youtube_main._CLEAR_STUDIO_DRAFT_FORMAT:
+            return False
         if isinstance(expression, str) and "elementFromPoint" in expression:
             if self.timeline is not None:
                 self.timeline.add("hit-test")

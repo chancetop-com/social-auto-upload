@@ -60,7 +60,7 @@ from utils.local_account import local_account_alias
 from utils.browser_cleanup import close_browser_resources
 from utils.browser_session import BrowserSession
 from utils.local_browser_session import local_browser_session
-from utils.dom import ElementUnusableError, has_empty_editor_break, check, reject_ambiguous, visible_element_snapshot
+from utils.dom import ElementUnusableError, check, reject_ambiguous, visible_element_snapshot
 from utils.caption_topics import describe_caption_difference
 from utils.errors import LoginRequiredError, PreSubmitFailure, PreSubmitTimeout, PublishResultUnknownError
 from utils.humanize import Humanizer
@@ -359,6 +359,43 @@ CAPTION_READBACK_TIMEOUT_MS = 30_000
 CAPTION_READBACK_POLL_MS = 200
 
 
+# A Lexical update or a replacement editor can arrive during the last polling
+# interval. Wake on DOM changes; the timer also covers layout-only changes.
+_CAPTION_SAMPLE = r"""(editor, {previous, waitMs}) => {
+    function read() {
+        if (!editor.isConnected) return null;
+        const text = editor.innerText.replace(/\r\n?/g, '\n');
+        if (text !== '\n') return text;
+        let node = editor;
+        while (node.childNodes.length === 1) {
+            node = node.firstChild;
+            if (node.nodeName === 'BR' && node.isContentEditable) return '';
+            if (!['P', 'DIV'].includes(node.nodeName)) break;
+        }
+        return text;
+    }
+    const first = read();
+    if (first === null || first !== previous || !waitMs) return first;
+    return new Promise(resolve => {
+        function finish(value) {
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(value);
+        }
+        const observer = new MutationObserver(mutations => {
+            if (editor.isConnected && !mutations.some(({target}) => editor.contains(target) || target.contains(editor)))
+                return;
+            const value = read();
+            if (value !== previous) finish(value);
+        });
+        const timer = setTimeout(() => finish(read()), waitMs);
+        observer.observe(editor.getRootNode(), {
+            subtree: true, childList: true, characterData: true, attributes: true,
+        });
+    });
+}"""
+
+
 def _normalise_caption_text(text: str) -> str:
     """只统一换行编码，保留所有空白。"""
     return str(text).replace('\r\n', '\n').replace('\r', '\n')
@@ -368,7 +405,6 @@ async def _read_back_caption(
     editor: Locator,
     caption: str,
     *,
-    page: Page,
     budget: PublishTimeoutBudget,
 ) -> str:
     """轮询编辑器的渲染文本，直到与键入的配文**全等**（逐字哨兵）。
@@ -382,22 +418,28 @@ async def _read_back_caption(
     话题证据只从这段已验证文本生成。
     """
     expected = _normalise_caption_text(caption)
-    timeout_ms = budget.clamp_ms(CAPTION_READBACK_TIMEOUT_MS)
-    deadline = time.monotonic() + timeout_ms / 1000
-    while True:
-        actual = _normalise_caption_text(await editor.inner_text())
-        if actual == "\n":
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            if await has_empty_editor_break(editor, timeout=remaining_ms):
-                actual = ""
-        if actual == expected:
-            return actual
-        remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0:
+    deadline = time.monotonic() + budget.clamp_ms(CAPTION_READBACK_TIMEOUT_MS) / 1000
+    actual = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        timeout_ms = max(1, int(remaining * 1000))
+        try:
+            # Locator timeout bounds attachment. The outer deadline also bounds
+            # the in-page observer if the editor is mounted late or the tab stalls.
+            value = await asyncio.wait_for(editor.evaluate(
+                _CAPTION_SAMPLE,
+                {"previous": actual, "waitMs": min(CAPTION_READBACK_POLL_MS, timeout_ms)},
+                timeout=timeout_ms,
+            ), timeout=remaining)
+        except asyncio.TimeoutError:
+            if actual is None:
+                raise
             break
-        await page.wait_for_timeout(min(CAPTION_READBACK_POLL_MS, remaining_ms))
-        if time.monotonic() >= deadline:
-            break
+        if value is not None:
+            actual = value
+            if actual == expected and time.monotonic() < deadline:
+                return actual
+    if actual is None:
+        raise AssertionError("Instagram 配文回读超时，未读到编辑器内容")
     raise AssertionError(
         'Instagram 配文回读不一致：'
         f'{describe_caption_difference(expected, actual)}；'
@@ -1273,7 +1315,7 @@ class InstagramUploader:
         # 清空后逐字写入（>1000 码点整段 insert_text），随后按渲染文本回读。
         await _type_caption(editor, caption, humanizer, budget=budget)
         verified_caption = await _read_back_caption(
-            editor, caption, page=page, budget=budget
+            editor, caption, budget=budget
         )
         # 话题只从回读通过的最终公开配文识别；在选项与 Share 之前先落盘证据。
         self.result['topics'] = caption_topic_records(verified_caption)

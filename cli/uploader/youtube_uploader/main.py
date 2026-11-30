@@ -19,7 +19,7 @@ from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
 from utils.caption_topics import parse_caption_topics
 from utils.local_account import local_account_alias
-from utils.dom import ElementUnusableError, has_empty_editor_break, reject_ambiguous
+from utils.dom import ElementUnusableError, reject_ambiguous
 from utils.browser_cleanup import close_browser_resources
 from utils.browser_session import BrowserSession, provider_label
 from utils.errors import LoginRequiredError
@@ -293,15 +293,53 @@ def _readback_error(label: str, expected: str, actual: str) -> RuntimeError:
     )
 
 
+# Chromium represents Enter with paragraphs/divs and leaves a caret BR at
+# the end of an empty line. innerText adds layout breaks for both.
+_STUDIO_EDITOR_TEXT = r"""editor => {
+    const rendered = editor.innerText;
+    if (!rendered.includes('\n')) return rendered;
+    const lines = [];
+    let inline = [];
+    function finishLine() {
+        if (!inline.length) return;
+        if (inline.at(-1) === null) inline.pop();
+        lines.push(inline.map(part => part === null ? '\n' : part).join(''));
+        inline = [];
+    }
+    function visit(node) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (node.data && getComputedStyle(node.parentElement).visibility === 'visible') inline.push(node.data);
+            return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        const style = getComputedStyle(node);
+        if (style.display === 'none') return;
+        if (node.tagName === 'BR' && style.visibility === 'visible') {
+            inline.push(null);
+            return;
+        }
+        const block = style.visibility === 'visible' && node.matches('div, p, li, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6');
+        if (block) finishLine();
+        const start = lines.length;
+        node.childNodes.forEach(visit);
+        if (block) {
+            finishLine();
+            if (lines.length === start) lines.push('');
+        }
+    }
+    editor.childNodes.forEach(visit);
+    finishLine();
+    return lines.join('\n');
+}"""
+
+
 async def _read_editable(
     page: Page, selector: str, *, multiline: bool, budget: PublishTimeoutBudget | None = None
 ) -> str:
     editor = page.locator(selector).first
-    raw = await editor.inner_text()
-    if raw == "\n" and await has_empty_editor_break(
-        editor, timeout=budget.clamp_ms(30_000) if budget else 30_000
-    ):
-        return ""
+    timeout = budget.clamp_ms(30_000) if budget else 30_000
+    read = editor.evaluate(_STUDIO_EDITOR_TEXT, timeout=timeout)
+    raw = await budget.wait_for_upload(read) if budget else await read
     return _normalise_text(raw, multiline=multiline)
 
 
@@ -389,6 +427,34 @@ async def _type_with_hashtags(page: Page, humanizer: Humanizer, text: str) -> No
         await humanizer.type_text(text[cursor:])
 
 
+# Chromium's Delete inherits the first selected run's typing style and list.
+# Use native editing commands on the selection so Studio receives edit events.
+_CLEAR_STUDIO_DRAFT_FORMAT = """editor => {
+    if (!editor.querySelector('strong,b,em,i,u,s,strike,font,ul,ol,blockquote,pre,h1,h2,h3,h4,h5,h6,[style]'))
+        return false;
+    const doc = editor.ownerDocument;
+    function format(command, value = null) {
+        const selection = doc.getSelection();
+        if (!editor.isConnected || !editor.contains(doc.activeElement) ||
+            !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode))
+            throw new Error('YouTube draft lost focus while clearing formatting');
+        if (!doc.execCommand(command, false, value))
+            throw new Error('YouTube could not clear draft formatting: ' + command);
+    }
+    format('removeFormat');
+    const lists = 'ul,ol,blockquote';
+    let count = editor.querySelectorAll(lists).length;
+    while (count) {
+        format('outdent');
+        const remaining = editor.querySelectorAll(lists).length;
+        if (remaining >= count) throw new Error('YouTube draft list could not be cleared');
+        count = remaining;
+    }
+    format('formatBlock', 'div');
+    return true;
+}"""
+
+
 async def _fill_editable(
     page: Page,
     selector: str,
@@ -421,6 +487,11 @@ async def _fill_editable(
     await box.wait_for(state="visible", timeout=30000)
     await humanizer.click(box)
     await box.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
+    if multiline and value and await box.evaluate(
+        _CLEAR_STUDIO_DRAFT_FORMAT, timeout=budget.clamp_ms(30_000) if budget else 30_000
+    ):
+        # Formatting commands can move the selection.
+        await box.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
     await humanizer.press("Delete")
     if value:
         if allow_hashtags:

@@ -25,7 +25,7 @@ from patchright.async_api import BrowserContext
 from patchright.async_api import Page
 from patchright.async_api import Playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
-from patchright.async_api import async_playwright
+from patchright.async_api import async_playwright, expect
 
 from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
@@ -2977,9 +2977,12 @@ class RednoteBaseUploader(BaseVideoUploader):
         await humanizer.type_text(self.shoot_date)
         await self._settle(page, REDNOTE_DECLARATION_DATE_SETTLE_MS)
         await humanizer.press("Enter")
-        await self._settle(page, REDNOTE_DECLARATION_SETTLE_MS)
-        if await date_input.input_value() != self.shoot_date:
-            raise RuntimeError("拍摄日期回读不符，尚未点击发布")
+        try:
+            await expect(date_input).to_have_value(
+                self.shoot_date, timeout=self._wait_ms(REDNOTE_DECLARATION_MODAL_TIMEOUT_MS)
+            )
+        except AssertionError as exc:
+            raise RuntimeError("拍摄日期回读不符，尚未点击发布") from exc
 
         confirm = await _resolve_anchor(
             page,

@@ -389,9 +389,8 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                     "人民公园",
                 )
 
-    async def test_self_shot_location_does_not_write_the_post_location(self):
-        """``--shoot-location`` belongs to the declaration modal, not this control."""
-        form = """
+    async def _open_self_shot_form(self, app, *, accept_date=True):
+        await self.page.set_content("""
           <div class="address-card-wrapper"><div class="address-card-select">
             <div class="d-select-description">人民公园</div>
           </div></div>
@@ -411,25 +410,42 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
           document.querySelector('.d-datepicker-input-filter input')
             .addEventListener('keydown', event => {
               if (event.key !== 'Enter') return;
-              document.querySelector('.date-picker input').value =
-                event.target.value;
+              const submitted = document.body.dataset.overrideDate || event.target.value;
+              setTimeout(() => { document.querySelector('.date-picker input').value = submitted; }, 80);
             });
           document.querySelector('.dialog-footer button').onclick = () => {
             document.querySelector('.d-modal').style.display = 'none';
           };
           </script>
-        """
+        """)
+        if not accept_date:
+            await self.page.locator("body").evaluate("el => el.dataset.overrideDate = '2021-01-01'")
+        app.shoot_location = "北京"
+        app.shoot_date = "2026-11-20"
+
+    async def test_self_shot_location_does_not_write_the_post_location(self):
         for platform in ("xiaohongshu-note", "rednote-note"):
             with self.subTest(platform=platform):
-                await self.page.set_content(form)
                 app = self.apps[platform]
-                app.shoot_location = "北京"
-                app.shoot_date = "2026-11-20"
+                await self._open_self_shot_form(app)
                 with patch.object(app, "_settle", AsyncMock()):
                     await app._fill_self_shot(self.page, humanizer=self.humanizer)
                 self.assertEqual(await self.page.locator("body").get_attribute("data-query"), "北京")
                 self.assertEqual(await self.page.locator(".date-picker input").input_value(), app.shoot_date)
                 self.assertEqual(await self.page.locator(".d-select-description").inner_text(), "人民公园")
+
+    async def test_self_shot_wrong_date_stops_before_confirmation(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                await self._open_self_shot_form(app, accept_date=False)
+                with (
+                    patch.object(app, "_settle", AsyncMock()),
+                    patch.object(app, "_wait_ms", return_value=400),
+                    self.assertRaisesRegex(RuntimeError, "拍摄日期回读不符"),
+                ):
+                    await app._fill_self_shot(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from patchright.async_api import BrowserContext
 from patchright.async_api import Page
 from patchright.async_api import Playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
-from patchright.async_api import async_playwright
+from patchright.async_api import async_playwright, expect
 
 import conf
 from uploader.base_video import BaseVideoUploader
@@ -3023,13 +3023,13 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         await humanizer.type_text(self.shoot_date)
         await self._settle(page, XHS_DECLARATION_DATE_SETTLE_MS)
         await humanizer.press("Enter")
-        await self._settle(page, XHS_DECLARATION_SETTLE_MS)
 
-        actual_date = await date_input.input_value(
-            timeout=self._wait_ms(XHS_DECLARATION_MODAL_TIMEOUT_MS)
-        )
-        if actual_date != self.shoot_date:
-            raise RuntimeError("拍摄日期回读不符，尚未点击发布")
+        try:
+            await expect(date_input).to_have_value(
+                self.shoot_date, timeout=self._wait_ms(XHS_DECLARATION_MODAL_TIMEOUT_MS)
+            )
+        except AssertionError as exc:
+            raise RuntimeError("拍摄日期回读不符，尚未点击发布") from exc
 
         # 3. 点弹窗内的「确认」。
         confirm = modal.get_by_role("button", name="确认").first

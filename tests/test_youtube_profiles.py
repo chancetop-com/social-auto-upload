@@ -57,6 +57,13 @@ class FieldLocator(RecordingLocator):
         self.keyboard.focused = self
         self.keyboard.selected = True
 
+    async def evaluate(self, expression, arg=None, *, timeout=None):
+        if expression == uploader._CLEAR_STUDIO_DRAFT_FORMAT:
+            return False
+        if expression == uploader._STUDIO_EDITOR_TEXT:
+            return await self.inner_text(timeout=timeout)
+        return await super().evaluate(expression, arg)
+
     async def inner_text(self, *, timeout=None):
         text = await super().inner_text(timeout=timeout)
         return self.fault(text) if self.fault else text

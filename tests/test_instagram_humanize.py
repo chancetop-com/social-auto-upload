@@ -381,6 +381,8 @@ class Field:
 
     async def evaluate(self, expression, arg=None, **kwargs):
         self.evaluate_calls.append((expression, arg))
+        if expression == instagram_main._CAPTION_SAMPLE:
+            return await self.inner_text()
         if isinstance(expression, str):
             if "elementFromPoint" in expression:
                 self.page.timeline.add("hit-test", self.name)
@@ -1040,15 +1042,13 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
         editor = Field("editor", page=page, text=caption)
 
         await _read_back_caption(
-            editor, caption, page=page, budget=StubBudget(30_000)
+            editor, caption, budget=StubBudget(30_000)
         )
 
-        # 首次采样即相等：不付任何轮询等待。
-        self.assertEqual(page.wait_calls, [])
+        self.assertEqual(len(editor.evaluate_calls), 1)
 
     async def test_caption_readback_polls_until_the_editor_catches_up(self):
         """单次采样不够：Lexical 落字可能晚一拍，回读必须轮询到相等或超时。"""
-        page = _page()
         caption = "标题\n正文"
 
         class _CatchingUpEditor:
@@ -1057,31 +1057,28 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self) -> None:
                 self.probes = 0
 
-            async def inner_text(self) -> str:
+            async def evaluate(self, expression, arg, *, timeout):
                 self.probes += 1
                 return "标题" if self.probes < 3 else caption
 
         editor = _CatchingUpEditor()
 
         await _read_back_caption(
-            editor, caption, page=page, budget=StubBudget(30_000)
+            editor, caption, budget=StubBudget(30_000)
         )
 
         self.assertEqual(editor.probes, 3)
-        # 两次失败采样之间各付一次短轮询，而不是固定长眠。
-        self.assertEqual(page.wait_calls, [200, 200])
 
     async def test_caption_readback_fails_loudly_when_the_probe_errors(self):
         """探测失败不得静默通过：异常向上抛，绝不把读不到的配文当成一致。"""
-        page = _page()
 
         class _BrokenEditor:
-            async def inner_text(self) -> str:
+            async def evaluate(self, expression, arg, *, timeout):
                 raise RuntimeError("probe failed")
 
         with self.assertRaises(RuntimeError):
             await _read_back_caption(
-                _BrokenEditor(), "标题", page=page, budget=StubBudget(30_000)
+                _BrokenEditor(), "标题", budget=StubBudget(30_000)
             )
 
 
@@ -1093,7 +1090,7 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(AssertionError) as raised:
             await _read_back_caption(
-                editor, caption, page=page, budget=StubBudget(1)
+                editor, caption, budget=StubBudget(1)
             )
 
         message = str(raised.exception)

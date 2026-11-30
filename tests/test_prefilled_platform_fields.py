@@ -1,9 +1,11 @@
 """Existing form values must be replaced even if the browser ignores select-all shortcuts."""
+import asyncio
 import os
+import time
 import unittest
 from unittest.mock import patch
 
-from patchright.async_api import async_playwright
+from patchright.async_api import TimeoutError as BrowserTimeoutError, async_playwright
 
 from uploader.meta_uploader.insgraph_uploader.main import _read_back_caption, _type_caption
 from uploader.publish_timeout import PublishTimeoutBudget
@@ -11,6 +13,7 @@ from uploader.rednote_uploader.main import RednoteVideo
 from uploader.tk_uploader.main_chrome import TiktokNote
 from uploader.xiaohongshu_uploader.main import XiaoHongShuVideo
 from uploader.youtube_uploader.main import YouTubeVideo, _fill_editable, _verify_editable
+from utils.errors import PreSubmitTimeout
 from utils.humanize import Humanizer
 
 
@@ -93,6 +96,83 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.page.locator("#text-input").input_value(), "one,two,")
         self.assertEqual(await self.page.locator("#editor").inner_text(), "draft")
 
+    async def test_youtube_plain_description_does_not_inherit_draft_formatting(self):
+        editor = self.page.locator("#editor")
+        for markup in ("<p><strong>draft</strong></p>", "<ul><li>draft</li></ul>",
+                       "<ol><li><em>draft</em></li></ol>"):
+            with self.subTest(draft=markup):
+                await editor.evaluate("(el, html) => el.innerHTML = html", markup)
+                await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True)
+                await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
+                self.assertEqual(await editor.locator("b, strong, i, em, li").count(), 0)
+
+    async def test_youtube_editor_round_trips_authored_lines(self):
+        editor = self.page.locator("#editor")
+        for mode in ("0", "1"):
+            with patch.dict(os.environ, {"HUMANIZE": mode}):
+                humanizer = Humanizer(self.page)
+                for draft, value in (
+                    ("draft", "a\n"),
+                    ("<p>draft</p>", "\n"),
+                    ("draft", "\nfirst\n\nlast\n\n"),
+                ):
+                    with self.subTest(mode=mode, draft=draft, value=value):
+                        await editor.evaluate("(el, html) => el.innerHTML = html", draft)
+                        await _fill_editable(self.page, "#editor", value, humanizer, multiline=True)
+                        await _verify_editable(self.page, "#editor", value, label="简介", multiline=True)
+
+    async def test_youtube_reads_visible_hashtag_and_trailing_paragraph(self):
+        await self.page.locator("#editor").evaluate("""editor => {
+            editor.innerHTML = '<p>text<a>#topic</a><span style="visibility:hidden">hint</span></p><p><br></p>';
+        }""")
+        await _verify_editable(self.page, "#editor", "text#topic\n", label="简介", multiline=True)
+
+    async def test_youtube_rejects_read_that_finishes_after_publish_budget(self):
+        delayed = "el => new Promise(resolve => setTimeout(() => resolve(el.innerText), 400))"
+        with patch("uploader.youtube_uploader.main._STUDIO_EDITOR_TEXT", delayed):
+            with self.assertRaises(PreSubmitTimeout):
+                await _verify_editable(
+                    self.page, "#editor", "draft", label="简介", multiline=True,
+                    budget=PublishTimeoutBudget("YouTube", timeout_seconds=0.15),
+                )
+
+    async def test_instagram_accepts_caption_updated_inside_last_poll_interval(self):
+        editor = self.page.locator("#editor")
+        await editor.evaluate("el => setTimeout(() => el.replaceWith(el.cloneNode(true)), 25)")
+        await self.page.evaluate("setTimeout(() => document.querySelector('#editor').textContent = 'ready', 80)")
+        with patch("uploader.meta_uploader.insgraph_uploader.main.CAPTION_READBACK_TIMEOUT_MS", 160):
+            result = await _read_back_caption(
+                editor, "ready", budget=PublishTimeoutBudget("Instagram")
+            )
+        self.assertEqual(result, "ready")
+
+    async def test_instagram_accepts_caption_revealed_by_the_editor(self):
+        editor = self.page.locator("#editor")
+        await editor.evaluate("""el => {
+            el.innerHTML = 'caption<span hidden> ready</span>';
+            setTimeout(() => el.firstElementChild.hidden = false, 80);
+        }""")
+        with patch("uploader.meta_uploader.insgraph_uploader.main.CAPTION_READBACK_TIMEOUT_MS", 160):
+            result = await _read_back_caption(editor, "caption ready", budget=PublishTimeoutBudget("Instagram"))
+        self.assertEqual(result, "caption ready")
+
+    async def test_missing_editor_read_stops_within_publish_budget(self):
+        self.page.set_default_timeout(2500)
+        for platform in ("instagram", "youtube"):
+            with self.subTest(platform=platform):
+                budget = PublishTimeoutBudget(platform, timeout_seconds=0.12)
+                started = time.monotonic()
+                with self.assertRaises((BrowserTimeoutError, asyncio.TimeoutError, PreSubmitTimeout)):
+                    if platform == "instagram":
+                        await _read_back_caption(
+                            self.page.locator("#missing"), "new", budget=budget
+                        )
+                    else:
+                        await _verify_editable(
+                            self.page, "#missing", "new", label="简介", multiline=True, budget=budget
+                        )
+                self.assertLess(time.monotonic() - started, 1)
+
     async def test_blank_readback_rejects_author_whitespace(self):
         editor = self.page.locator("#editor")
         await editor.evaluate("el => { el.style.whiteSpace = 'pre-wrap'; el.textContent = String.fromCharCode(10); }")
@@ -101,7 +181,7 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
             await _verify_editable(self.page, "#editor", "", label="简介", multiline=True)
         with self.assertRaisesRegex(AssertionError, "回读不一致"):
             await _read_back_caption(
-                editor, "", page=self.page, budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
+                editor, "", budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
             )
 
     async def test_single_newline_requires_authored_content(self):
@@ -111,12 +191,12 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
             await _verify_editable(self.page, "#editor", "\n", label="简介", multiline=True)
         with self.assertRaisesRegex(AssertionError, "回读不一致"):
             await _read_back_caption(
-                editor, "\n", page=self.page, budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
+                editor, "\n", budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
             )
         await editor.evaluate("el => { el.style.whiteSpace = 'pre-wrap'; el.textContent = String.fromCharCode(10); }")
         await _verify_editable(self.page, "#editor", "\n", label="简介", multiline=True)
         self.assertEqual(await _read_back_caption(
-            editor, "\n", page=self.page, budget=PublishTimeoutBudget("Instagram")
+            editor, "\n", budget=PublishTimeoutBudget("Instagram")
         ), "\n")
 
     async def test_public_editors_replace_or_remove_existing_text(self):
@@ -129,7 +209,7 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
                     if platform == "instagram":
                         await _type_caption(editor, value, humanizer)
                         budget = PublishTimeoutBudget("Instagram", timeout_seconds=1)
-                        result = await _read_back_caption(editor, value, page=self.page, budget=budget)
+                        result = await _read_back_caption(editor, value, budget=budget)
                         self.assertEqual(result, value)
                     else:
                         await _fill_editable(self.page, "#editor", value, humanizer, multiline=True)
