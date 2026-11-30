@@ -381,7 +381,7 @@ class Field:
 
     async def evaluate(self, expression, arg=None, **kwargs):
         self.evaluate_calls.append((expression, arg))
-        if expression == instagram_main._CAPTION_SAMPLE:
+        if expression == instagram_main._CAPTION_RENDERED_TEXT:
             return await self.inner_text()
         if isinstance(expression, str):
             if "elementFromPoint" in expression:
@@ -508,6 +508,9 @@ class StubBudget:
 
     def remaining_seconds(self) -> float:
         return 60.0
+
+    async def wait_for_upload(self, probe):
+        return await probe
 
 
 def _page() -> HumanizePage:
@@ -1057,7 +1060,7 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self) -> None:
                 self.probes = 0
 
-            async def evaluate(self, expression, arg, *, timeout):
+            async def evaluate(self, expression, *, timeout):
                 self.probes += 1
                 return "标题" if self.probes < 3 else caption
 
@@ -1073,7 +1076,7 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
         """探测失败不得静默通过：异常向上抛，绝不把读不到的配文当成一致。"""
 
         class _BrokenEditor:
-            async def evaluate(self, expression, arg, *, timeout):
+            async def evaluate(self, expression, *, timeout):
                 raise RuntimeError("probe failed")
 
         with self.assertRaises(RuntimeError):
@@ -1082,15 +1085,24 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+    async def test_caption_readback_reports_last_text_if_final_locator_wait_expires(self):
+        editor = AsyncMock()
+        editor.evaluate.side_effect = ["旧配文", instagram_main.BrowserTimeoutError("locator timed out")]
+        with (
+            patch.object(instagram_main, "CAPTION_READBACK_POLL_MS", 0),
+            self.assertRaisesRegex(AssertionError, "旧配文"),
+        ):
+            await _read_back_caption(editor, "新配文", budget=StubBudget())
+
     async def test_caption_readback_fails_on_a_single_missing_character(self):
         """丢一个字符也必须失败：只比较前缀或只比较开头会放过这种情况。"""
         page = _page()
         caption = "人类化回归 Reel 1113"
         editor = Field("editor", page=page, text="人类化回归 Reel 111")
 
-        with self.assertRaises(AssertionError) as raised:
+        with patch.object(instagram_main, "CAPTION_READBACK_TIMEOUT_MS", 25), self.assertRaises(AssertionError) as raised:
             await _read_back_caption(
-                editor, caption, budget=StubBudget(1)
+                editor, caption, budget=StubBudget()
             )
 
         message = str(raised.exception)

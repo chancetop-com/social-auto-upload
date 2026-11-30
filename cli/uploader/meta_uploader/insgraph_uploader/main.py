@@ -359,40 +359,17 @@ CAPTION_READBACK_TIMEOUT_MS = 30_000
 CAPTION_READBACK_POLL_MS = 200
 
 
-# A Lexical update or a replacement editor can arrive during the last polling
-# interval. Wake on DOM changes; the timer also covers layout-only changes.
-_CAPTION_SAMPLE = r"""(editor, {previous, waitMs}) => {
-    function read() {
-        if (!editor.isConnected) return null;
-        const text = editor.innerText.replace(/\r\n?/g, '\n');
-        if (text !== '\n') return text;
-        let node = editor;
-        while (node.childNodes.length === 1) {
-            node = node.firstChild;
-            if (node.nodeName === 'BR' && node.isContentEditable) return '';
-            if (!['P', 'DIV'].includes(node.nodeName)) break;
-        }
-        return text;
+_CAPTION_RENDERED_TEXT = r"""editor => {
+    if (!editor.isConnected) return null;
+    const text = editor.innerText.replace(/\r\n?/g, '\n');
+    if (text !== '\n') return text;
+    let node = editor;
+    while (node.childNodes.length === 1) {
+        node = node.firstChild;
+        if (node.nodeName === 'BR' && node.isContentEditable) return '';
+        if (!['P', 'DIV'].includes(node.nodeName)) break;
     }
-    const first = read();
-    if (first === null || first !== previous || !waitMs) return first;
-    return new Promise(resolve => {
-        function finish(value) {
-            observer.disconnect();
-            clearTimeout(timer);
-            resolve(value);
-        }
-        const observer = new MutationObserver(mutations => {
-            if (editor.isConnected && !mutations.some(({target}) => editor.contains(target) || target.contains(editor)))
-                return;
-            const value = read();
-            if (value !== previous) finish(value);
-        });
-        const timer = setTimeout(() => finish(read()), waitMs);
-        observer.observe(editor.getRootNode(), {
-            subtree: true, childList: true, characterData: true, attributes: true,
-        });
-    });
+    return text;
 }"""
 
 
@@ -417,20 +394,19 @@ async def _read_back_caption(
     探测异常照常向上抛，绝不因探测失败而放行。成功时返回回读到的全文，
     话题证据只从这段已验证文本生成。
     """
-    expected = _normalise_caption_text(caption)
-    deadline = time.monotonic() + budget.clamp_ms(CAPTION_READBACK_TIMEOUT_MS) / 1000
+    return await budget.wait_for_upload(_wait_for_caption(editor, _normalise_caption_text(caption), budget))
+
+
+async def _wait_for_caption(editor: Locator, expected: str, budget: PublishTimeoutBudget) -> str:
+    deadline = time.monotonic() + CAPTION_READBACK_TIMEOUT_MS / 1000
     actual = None
     while (remaining := deadline - time.monotonic()) > 0:
         timeout_ms = max(1, int(remaining * 1000))
         try:
-            # Locator timeout bounds attachment. The outer deadline also bounds
-            # the in-page observer if the editor is mounted late or the tab stalls.
-            value = await asyncio.wait_for(editor.evaluate(
-                _CAPTION_SAMPLE,
-                {"previous": actual, "waitMs": min(CAPTION_READBACK_POLL_MS, timeout_ms)},
-                timeout=timeout_ms,
-            ), timeout=remaining)
-        except asyncio.TimeoutError:
+            value = await asyncio.wait_for(
+                editor.evaluate(_CAPTION_RENDERED_TEXT, timeout=timeout_ms), timeout=remaining
+            )
+        except (asyncio.TimeoutError, BrowserTimeoutError):
             if actual is None:
                 raise
             break
@@ -438,6 +414,11 @@ async def _read_back_caption(
             actual = value
             if actual == expected and time.monotonic() < deadline:
                 return actual
+        # Reserve time for another sample, even in the last partial interval.
+        # Host-side timing still runs if the browser suspends animation frames.
+        remaining = min(deadline - time.monotonic(), budget.remaining_seconds())
+        if remaining > 0:
+            await asyncio.sleep(min(CAPTION_READBACK_POLL_MS / 1000, remaining / 2))
     if actual is None:
         raise AssertionError("Instagram 配文回读超时，未读到编辑器内容")
     raise AssertionError(

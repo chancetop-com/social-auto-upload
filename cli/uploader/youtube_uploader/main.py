@@ -308,7 +308,14 @@ _STUDIO_EDITOR_TEXT = r"""editor => {
     }
     function visit(node) {
         if (node.nodeType === Node.TEXT_NODE) {
-            if (node.data && getComputedStyle(node.parentElement).visibility === 'visible') inline.push(node.data);
+            const style = getComputedStyle(node.parentElement);
+            if (!node.data || style.visibility !== 'visible') return;
+            if (/^[\t\n\r ]+$/.test(node.data)) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                if (!range.getClientRects().length) return;  // collapsed HTML indentation
+            }
+            inline.push(style.whiteSpaceCollapse === 'collapse' ? node.data.replace(/[\t\n\r ]+/g, ' ') : node.data);
             return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -318,7 +325,7 @@ _STUDIO_EDITOR_TEXT = r"""editor => {
             inline.push(null);
             return;
         }
-        const block = style.visibility === 'visible' && node.matches('div, p, li, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6');
+        const block = style.visibility === 'visible' && ['block', 'list-item', 'flow-root'].includes(style.display);
         if (block) finishLine();
         const start = lines.length;
         node.childNodes.forEach(visit);
@@ -329,7 +336,13 @@ _STUDIO_EDITOR_TEXT = r"""editor => {
     }
     editor.childNodes.forEach(visit);
     finishLine();
-    return lines.join('\n');
+    // Only the separators come from the editor structure. Chromium supplies
+    // visible text (including CSS whitespace collapsing and text-transform).
+    const authored = lines.join('\n').split('\n');
+    const visible = rendered.split('\n').filter(Boolean);
+    if (authored.filter(Boolean).length !== visible.length) return rendered;
+    let index = 0;
+    return authored.map(line => line ? visible[index++] : '').join('\n');
 }"""
 
 
@@ -337,8 +350,7 @@ async def _read_editable(
     page: Page, selector: str, *, multiline: bool, budget: PublishTimeoutBudget | None = None
 ) -> str:
     editor = page.locator(selector).first
-    timeout = budget.clamp_ms(30_000) if budget else 30_000
-    read = editor.evaluate(_STUDIO_EDITOR_TEXT, timeout=timeout)
+    read = editor.evaluate(_STUDIO_EDITOR_TEXT, timeout=30_000)
     raw = await budget.wait_for_upload(read) if budget else await read
     return _normalise_text(raw, multiline=multiline)
 
@@ -427,31 +439,16 @@ async def _type_with_hashtags(page: Page, humanizer: Humanizer, text: str) -> No
         await humanizer.type_text(text[cursor:])
 
 
-# Chromium's Delete inherits the first selected run's typing style and list.
-# Use native editing commands on the selection so Studio receives edit events.
-_CLEAR_STUDIO_DRAFT_FORMAT = """editor => {
-    if (!editor.querySelector('strong,b,em,i,u,s,strike,font,ul,ol,blockquote,pre,h1,h2,h3,h4,h5,h6,[style]'))
-        return false;
-    const doc = editor.ownerDocument;
-    function format(command, value = null) {
-        const selection = doc.getSelection();
-        if (!editor.isConnected || !editor.contains(doc.activeElement) ||
-            !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode))
-            throw new Error('YouTube draft lost focus while clearing formatting');
-        if (!doc.execCommand(command, false, value))
-            throw new Error('YouTube could not clear draft formatting: ' + command);
-    }
-    format('removeFormat');
-    const lists = 'ul,ol,blockquote';
-    let count = editor.querySelectorAll(lists).length;
-    while (count) {
-        format('outdent');
-        const remaining = editor.querySelectorAll(lists).length;
-        if (remaining >= count) throw new Error('YouTube draft list could not be cleared');
-        count = remaining;
-    }
-    format('formatBlock', 'div');
-    return true;
+# A framework can keep its empty paragraph after a deletion. Only presentation
+# that could affect the replacement text needs clearing.
+_STUDIO_DRAFT_WRAPPERS = """editor => {
+    const properties = ['fontWeight', 'fontStyle', 'fontSize', 'fontFamily', 'color', 'textDecorationLine', 'textTransform'];
+    return [...editor.querySelectorAll(':not(br)')].filter(node => {
+        if (node.matches('a, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6')) return true;
+        const style = getComputedStyle(node);
+        const parent = getComputedStyle(node.parentElement);
+        return properties.some(property => style[property] !== parent[property]);
+    }).length;
 }"""
 
 
@@ -484,14 +481,26 @@ async def _fill_editable(
     """
     value = _normalise_text(text, multiline=multiline)
     box = page.locator(selector).first
-    await box.wait_for(state="visible", timeout=30000)
+    def timeout_ms() -> int:
+        return budget.clamp_ms(30_000) if budget else 30_000
+
+    await box.wait_for(state="visible", timeout=timeout_ms())
     await humanizer.click(box)
-    await box.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
-    if multiline and value and await box.evaluate(
-        _CLEAR_STUDIO_DRAFT_FORMAT, timeout=budget.clamp_ms(30_000) if budget else 30_000
-    ):
-        # Formatting commands can move the selection.
-        await box.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
+    await box.select_text(timeout=timeout_ms())
+    if multiline and value and await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms()):
+        # Clear a rich draft using the focused editor's own keys. Backspace on
+        # an empty list item unwraps one list level. Reselecting resets the
+        # typing style that Chromium remembers even after a bold run is gone.
+        await humanizer.press("Backspace")
+        await box.select_text(timeout=timeout_ms())
+        wrappers = await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms())
+        while wrappers:
+            await humanizer.press("Backspace")
+            await box.select_text(timeout=timeout_ms())
+            remaining = await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms())
+            if remaining >= wrappers:
+                raise RuntimeError("YouTube 无法清除旧草稿格式；未点击发布")
+            wrappers = remaining
     await humanizer.press("Delete")
     if value:
         if allow_hashtags:

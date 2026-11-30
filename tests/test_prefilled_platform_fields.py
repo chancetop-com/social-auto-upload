@@ -1,11 +1,10 @@
 """Existing form values must be replaced even if the browser ignores select-all shortcuts."""
-import asyncio
 import os
 import time
 import unittest
 from unittest.mock import patch
 
-from patchright.async_api import TimeoutError as BrowserTimeoutError, async_playwright
+from patchright.async_api import async_playwright
 
 from uploader.meta_uploader.insgraph_uploader.main import _read_back_caption, _type_caption
 from uploader.publish_timeout import PublishTimeoutBudget
@@ -98,13 +97,26 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_youtube_plain_description_does_not_inherit_draft_formatting(self):
         editor = self.page.locator("#editor")
+        await self.page.add_style_tag(content=".bold { font-weight: bold; }")
+        await self.page.evaluate("() => { document.execCommand = () => { throw new Error('unavailable'); }; }")
         for markup in ("<p><strong>draft</strong></p>", "<ul><li>draft</li></ul>",
-                       "<ol><li><em>draft</em></li></ol>"):
+                       '<span class="bold">draft</span>', "<ol><li><em>draft</em></li></ol>"):
             with self.subTest(draft=markup):
                 await editor.evaluate("(el, html) => el.innerHTML = html", markup)
                 await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True)
                 await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
-                self.assertEqual(await editor.locator("b, strong, i, em, li").count(), 0)
+                self.assertEqual(await editor.locator("b, strong, i, em, li, .bold").count(), 0)
+
+    async def test_youtube_replaces_draft_when_editor_keeps_empty_paragraph(self):
+        editor = self.page.locator("#editor")
+        await editor.evaluate("""el => {
+            el.innerHTML = '<p>draft</p>';
+            el.addEventListener('input', () => {
+                if (!el.textContent) el.innerHTML = '<p><br></p>';
+            });
+        }""")
+        await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True)
+        await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
 
     async def test_youtube_editor_round_trips_authored_lines(self):
         editor = self.page.locator("#editor")
@@ -126,6 +138,15 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
             editor.innerHTML = '<p>text<a>#topic</a><span style="visibility:hidden">hint</span></p><p><br></p>';
         }""")
         await _verify_editable(self.page, "#editor", "text#topic\n", label="简介", multiline=True)
+
+    async def test_youtube_reads_rendered_lines_in_an_existing_draft(self):
+        for markup, expected in (
+            ('<div style="text-transform:uppercase">#topic</div>\n<div>last</div>', "#TOPIC\nlast"),
+            ('<div>first\nline</div><div><br></div>', "first line\n"),
+        ):
+            with self.subTest(markup=markup):
+                await self.page.locator("#editor").evaluate("(el, html) => el.innerHTML = html", markup)
+                await _verify_editable(self.page, "#editor", expected, label="简介", multiline=True)
 
     async def test_youtube_rejects_read_that_finishes_after_publish_budget(self):
         delayed = "el => new Promise(resolve => setTimeout(() => resolve(el.innerText), 400))"
@@ -156,13 +177,31 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
             result = await _read_back_caption(editor, "caption ready", budget=PublishTimeoutBudget("Instagram"))
         self.assertEqual(result, "caption ready")
 
+    async def test_instagram_notices_rendered_changes_without_editor_mutation(self):
+        await self.page.add_style_tag(content=".pending { visibility: hidden; }")
+        editor = self.page.locator("#editor")
+        await editor.evaluate("""el => {
+            // Background tabs can suspend rendering callbacks.
+            window.requestAnimationFrame = () => 0;
+            el.innerHTML = 'caption<span class="pending"> ready</span>';
+            setTimeout(() => document.styleSheets[0].deleteRule(0), 80);
+        }""")
+        result = await _read_back_caption(editor, "caption ready", budget=PublishTimeoutBudget("IG", timeout_seconds=0.18))
+        self.assertEqual(result, "caption ready")
+
+    async def test_instagram_shared_timeout_after_reading_a_stale_caption(self):
+        with self.assertRaises(PreSubmitTimeout):
+            await _read_back_caption(
+                self.page.locator("#editor"), "new", budget=PublishTimeoutBudget("IG", timeout_seconds=0.15)
+            )
+
     async def test_missing_editor_read_stops_within_publish_budget(self):
         self.page.set_default_timeout(2500)
         for platform in ("instagram", "youtube"):
             with self.subTest(platform=platform):
                 budget = PublishTimeoutBudget(platform, timeout_seconds=0.12)
                 started = time.monotonic()
-                with self.assertRaises((BrowserTimeoutError, asyncio.TimeoutError, PreSubmitTimeout)):
+                with self.assertRaises(PreSubmitTimeout):
                     if platform == "instagram":
                         await _read_back_caption(
                             self.page.locator("#missing"), "new", budget=budget
@@ -179,7 +218,10 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await editor.inner_text(), "\n")
         with self.assertRaisesRegex(RuntimeError, "读回不一致"):
             await _verify_editable(self.page, "#editor", "", label="简介", multiline=True)
-        with self.assertRaisesRegex(AssertionError, "回读不一致"):
+        with (
+            patch("uploader.meta_uploader.insgraph_uploader.main.CAPTION_READBACK_TIMEOUT_MS", 120),
+            self.assertRaisesRegex(AssertionError, "回读不一致"),
+        ):
             await _read_back_caption(
                 editor, "", budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
             )
@@ -189,7 +231,10 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         await editor.evaluate("el => el.innerHTML = '<p><br></p>'")
         with self.assertRaisesRegex(RuntimeError, "读回不一致"):
             await _verify_editable(self.page, "#editor", "\n", label="简介", multiline=True)
-        with self.assertRaisesRegex(AssertionError, "回读不一致"):
+        with (
+            patch("uploader.meta_uploader.insgraph_uploader.main.CAPTION_READBACK_TIMEOUT_MS", 120),
+            self.assertRaisesRegex(AssertionError, "回读不一致"),
+        ):
             await _read_back_caption(
                 editor, "\n", budget=PublishTimeoutBudget("Instagram", timeout_seconds=1)
             )

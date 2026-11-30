@@ -562,7 +562,7 @@ class ComposerLocator(Locator):
     async def is_visible(self): return True
     async def bounding_box(self): return {'x':0, 'y':0, 'width':80, 'height':30}
     async def evaluate(self, script, *args, **kwargs):
-        if script == main._CAPTION_SAMPLE:
+        if script == main._CAPTION_RENDERED_TEXT:
             return await self.inner_text()
         # DOM facts and hit-test boundary used by publish readiness.
         return {'isConnected':True, 'disabled':False, 'self':True}
