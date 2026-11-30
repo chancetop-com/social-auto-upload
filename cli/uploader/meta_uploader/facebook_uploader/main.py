@@ -442,7 +442,7 @@ class FacebookPost:
         # sel 形态：坐标点击聚焦 → 全选 → 删除 → 逐字（>1000 码点由
         # ``type_text`` 整段 insert_text），``type_text`` 自带恰一次 after_type。
         await humanizer.click(editor)
-        await humanizer.press("ControlOrMeta+A")
+        await editor.select_text(timeout=budget.clamp_ms(30_000))
         await humanizer.press("Delete")
         await humanizer.type_text(caption)
         actual = await editor.inner_text()

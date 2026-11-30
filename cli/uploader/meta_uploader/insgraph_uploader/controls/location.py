@@ -385,7 +385,7 @@ class LocationControl:
         await entry.focus()
         for attempt in range(2):
             if attempt or await entry.input_value():
-                await humanizer.press('ControlOrMeta+A')
+                await entry.select_text(timeout=self._timeout(ENTRY_TIMEOUT_MS))
                 await humanizer.press('Backspace')
             started = time.monotonic()
             await humanizer.type_text(requested)

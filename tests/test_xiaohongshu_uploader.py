@@ -79,6 +79,9 @@ class RecordingLocator(FakeLocator):
     async def click(self):
         self.actions.append(("click",))
 
+    async def select_text(self, *, timeout=None):
+        self.actions.append(("select_text",))
+
     async def focus(self):
         self.actions.append(("focus",))
 
@@ -98,6 +101,11 @@ class RecordingPage:
             '#creator-editor-topic-container': RecordingLocator("topic-container"),
             '#creator-editor-topic-container .item': RecordingLocator("topic-item"),
         }
+
+        self.locators["div.d-input input"].input_value = self.read_title
+
+    async def read_title(self, *, timeout=None):
+        return next(text for action, text in self.keyboard.actions if action == "insert_text")
 
     def locator(self, selector):
         return self.locators[selector]
@@ -213,7 +221,7 @@ class XiaohongshuUploaderTests(unittest.TestCase):
 
         async def read_caption(_script):
             # The title was typed before the editor's select-all and delete.
-            start = page.keyboard.actions.index(("press", "Delete")) + 1
+            start = next(i + 1 for i, event in enumerate(page.keyboard.actions) if i > 0 and event == ("press", "Delete"))
             return "".join(value for action, value in page.keyboard.actions[start:] if action == "insert_text")
 
         editor.evaluate = read_caption
@@ -225,18 +233,18 @@ class XiaohongshuUploaderTests(unittest.TestCase):
 
         self.assertEqual(
             page.locators["div.d-input input"].actions,
-            [("focus",)],
+            [("focus",), ("select_text",)],
         )
         self.assertEqual(
             page.locators['div.tiptap[role="textbox"][contenteditable="true"]'].actions,
-            [("focus",)],
+            [("focus",), ("select_text",)],
         )
         self.assertEqual(
             page.keyboard.actions,
             [
+                ("press", "Delete"),
                 ("insert_text", "标题内容"),
                 ("press", "Backspace"),
-                ("press", "ControlOrMeta+A"),
                 ("press", "Delete"),
                 ("insert_text", "描述内容"),
                 ("press", "Enter"),
@@ -270,6 +278,7 @@ class XiaohongshuUploaderTests(unittest.TestCase):
         self.assertEqual(
             page.keyboard.actions,
             [
+                ("press", "Delete"),
                 ("insert_text", "标题内容"),
                 ("insert_text", "#话题1"),
                 ("press", "Space"),
@@ -340,6 +349,12 @@ class XiaohongshuUploaderTests(unittest.TestCase):
 
             async def wait_for(self, **kwargs):
                 return None
+
+            async def select_text(self, *, timeout=None):
+                self.selected = True
+
+            async def input_value(self, *, timeout=None):
+                return next(value for action, value in page.keyboard.actions if action == "insert_text")
 
             async def fill(self, value):
                 self.filled = value

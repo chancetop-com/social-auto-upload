@@ -155,9 +155,15 @@ class _Locator:
             return self.page.caption_text
         return ""
 
-    async def select_text(self) -> None:
+    async def select_text(self, *, timeout=None) -> None:
         if self.selector.endswith("div.public-DraftEditor-content"):
             self.page.caption_selected = True
+        elif "catchy" in self.selector:
+            self.page.title_selected = True
+
+    async def input_value(self, *, timeout=None):
+        assert "catchy" in self.selector
+        return self.page.title_text
 
     async def evaluate(self, expression):
         assert expression == tk_main._DRAFT_CAPTION_TEXT
@@ -211,6 +217,9 @@ class _Keyboard:
 
     async def press(self, key: str) -> None:
         self.page.events.append(("press", key))
+        if key == "Delete" and self.page.title_selected:
+            self.page.title_text = ""
+            self.page.title_selected = False
         if key == "Backspace" and self.page.caption_selected:
             self.page.caption_text = ""
             self.page.caption_selected = False
@@ -261,6 +270,7 @@ class _StudioPage:
         )
         self.publish_clicked = False
         self.title_text = ""
+        self.title_selected = False
         self.caption_text = ""
         self.caption_selected = False
         self.body_text = ""

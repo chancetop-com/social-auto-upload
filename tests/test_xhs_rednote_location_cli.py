@@ -245,7 +245,8 @@ def _location_selectors(module, *, final="人民公园", collapse=True):
         module.XHS_LOCATION_ENTRY_SELECTOR
         if module is xhs
         else module.REDNOTE_LOCATION_ENTRY_SELECTOR: FakeLocator(
-            "location-entry", computed_style=dict(VISIBLE_FACTS)
+            "location-entry", computed_style=dict(VISIBLE_FACTS),
+            children={"input:focus": FakeLocator("location-search")},
         ),
         module.XHS_LOCATION_ROW_SELECTOR
         if module is xhs

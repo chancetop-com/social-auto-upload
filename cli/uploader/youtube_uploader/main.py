@@ -19,7 +19,7 @@ from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
 from utils.caption_topics import parse_caption_topics
 from utils.local_account import local_account_alias
-from utils.dom import ElementUnusableError, reject_ambiguous
+from utils.dom import ElementUnusableError, has_empty_editor_break, reject_ambiguous
 from utils.browser_cleanup import close_browser_resources
 from utils.browser_session import BrowserSession, provider_label
 from utils.errors import LoginRequiredError
@@ -293,8 +293,15 @@ def _readback_error(label: str, expected: str, actual: str) -> RuntimeError:
     )
 
 
-async def _read_editable(page: Page, selector: str, *, multiline: bool) -> str:
-    raw = await page.locator(selector).first.inner_text()
+async def _read_editable(
+    page: Page, selector: str, *, multiline: bool, budget: PublishTimeoutBudget | None = None
+) -> str:
+    editor = page.locator(selector).first
+    raw = await editor.inner_text()
+    if raw == "\n" and await has_empty_editor_break(
+        editor, timeout=budget.clamp_ms(30_000) if budget else 30_000
+    ):
+        return ""
     return _normalise_text(raw, multiline=multiline)
 
 
@@ -305,9 +312,10 @@ async def _verify_editable(
     *,
     label: str,
     multiline: bool,
+    budget: PublishTimeoutBudget | None = None,
 ) -> None:
     """Compare the typed field's page value with the same normalization as the writer."""
-    actual = await _read_editable(page, selector, multiline=multiline)
+    actual = await _read_editable(page, selector, multiline=multiline, budget=budget)
     if actual != expected:
         raise _readback_error(label, expected, actual)
 
@@ -389,12 +397,13 @@ async def _fill_editable(
     *,
     multiline: bool = False,
     allow_hashtags: bool = True,
+    budget: PublishTimeoutBudget | None = None,
 ):
     """逐字填 YouTube Studio 的 contenteditable 富文本框（标题/简介）。
 
     路径（人类化交互层，替代旧的 ``fill()`` / ``type(delay=)`` 结论）：
 
-    1. ``humanizer.click`` 聚焦 → ``ControlOrMeta+A`` → ``Delete`` 清空；
+    1. ``humanizer.click`` 聚焦 → 在目标编辑器选中内容 → ``Delete`` 清空；
     2. 逐字 ``type_text``：ASCII（含 ``#``）走真实按键，中文/emoji 走
        ``insert_text``；
     3. ``allow_hashtags`` 为真时，每段 ``#tag`` 后等 ``ytcp-hashtag-autocomplete``
@@ -411,7 +420,7 @@ async def _fill_editable(
     box = page.locator(selector).first
     await box.wait_for(state="visible", timeout=30000)
     await humanizer.click(box)
-    await humanizer.press("ControlOrMeta+A")
+    await box.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
     await humanizer.press("Delete")
     if value:
         if allow_hashtags:
@@ -575,7 +584,7 @@ class YouTubeVideo(BaseVideoUploader):
         if not await title_box.count():
             return
         await humanizer.click(title_box)
-        await humanizer.press("ControlOrMeta+A")
+        await title_box.select_text(timeout=self.publish_budget.clamp_ms(30_000))
         await humanizer.press("Delete")
         await humanizer.type_text(
             _normalise_text(self.playlist or "", multiline=False)
@@ -587,7 +596,7 @@ class YouTubeVideo(BaseVideoUploader):
             "#tags-container #text-input, ytcp-form-input-container#tags-container input"
         ).first
         await humanizer.click(tag_input)
-        await humanizer.press("ControlOrMeta+A")
+        await tag_input.select_text(timeout=self.publish_budget.clamp_ms(30_000))
         await humanizer.press("Delete")
         payload = ",".join(str(tag) for tag in self.tags)[:500] + ","
         await humanizer.type_text(_normalise_text(payload, multiline=False))
@@ -612,17 +621,19 @@ class YouTubeVideo(BaseVideoUploader):
         title_value = _normalise_text(self.title[:100], multiline=False)
         await _fill_editable(
             page, "#title-textarea #textbox", title_value, humanizer,
-            allow_hashtags=False,
+            allow_hashtags=False, budget=self.publish_budget,
         )
         await _verify_editable(
             page, "#title-textarea #textbox", title_value,
-            label="标题", multiline=False,
+            label="标题", multiline=False, budget=self.publish_budget,
         )
 
         # 4) 简介：公开配文；话题只从这里识别，标题中的 # 不计入。
         description_selector = "#description-textarea #textbox"
         if self.description is None:
-            description_value = await _read_editable(page, description_selector, multiline=True)
+            description_value = await _read_editable(
+                page, description_selector, multiline=True, budget=self.publish_budget
+            )
         else:
             description_value = _normalise_text(self.description, multiline=True)
         if len(description_value) > YOUTUBE_DESCRIPTION_MAX_LENGTH:
@@ -638,6 +649,7 @@ class YouTubeVideo(BaseVideoUploader):
                 description_value,
                 humanizer,
                 multiline=True,
+                budget=self.publish_budget,
             )
             await _verify_editable(
                 page,
@@ -645,6 +657,7 @@ class YouTubeVideo(BaseVideoUploader):
                 description_value,
                 label="简介",
                 multiline=True,
+                budget=self.publish_budget,
             )
         self.public_description = description_value
         limit_message = await _description_limit_message(page)

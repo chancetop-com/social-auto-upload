@@ -60,7 +60,7 @@ from utils.local_account import local_account_alias
 from utils.browser_cleanup import close_browser_resources
 from utils.browser_session import BrowserSession
 from utils.local_browser_session import local_browser_session
-from utils.dom import ElementUnusableError, check, reject_ambiguous, visible_element_snapshot
+from utils.dom import ElementUnusableError, has_empty_editor_break, check, reject_ambiguous, visible_element_snapshot
 from utils.caption_topics import describe_caption_difference
 from utils.errors import LoginRequiredError, PreSubmitFailure, PreSubmitTimeout, PublishResultUnknownError
 from utils.humanize import Humanizer
@@ -333,7 +333,11 @@ async def _require_unique(
 
 
 async def _type_caption(
-    editor: Locator, caption: str, humanizer: Humanizer
+    editor: Locator,
+    caption: str,
+    humanizer: Humanizer,
+    *,
+    budget: PublishTimeoutBudget | None = None,
 ) -> None:
     """清空 Lexical 配文框后逐字写入；``after_type`` 只由 ``type_text`` 付一次。
 
@@ -343,7 +347,7 @@ async def _type_caption(
     await _require_unique(editor, what='Instagram 配文')
     text = str(caption).replace('\r\n', '\n').replace('\r', '\n')
     await editor.focus()
-    await humanizer.press('ControlOrMeta+A')
+    await editor.select_text(timeout=budget.clamp_ms(30_000) if budget else 30_000)
     await humanizer.press('Delete')
     await humanizer.type_text(text)
 
@@ -382,15 +386,23 @@ async def _read_back_caption(
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
         actual = _normalise_caption_text(await editor.inner_text())
+        if actual == "\n":
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            if await has_empty_editor_break(editor, timeout=remaining_ms):
+                actual = ""
         if actual == expected:
             return actual
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        await page.wait_for_timeout(min(CAPTION_READBACK_POLL_MS, remaining_ms))
         if time.monotonic() >= deadline:
-            raise AssertionError(
-                'Instagram 配文回读不一致：'
-                f'{describe_caption_difference(expected, actual)}；'
-                f'期望 {expected!r}，实际 {actual!r}'
-            )
-        await page.wait_for_timeout(CAPTION_READBACK_POLL_MS)
+            break
+    raise AssertionError(
+        'Instagram 配文回读不一致：'
+        f'{describe_caption_difference(expected, actual)}；'
+        f'期望 {expected!r}，实际 {actual!r}'
+    )
 
 
 async def _click_nav(locator: Locator, humanizer: Humanizer) -> None:
@@ -1259,7 +1271,7 @@ class InstagramUploader:
         editor = await _caption_editor(dialog)
         caption = self._caption()
         # 清空后逐字写入（>1000 码点整段 insert_text），随后按渲染文本回读。
-        await _type_caption(editor, caption, humanizer)
+        await _type_caption(editor, caption, humanizer, budget=budget)
         verified_caption = await _read_back_caption(
             editor, caption, page=page, budget=budget
         )

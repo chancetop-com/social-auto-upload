@@ -573,6 +573,23 @@ async def _interactive(
     return False, f"covered-by:{_describe(hit)}"
 
 
+async def has_empty_editor_break(locator: Any, *, timeout: int) -> bool:
+    """Chromium can leave one caret placeholder after deleting all editable text."""
+    return await locator.evaluate(
+        """editor => {
+          if (!editor.isContentEditable) return false;
+          let node = editor;
+          while (node.childNodes.length === 1) {
+            node = node.firstChild;
+            if (node.nodeName === 'BR') return node.isContentEditable;
+            if (node.nodeName !== 'P' && node.nodeName !== 'DIV') break;
+          }
+          return false;
+        }""",
+        timeout=timeout,
+    )
+
+
 async def _editable(
     locator: Any,
     facts: dict[str, Any] | None,

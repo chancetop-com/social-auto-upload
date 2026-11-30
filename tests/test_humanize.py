@@ -33,6 +33,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.fakes_xhs_dom import (
+    RecordingTextInput,
     RecordingLocator,
     RecordingMouse,
     RecordingPage,
@@ -956,8 +957,8 @@ class XhsPublishWiringTests(unittest.TestCase):
         import uploader.xiaohongshu_uploader.main as xhs_main
 
         image_input = _FileInput("image-input")
-        title = RecordingLocator("title")
-        title_structure = RecordingLocator("title-structure")
+        title = RecordingTextInput("title")
+        title_structure = RecordingTextInput("title-structure")
         publish = _PublishButton("publish")
         page = RecordingPage(
             url=NOTE_URL,
@@ -1026,7 +1027,7 @@ class XhsPublishWiringTests(unittest.TestCase):
         # Title typed through the behaviour layer (2 CJK chars = 2 inserts).
         self.assertEqual(
             page.keyboard.actions,
-            [("insert_text", "标"), ("insert_text", "题")],
+            [("press", "Delete"), ("insert_text", "标"), ("insert_text", "题")],
         )
         self.assertEqual(image_input.files, [["a.png"]])
 

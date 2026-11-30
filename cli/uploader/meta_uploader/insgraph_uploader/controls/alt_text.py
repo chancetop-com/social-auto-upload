@@ -421,7 +421,7 @@ class AltTextControl:
             field = inputs.nth(index)
             await self._require_unique(field, index=index)
             await field.focus()
-            await behavior.press('ControlOrMeta+A')
+            await field.select_text(timeout=self._timeout(_INPUTS_TIMEOUT_MS))
             await behavior.press('Delete')
             await behavior.type_text(text)
             # 输入框失焦才会把值写入页面状态。

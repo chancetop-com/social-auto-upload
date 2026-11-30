@@ -437,7 +437,7 @@ class MetaBusinessUploader(BaseVideoUploader):
             title_input = await _unique(reels_title, "Reel 独立标题")
             title_value = re.sub(r"[\r\n\t]+", " ", self.title).strip()
             await title_input.focus()
-            await humanizer.press("ControlOrMeta+A")
+            await title_input.select_text(timeout=self.publish_budget.clamp_ms(30_000))
             await humanizer.press("Delete")
             # 单行 input 内换行会变成 Enter；标题字段按单行归一化。
             await humanizer.type_text(title_value)
@@ -463,7 +463,7 @@ class MetaBusinessUploader(BaseVideoUploader):
                 f"{FACEBOOK_PAGE_CAPTION_MAX_LENGTH} 字符）；未点击发布"
             )
         await editor.focus()
-        await humanizer.press("ControlOrMeta+A")
+        await editor.select_text(timeout=self.publish_budget.clamp_ms(30_000))
         await humanizer.press("Delete")
         await humanizer.type_text(caption)
         actual_caption = await editor.inner_text()

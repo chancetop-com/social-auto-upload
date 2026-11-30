@@ -122,7 +122,7 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
         self.apps = _apps()
         for module, prefix in ((xhs, "XHS"), (rednote, "REDNOTE")):
             self.enterContext(
-                patch.object(module, f"{prefix}_LOCATION_INPUT_TIMEOUT_MS", 200)
+                patch.object(module, f"{prefix}_LOCATION_INPUT_TIMEOUT_MS", 2_000)
             )
             self.enterContext(
                 patch.object(module, f"{prefix}_LOCATION_OPTION_TIMEOUT_MS", 400)
@@ -175,13 +175,14 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
             '<div class="address-card-select" id="location-entry">'
             '<div class="d-text d-select-placeholder">添加地点</div>'
             '<div class="d-select-description"></div>'
-            '<input id="location-search">'
+            '<input id="location-search" value="old query">'
             "</div>"
             if entry
             else ""
         )
         await self.page.set_content(
             f"""
+          <input id="other-field" value="keep">
           <div class="address-card-wrapper">
             {('<div class="location-notice">' + html.escape(notice) + "</div>") if notice else ""}
             {entry_html}
@@ -191,6 +192,9 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
           </div>
           <script>
           (() => {{
+            document.addEventListener('keydown', e => {{
+              if ((e.ctrlKey || e.metaKey) && e.code === 'KeyA') e.preventDefault();
+            }});
             const list = document.querySelector('#location-list');
             const description = document.querySelector('.d-select-description');
             const finalMode = {json.dumps(final)};
@@ -211,6 +215,7 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 }} else {{
                   description.textContent = name;
                 }}
+                document.body.dataset.query = document.querySelector('#location-search').value;
                 document.querySelector('#location-search').value = '';
                 if ({str(collapse).lower()}) list.style.display = 'none';
               }});
@@ -255,6 +260,10 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report.clicked_name, "People   Park")
                 self.assertEqual(report.address, "上海市黄浦区南京西路231号")
                 self.assertEqual(report.final_name, "People Park")
+                self.assertEqual(
+                    await self.page.locator("body").get_attribute("data-query"), report.requested
+                )
+                self.assertEqual(await self.page.locator("#other-field").input_value(), "keep")
                 self.assertEqual(report.status, "set")
                 self.assertEqual(
                     app.location_report,
@@ -382,22 +391,22 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_self_shot_location_does_not_write_the_post_location(self):
         """``--shoot-location`` belongs to the declaration modal, not this control."""
-        await self.page.set_content("""
+        form = """
           <div class="address-card-wrapper"><div class="address-card-select">
             <div class="d-select-description">人民公园</div>
           </div></div>
-          <div class="d-modal self-shooting-contain">
-            <div class="address-input"><input></div>
-            <div class="date-picker"><input></div>
+          <div class="d-modal self-shooting-contain">拍摄地点
+            <div class="address-input"><input placeholder="下拉选择地点" value="旧地点"></div>
+            <div class="date-picker"><input placeholder="下拉选择日期"></div>
             <div class="dialog-footer"><button class="bg-red">确认</button></div>
           </div>
           <div class="el-autocomplete-suggestion"><ul>
             <li><div class="name">北京</div><div class="subname">北京市</div></li>
           </ul></div>
-          <div class="d-datepicker-input-filter"><input></div>
+          <div class="d-datepicker-input-filter"><input value="2021-01-01"></div>
           <script>
           document.querySelector('.el-autocomplete-suggestion li').onclick = () => {
-            document.querySelector('.address-input input').value = '北京';
+            document.body.dataset.query = document.querySelector('.address-input input').value;
           };
           document.querySelector('.d-datepicker-input-filter input')
             .addEventListener('keydown', event => {
@@ -409,19 +418,18 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
             document.querySelector('.d-modal').style.display = 'none';
           };
           </script>
-        """)
-        app = self.apps["rednote-note"]
-        app.shoot_location = "北京"
-        app.shoot_date = "2026-11-20"
-        with patch.object(app, "_settle", AsyncMock()):
-            await app._fill_self_shot(self.page, humanizer=self.humanizer)
-        self.assertEqual(
-            await self.page.locator(".address-input input").input_value(), "北京"
-        )
-        self.assertEqual(
-            await self.page.locator(".d-select-description").inner_text(),
-            "人民公园",
-        )
+        """
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                await self.page.set_content(form)
+                app = self.apps[platform]
+                app.shoot_location = "北京"
+                app.shoot_date = "2026-11-20"
+                with patch.object(app, "_settle", AsyncMock()):
+                    await app._fill_self_shot(self.page, humanizer=self.humanizer)
+                self.assertEqual(await self.page.locator("body").get_attribute("data-query"), "北京")
+                self.assertEqual(await self.page.locator(".date-picker input").input_value(), app.shoot_date)
+                self.assertEqual(await self.page.locator(".d-select-description").inner_text(), "人民公园")
 
 
 if __name__ == "__main__":

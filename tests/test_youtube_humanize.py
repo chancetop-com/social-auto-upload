@@ -284,10 +284,10 @@ class YouTubeEventSequenceTests(unittest.TestCase):
             youtube_main._fill_editable(page, TITLE_INPUT, "标题 #Shorts", humanizer)
         )
 
-        # Clearing is the `sel` form: click → ControlOrMeta+A → Delete.
+        self.assertIn(("select_text",), title_box.actions)
         self.assertEqual(
-            keyboard.actions[:2],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            keyboard.actions[:1],
+            [("press", "Delete")],
         )
         # Non-ASCII per character, ASCII (including `#`) through real key presses.
         self.assertIn(("insert_text", "标"), keyboard.actions)

@@ -208,6 +208,13 @@ class _Title:
     async def click(self, **kwargs):
         self.env.keyboard.target = "title"
 
+    async def select_text(self, *, timeout=None):
+        self.env.keyboard.target = "title"
+        self.env.keyboard.selected = True
+
+    async def input_value(self, *, timeout=None):
+        return self.env.title_text
+
     async def wait_for(self, **kwargs):
         return None
 

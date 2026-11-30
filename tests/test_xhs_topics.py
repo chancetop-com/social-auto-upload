@@ -533,7 +533,6 @@ class InlineCaptionSelectionTests(InlineTopicTestBase):
             [action for action in actions if action[0] == "press"],
             [
                 ("press", "Backspace"),
-                ("press", "ControlOrMeta+A"),
                 ("press", "Delete"),
                 ("press", "Backspace"),
                 ("press", "Backspace"),

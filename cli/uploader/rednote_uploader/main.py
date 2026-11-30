@@ -1703,7 +1703,7 @@ class RednoteBaseUploader(BaseVideoUploader):
         # 真机 2026-11-12：filter input 默认已带一个值（now+~1h），focus 后
         # 直接键入会**追加**成两段日期。必须先全选，再逐字替换。
         await time_input.locator.focus()
-        await humanizer.press("ControlOrMeta+A")
+        await time_input.locator.select_text(timeout=self._wait_ms(REDNOTE_ANCHOR_TIMEOUT_MS))
         await humanizer.type_text(_format_schedule_value(wall_clock))
         # 失焦只允许 blur()：Tab 会把焦点交给发布按钮，Enter 会触发暂存离开。
         await time_input.locator.blur()
@@ -1847,7 +1847,9 @@ class RednoteBaseUploader(BaseVideoUploader):
             await humanizer.click(entry)
             await self._settle(page, REDNOTE_LOCATION_INPUT_SETTLE_MS)
             # 搜索框由组件聚焦；先全选再输入，避免旧输入被追加。
-            await humanizer.press("ControlOrMeta+A")
+            await entry.locator("input:focus").select_text(
+                timeout=self._wait_ms(REDNOTE_LOCATION_INPUT_TIMEOUT_MS)
+            )
             await humanizer.type_text(requested)
             await self._settle(page, REDNOTE_LOCATION_SUGGEST_SETTLE_MS)
             try:
@@ -1960,9 +1962,16 @@ class RednoteBaseUploader(BaseVideoUploader):
         )
         # 标题框原本由 Playwright 的瞬间赋值隐式聚焦；改为显式聚焦后逐字键入。
         await title_container.locator.focus()
+        await title_container.locator.select_text(timeout=self._wait_ms(REDNOTE_ANCHOR_TIMEOUT_MS))
+        await humanizer.press("Delete")
         # 原样填充：静默截断已删除（越限只在校验期拒绝，见 U8 B）。
         await humanizer.type_text(self.title)
         await self._assert_title_not_over_limit(page)
+        actual_title = await title_container.locator.input_value(
+            timeout=self._wait_ms(REDNOTE_ANCHOR_TIMEOUT_MS)
+        )
+        if actual_title != self.title:
+            raise RuntimeError("标题回读不符，尚未点击发布")
 
     async def _assert_title_not_over_limit(self, page: Page) -> None:
         """输入后等 ≥350ms / 轮询至 500ms，再查越限后缀节点的存在性。"""
@@ -2028,7 +2037,7 @@ class RednoteBaseUploader(BaseVideoUploader):
         await ensure_in_viewport(page, desc.locator)
         await desc.locator.focus()
         await humanizer.press("Backspace")
-        await humanizer.press("ControlOrMeta+A")
+        await desc.locator.select_text(timeout=self._wait_ms(REDNOTE_ANCHOR_TIMEOUT_MS))
         await humanizer.press("Delete")
         topics = parse_caption_topics(self.desc)
         await self._type_caption_with_topics(page, desc.locator, topics, humanizer)
@@ -2927,6 +2936,7 @@ class RednoteBaseUploader(BaseVideoUploader):
         ).locator
         await ensure_in_viewport(page, location)
         await location.focus()
+        await location.select_text(timeout=self._wait_ms(REDNOTE_DECLARATION_MODAL_TIMEOUT_MS))
         await humanizer.type_text(self.shoot_location)
 
         # 实际列表将名称和地址分成 .name/.subname；不能把地址包含搜索词当成命中。
@@ -2963,7 +2973,7 @@ class RednoteBaseUploader(BaseVideoUploader):
         if not await date_filter.count():
             raise RuntimeError("未找到拍摄日期选择器")
         await date_filter.focus()
-        await humanizer.press("ControlOrMeta+A")
+        await date_filter.select_text(timeout=self._wait_ms(REDNOTE_DECLARATION_MODAL_TIMEOUT_MS))
         await humanizer.type_text(self.shoot_date)
         await self._settle(page, REDNOTE_DECLARATION_DATE_SETTLE_MS)
         await humanizer.press("Enter")
@@ -3010,6 +3020,7 @@ class RednoteBaseUploader(BaseVideoUploader):
         ).locator
         await ensure_in_viewport(page, source_input)
         await source_input.focus()
+        await source_input.select_text(timeout=self._wait_ms(REDNOTE_DECLARATION_MODAL_TIMEOUT_MS))
         await humanizer.type_text(self.repost_source)
         await self._settle(page, REDNOTE_DECLARATION_FILL_SETTLE_MS)
         if await source_input.input_value() != self.repost_source:

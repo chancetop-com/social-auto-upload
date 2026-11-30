@@ -35,6 +35,7 @@ import uploader.publish_timeout as publish_timeout
 import uploader.xiaohongshu_uploader.main as xhs_main
 from tests.fakes_clock import FakeClock
 from tests.fakes_xhs_dom import (
+    RecordingTextInput,
     FakeLocator,
     RecordingLocator,
     RecordingMouse,
@@ -263,8 +264,9 @@ class _QuietHumanizer(xhs_main.Humanizer):
 
 
 def _meta_selectors(*, title_error: int = 0, body_error: int = 0) -> dict:
+    title = RecordingTextInput("title", computed_style=dict(INPUT_FACTS))
     return {
-        TITLE_PRIMARY: FakeLocator("title", computed_style=dict(INPUT_FACTS)),
+        TITLE_PRIMARY: title,
         'div.tiptap[role="textbox"][contenteditable="true"]': FakeLocator(
             "desc", computed_style=dict(INPUT_FACTS)
         ),
@@ -431,6 +433,23 @@ class Decision11ReadbackTitleSuffixTests(unittest.TestCase):
         self.assertEqual(
             page.timeouts("wait_for_timeout"), [350, 50, 50, 50]
         )
+
+    def test_title_selection_and_readback_use_remaining_budget(self):
+        app = _note_app()
+        page = RecordingPage(url=NOTE_URL, selectors=_meta_selectors())
+        title = page.locator(TITLE_PRIMARY)
+        clock = FakeClock()
+        with (
+            clock.patch(xhs_main, publish_timeout),
+            patch.dict(os.environ, {"HUMANIZE": "0"}),
+            patch.object(title, "select_text", AsyncMock()) as select,
+            patch.object(title, "input_value", AsyncMock(return_value=app.title)) as read,
+        ):
+            app.start_publish_budget().deadline = clock.now + 1
+            asyncio.run(app.fill_title(page))
+        for call in (select, read):
+            self.assertGreater(call.await_args.kwargs["timeout"], 0)
+            self.assertLessEqual(call.await_args.kwargs["timeout"], 1000)
 
     def test_suffix_node_present_fails_before_any_click(self):
         app = _note_app(desc="描述")
@@ -675,7 +694,7 @@ class Decision11ReadbackScheduleReadbackTests(unittest.TestCase):
         for action in page.keyboard.actions:
             self.assertNotIn(action, (("press", "Tab"), ("press", "Enter")))
         # 真机 2026-11-12：filter input 自带默认值，必须先全选再替换。
-        self.assertIn(("press", "ControlOrMeta+A"), page.keyboard.actions)
+        self.assertIn(("select_text",), time_input.actions)
         self.assertNotIn(("click",), time_input.actions)
 
     def test_c2_parses_and_compares_by_minute(self):

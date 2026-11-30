@@ -168,6 +168,11 @@ class _TypingLocator(_RegexLocator):
         self.buffer = initial
         self._page = None
 
+    async def select_text(self, *, timeout=None) -> None:
+        assert self._page.focused is self
+        self._page.selected = True
+        self._page.keyboard.actions.append(("select_text", self.name))
+
     async def focus(self, **kwargs) -> None:
         self.actions.append(("focus",))
         if self._page is not None:
@@ -456,14 +461,14 @@ class HumanizeEventSequenceTests(unittest.TestCase):
             self.assertEqual(
                 page.keyboard.actions,
                 [
-                    ("press", "ControlOrMeta+A"),
+                    ("select_text", "reel-title"),
                     ("press", "Delete"),
                     ("press", "T"),
                     ("press", "i"),
                     ("press", "t"),
                     ("press", "l"),
                     ("press", "e"),
-                    ("press", "ControlOrMeta+A"),
+                    ("select_text", "caption"),
                     ("press", "Delete"),
                     ("press", "B"),
                     ("press", "o"),

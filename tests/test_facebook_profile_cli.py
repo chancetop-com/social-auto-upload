@@ -79,6 +79,9 @@ class Expect:
 
 
 class ComposerLocator(Locator):
+    async def select_text(self, *, timeout=None):
+        self.page.caption_selected = True
+
     def __init__(self, page, kind, count=1):
         super().__init__(count); self.page, self.kind = page, kind
     @property
@@ -104,6 +107,7 @@ class ComposerPage(Page):
         super().__init__(context)
         self.submit_clicks, self.caption, self.files = 0, '', []
         self.keyboard = self
+        self.caption_selected = False
     def readback(self):
         """Controlled page: expose the field value the composer would read back."""
         mode = getattr(self.context, 'caption_mutation', None)
@@ -119,7 +123,9 @@ class ComposerPage(Page):
     def get_by_text(self, text):
         return ComposerLocator(self, 'success', int(self.submit_clicks > 0 and getattr(self.context, 'outcome', 'success') == 'success'))
     async def press(self, key):
-        if key == 'Delete': self.caption = ''
+        if key == 'Delete' and self.caption_selected:
+            self.caption = ''
+            self.caption_selected = False
     async def insert_text(self, text):
         self.caption += text
         if getattr(self.context, 'expire_during_edit', False): self.url = 'https://www.facebook.com/checkpoint/'

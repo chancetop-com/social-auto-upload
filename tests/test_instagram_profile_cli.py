@@ -541,6 +541,9 @@ class InstagramProfileCliTests(unittest.TestCase):
 
 
 class ComposerLocator(Locator):
+    async def select_text(self, *, timeout=None):
+        self.page.caption_selected = True
+
     def __init__(self, page, kind, count=1):
         super().__init__(count)
         self.page, self.kind = page, kind
@@ -584,6 +587,7 @@ class ComposerPage(Page):
         super().__init__(context)
         self.step, self.share_clicks, self.caption, self.files = 0, 0, '', []
         self.keyboard = self
+        self.caption_selected = False
         self.listeners = {}
     def get_by_role(self, role, **kwargs): return ComposerLocator(self, role)
     def locator(self, selector):
@@ -592,7 +596,9 @@ class ComposerPage(Page):
         if 'svg[aria-label="帖子"]' in selector: return ComposerLocator(self, 'absent', 0)
         return ComposerLocator(self, 'editor' if 'contenteditable' in selector else 'entry')
     async def press(self, key):
-        if key == 'Delete': self.caption = ''
+        if key == 'Delete' and self.caption_selected:
+            self.caption = ''
+            self.caption_selected = False
     async def insert_text(self, text): self.caption += text
     async def add_locator_handler(self, *args, **kwargs): pass
     async def remove_locator_handler(self, *args): pass

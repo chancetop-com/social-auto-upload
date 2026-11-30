@@ -634,7 +634,7 @@ class CollaboratorsControl:
         humanizer = self._behavior()
         await entry.focus(timeout=max(1, self._timeout(ENTRY_TIMEOUT_MS)))
         for _attempt in range(2):
-            await humanizer.press('ControlOrMeta+A')
+            await entry.select_text(timeout=self._timeout(ENTRY_TIMEOUT_MS))
             await humanizer.press('Backspace')
             await humanizer.type_text(username)
             candidates = await self._wait_for_candidates(entry, username)

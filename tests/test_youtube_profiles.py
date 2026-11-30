@@ -53,6 +53,10 @@ class FieldLocator(RecordingLocator):
         await super().click(**kwargs)
         self.keyboard.focused = self
 
+    async def select_text(self, *, timeout=None):
+        self.keyboard.focused = self
+        self.keyboard.selected = True
+
     async def inner_text(self, *, timeout=None):
         text = await super().inner_text(timeout=timeout)
         return self.fault(text) if self.fault else text
@@ -79,7 +83,7 @@ class FieldKeyboard(RecordingKeyboard):
         if key in ('ControlOrMeta+A', 'Control+A'):
             self.selected = True
         elif key == 'Delete':
-            if self.focused is not None:
+            if self.focused is not None and self.selected:
                 self.focused._text = ''
             self.selected = False
         elif key == 'Enter':

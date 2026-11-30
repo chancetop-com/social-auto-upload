@@ -1106,12 +1106,14 @@ class _LocatorLocationControl(TiktokLocationControl):
         container,
         *,
         page,
+        budget: PublishTimeoutBudget | None = None,
         candidates: tuple[str, ...] = (),
         humanizer: Humanizer | None = None,
     ) -> None:
         self._input_locator = input_locator
         self._container = container
         self._page = page
+        self._budget = budget
         self.candidates = candidates
         self._humanizer = humanizer
 
@@ -1173,7 +1175,10 @@ class _LocatorLocationControl(TiktokLocationControl):
         else:
             humanizer = self._humanizer
             await _humanized_click(humanizer, target)
-            await humanizer.press("ControlOrMeta+A")
+            timeout = TIKTOK_LOCATION_SUGGESTION_TIMEOUT_MS
+            if self._budget is not None:
+                timeout = self._budget.clamp_ms(timeout)
+            await target.select_text(timeout=timeout)
             await humanizer.press("Delete")
             await humanizer.type_text(text)
         await self._wait_for_rows()
@@ -2677,6 +2682,7 @@ class TiktokBaseUploader(BaseVideoUploader):
             input_locator,
             container,
             page=self._option_page,
+            budget=self.publish_budget,
             humanizer=self._option_humanizer(),
         )
 
@@ -4774,8 +4780,10 @@ class TiktokNote(TiktokBaseUploader):
     async def _fill_title(self, page) -> None:
         scope = await self._resolve_photo_scope(page)
         humanizer = self._humanizer(page)
+        budget = self.publish_budget
         last_exc = None
         for _ in range(20):
+            budget.check_pre_click()
             await self.dismiss_blocking_overlays(page)
             for selector in self._PHOTO_TITLE_CANDIDATES:
                 locator = scope.locator(selector)
@@ -4784,10 +4792,9 @@ class TiktokNote(TiktokBaseUploader):
                         continue
                     # ``sel`` clear: focus/click → select all → delete → type.
                     await _humanized_click(humanizer, locator)
-                    await humanizer.press("ControlOrMeta+A")
+                    await locator.select_text(timeout=budget.clamp_ms(30_000))
                     await humanizer.press("Delete")
                     await humanizer.type_text(self.title)
-                    return
                 except Exception as exc:
                     # Ambiguous targets are structural errors: never loop on
                     # them (the humanizer's stillOn gate already refused).
@@ -4800,7 +4807,11 @@ class TiktokNote(TiktokBaseUploader):
                     if _maybe_dispatched(exc):
                         raise
                     last_exc = exc
-            await page.wait_for_timeout(1000)
+                else:
+                    if await locator.input_value(timeout=budget.clamp_ms(30_000)) != self.title:
+                        raise RuntimeError("TikTok 图片帖标题回读不符，尚未点击发布。")
+                    return
+            await page.wait_for_timeout(budget.clamp_ms(1000))
         raise RuntimeError(
             "TikTok 图片帖 Title 输入框未找到或无法填写："
             f"tried={list(self._PHOTO_TITLE_CANDIDATES)!r} "

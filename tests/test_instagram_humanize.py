@@ -343,6 +343,12 @@ class Field:
     async def scroll_into_view_if_needed(self, **kwargs) -> None:
         self.page.timeline.add("scroll", self.name)
 
+    async def select_text(self, **kwargs) -> None:
+        self.page.keyboard.focus(self)
+        self.page.keyboard._select_all = True
+        self.page.keyboard.actions.append(("select_text",))
+        self.page.timeline.add("select_text", self.name)
+
     async def focus(self, **kwargs) -> None:
         self.focus_calls += 1
         self.page.timeline.add("focus", self.name)
@@ -574,7 +580,7 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
         await _type_caption(editor, "标题\n正文", humanizer)
 
         actions = page.keyboard.actions
-        self.assertEqual(actions[0], ("press", "ControlOrMeta+A"))
+        self.assertEqual(actions[0], ("select_text",))
         self.assertEqual(actions[1], ("press", "Delete"))
         self.assertIn(("insert_text", "标"), actions)
         self.assertIn(("insert_text", "题"), actions)
@@ -708,10 +714,10 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
 
         actions = page.keyboard.actions
         self.assertEqual(actions[0], ("press", "S"))
-        self.assertIn(("press", "ControlOrMeta+A"), actions)
+        self.assertIn(("select_text",), actions)
         self.assertIn(("press", "Backspace"), actions)
         self.assertLess(
-            actions.index(("press", "ControlOrMeta+A")),
+            actions.index(("select_text",)),
             actions.index(("press", "Backspace")),
         )
         self.assertEqual(entry.value, "Shanghai")
@@ -732,7 +738,7 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(field.blurs, 1)
             self.assertEqual(field.fills, [])
         self.assertEqual(
-            sum(1 for action in page.keyboard.actions if action == ("press", "ControlOrMeta+A")),
+            sum(1 for action in page.keyboard.actions if action == ("select_text",)),
             2,
         )
         self.assertEqual(
@@ -1525,8 +1531,8 @@ class InstagramHumanizeFastPathTests(unittest.IsolatedAsyncioTestCase):
             [("insert_text", "标题\n正文")],
         )
         self.assertEqual(
-            [action for action in page.keyboard.actions if action[0] == "press"],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            [action for action in page.keyboard.actions if action[0] in ("select_text", "press")],
+            [("select_text",), ("press", "Delete")],
         )
         self.assertEqual(entry.click_count, 1)
         # 导航入口的 hover 先于 click；关闭人类化时是直通 locator.hover。
@@ -1942,7 +1948,7 @@ class InstagramCollaboratorsHumanizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.timeline.kinds().count("up"), 3)
         self.assertEqual(
             page.keyboard.actions[:2],
-            [("press", "ControlOrMeta+A"), ("press", "Backspace")],
+            [("select_text",), ("press", "Backspace")],
         )
         self.assertEqual(page.timeline.payloads("pause").count(("pause", "after_type")), 1)
 

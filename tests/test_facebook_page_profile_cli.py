@@ -497,6 +497,9 @@ class ComposerLocator(Locator):
         return ''
     async def get_attribute(self, name): return 'step' if self.name == self.page.step else None
     async def focus(self): self.page.focused = self.kind
+    async def select_text(self, *, timeout=None):
+        assert self.page.focused == self.kind
+        self.page.selected_field = self.kind
     async def click(self, **kwargs):
         if self.kind == 'option' and not getattr(self.page.context, 'wrong_target', False):
             self.page.selected_page = self.name
@@ -524,6 +527,7 @@ class ComposerPage(Page):
         self.title, self.keyword = '', 'Prefilled keyword'
         self.publish_clicks, self.step, self.completion = 0, 0, True
         self.focused = None
+        self.selected_field = None
         context.author_page = getattr(context, 'author_page', 'Page A')
         self.keyboard = SimpleNamespace(press=self.press, insert_text=self.insert_text)
     @property
@@ -536,9 +540,10 @@ class ComposerPage(Page):
     def readback_caption(self): return self.observation(self.caption, getattr(self.context, 'caption_mutation', None))
     def readback_title(self): return self.observation(self.title, getattr(self.context, 'title_mutation', None))
     async def press(self, key):
-        if key == 'Delete':
+        if key == 'Delete' and self.selected_field == self.focused:
             if self.focused == 'caption': self.caption = ''
             if self.focused == 'title': self.title = ''
+            self.selected_field = None
     async def insert_text(self, text):
         if self.focused == 'caption': self.caption += text
         if self.focused == 'title': self.title += text
