@@ -2718,7 +2718,9 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             await self._set_original_declaration(page, humanizer=humanizer)
 
         if self.content_type:
-            await self._add_content_declaration(page, humanizer=humanizer)
+            await self.publish_budget.wait_for_upload(
+                self._add_content_declaration(page, humanizer=humanizer)
+            )
 
     async def _set_original_declaration(
         self, page: Page, *, humanizer: Humanizer
@@ -2891,6 +2893,7 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         except Exception as exc:
             reason = f"声明设置失败：{exc}"
 
+        self.publish_budget.check_pre_click()
         if reason is not None:
             raise RuntimeError(
                 _declaration_failure_message(
@@ -2931,11 +2934,10 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         """选项点击后，所属声明弹层必须已隐藏（菜单收起后才能回读）。"""
         menu = option.locator(XHS_DECLARATION_MENU_XPATH)
         try:
-            await menu.wait_for(
-                state="hidden",
-                timeout=self._wait_ms(XHS_DECLARATION_CONFIRM_TIMEOUT_MS),
+            await self.publish_budget.wait_for_upload(
+                menu.wait_for(state="hidden", timeout=XHS_DECLARATION_CONFIRM_TIMEOUT_MS)
             )
-        except Exception as exc:
+        except BrowserTimeoutError as exc:
             raise RuntimeError("内容类型声明菜单未收起") from exc
 
     async def _open_content_declaration_menu(

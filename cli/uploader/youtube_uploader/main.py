@@ -440,8 +440,9 @@ async def _type_with_hashtags(page: Page, humanizer: Humanizer, text: str) -> No
 _STUDIO_DRAFT_WRAPPERS = """editor => {
     const properties = ['fontWeight', 'fontStyle', 'fontSize', 'fontFamily', 'color', 'textDecorationLine', 'textTransform'];
     return [...editor.querySelectorAll(':not(br)')].filter(node => {
-        if (node.matches('a, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6')) return true;
         const style = getComputedStyle(node);
+        if (style.visibility !== 'visible' || (!node.getClientRects().length && style.display !== 'contents')) return false;
+        if (node.matches('a, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6')) return true;
         const parent = getComputedStyle(node.parentElement);
         return properties.some(property => style[property] !== parent[property]);
     }).length;
@@ -452,7 +453,7 @@ async def _clear_studio_draft_format(box: Locator, humanizer: Humanizer) -> None
     # Reselecting an empty paragraph resets Chromium's cached typing style.
     # Backspace on an empty list item removes one list level per keypress.
     await humanizer.press("Backspace")
-    await expect(box).to_have_text("")
+    await expect(box).to_have_text("", use_inner_text=True)
     wrappers = await box.evaluate(_STUDIO_DRAFT_WRAPPERS)
     while wrappers:
         await box.select_text()

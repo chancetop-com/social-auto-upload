@@ -107,6 +107,18 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
                 await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
                 self.assertEqual(await editor.locator("b, strong, i, em, li, .bold").count(), 0)
 
+    async def test_youtube_clears_rich_draft_with_a_retained_hidden_hint(self):
+        editor = self.page.locator("#editor")
+        await editor.evaluate("""el => {
+            el.innerHTML = '<strong>draft</strong>';
+            el.addEventListener('input', () => {
+                if (!el.innerText.trim()) el.innerHTML = '<div><br></div><span hidden style="font-weight:bold">hint</span>';
+            });
+        }""")
+        await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True,
+                             budget=PublishTimeoutBudget("YouTube", timeout_seconds=2))
+        await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
+
     async def test_youtube_waits_for_editor_to_exit_an_empty_list(self):
         editor = self.page.locator("#editor")
         await editor.evaluate("""el => {

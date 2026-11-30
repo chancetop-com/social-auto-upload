@@ -436,6 +436,26 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.page.locator(".date-picker input").input_value(), app.shoot_date)
                 self.assertEqual(await self.page.locator(".d-select-description").inner_text(), "人民公园")
 
+    async def test_menu_deadline_reaches_declaration_caller(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                app.content_type = "self-shot"
+                await self._open_self_shot_form(app)
+                trigger = self.page.locator("body")
+
+                async def settle_at_deadline(*args):
+                    app.publish_budget.deadline = time.monotonic() - 0.01
+
+                with (
+                    patch.object(app, "_open_content_declaration_menu", AsyncMock(return_value=trigger)),
+                    patch.object(app, "_click_declaration_option", AsyncMock(return_value=trigger)),
+                    patch.object(app, "_settle", settle_at_deadline),
+                    self.assertRaises(PreSubmitTimeout),
+                ):
+                    await app.apply_declarations(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
+
     async def test_self_shot_date_budget_expiry_reaches_declaration_caller(self):
         for platform in ("xiaohongshu-note", "rednote-note"):
             with self.subTest(platform=platform):
