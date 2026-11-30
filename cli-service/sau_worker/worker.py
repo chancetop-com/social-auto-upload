@@ -88,7 +88,10 @@ class Worker:
         self.report_lock = asyncio.Lock()
         root = os.environ.get("SAU_INSTALL_ROOT")
         self.state = Path(root) / "state" if root else None
-        self.installation = installation(Path(root), settings.auth.client_id) if self.state else None
+        self.installation = installation(Path(root)) if self.state else None
+        if self.installation:
+            settings.auth.device_id = self.installation["machineId"]
+            settings.auth.state_dir = self.state
         self.generation = os.environ.get("SAU_WORKER_GENERATION")
         self.children = Children(self.state) if self.state else None
 
@@ -156,8 +159,8 @@ class Worker:
         env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("GATEWAY_", "SAU_CLIENT_", "SAU_DESKTOP_"))
-            and key not in ("SAU_GITHUB_TOKEN", "SAU_GIT_SSH_KEY", "SAU_REPO_URL")
+            if not key.startswith(("GATEWAY_", "SAU_CLIENT_", "SAU_DESKTOP_", "SAU_BOOTSTRAP_"))
+            and key not in ("SAU_GITHUB_TOKEN", "SAU_GIT_SSH_KEY", "SAU_REPO_URL", "SAU_SESSION_TOKEN", "SAU_DEVICE_ID")
         }
         env.pop("SAU_WINDOW_CLOSED_FILE", None)
         if provider == "local-chrome" and (marker := local_close_marker.get()):

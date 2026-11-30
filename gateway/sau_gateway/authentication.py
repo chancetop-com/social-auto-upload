@@ -1,10 +1,8 @@
-"""Location Hub client authentication for the public desktop routes."""
+"""Kiosk-style HMAC + non-expiring session token authentication for public desktop routes."""
 import base64
 import hmac
-import json
 import os
 import time
-from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID
 
@@ -14,33 +12,15 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 
-def read_clients():
-    path = Path(os.environ.get("GATEWAY_CLIENTS_FILE", "/etc/gateway-auth/clients.json"))
+def signing_key():
+    raw = os.environ.get("GATEWAY_AUTH_SECRET_KEY", "")
     try:
-        clients = json.loads(path.read_bytes())
-        if not isinstance(clients, dict):
-            raise ValueError("expected a client map")
-        return clients
-    except FileNotFoundError:
-        # The dev Deployment mounts an optional Secret before its first enrollment.
-        return {}
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "Client registry unavailable") from exc
-
-
-def active_key(client_id):
-    client = read_clients().get(client_id)
-    if not isinstance(client, dict) or client.get("active") is not True or client.get("id") != client_id:
-        return None
-    try:
-        if str(UUID(client_id)) != client_id:
-            raise ValueError("expected a canonical installation ID")
-        key = base64.b64decode(client["secret_key"], validate=True)
-        if not key:
-            raise ValueError("missing client key")
-        return key
-    except (ValueError, KeyError, TypeError) as exc:
-        raise HTTPException(503, "Invalid client registry entry") from exc
+        key = base64.b64decode(raw, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(503, "Gateway auth secret is unavailable") from exc
+    if not key:
+        raise HTTPException(503, "Gateway auth secret is unavailable")
+    return key
 
 
 def blank(value):
@@ -71,32 +51,63 @@ def unauthorized(code, message):
     return JSONResponse({"error_code": code, "error_message": message, "status_code": 401}, status_code=401)
 
 
+async def verify_hmac(request: Request):
+    key = signing_key()
+    signature = request.headers.get("x-hmac")
+    if signature is None:
+        return unauthorized("MISSING_HMAC", "Missing x-hmac")
+    timestamp = request.headers.get("x-timestamp")
+    if timestamp is None:
+        return unauthorized("MISSING_TIMESTAMP", "Missing x-timestamp")
+    if not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) > 19:
+        return unauthorized("INVALID_TIMESTAMP", "Invalid timestamp")
+    if abs(time.time_ns() // 1_000_000 - int(timestamp)) > 300_000:
+        return unauthorized("INVALID_TIMESTAMP", "Invalid timestamp")
+    message = request_message(request, timestamp, await request.body())
+    expected = base64.b64encode(hmac.digest(key, message, "sha256")).decode("ascii")
+    if not signature.isascii() or not hmac.compare_digest(expected, signature):
+        return unauthorized("INVALID_HMAC", "Invalid HMAC")
+    return None
+
+
 class SignedRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def authenticated(request: Request):
-            client_id = request.headers.get("x-client-id")
-            if client_id is None:
-                return unauthorized("MISSING_CLIENT_ID", "Missing x-client-id")
-            key = await run_in_threadpool(active_key, client_id)
-            if key is None:
-                return unauthorized("INVALID_CLIENT", "Invalid client")
-            signature = request.headers.get("x-hmac")
-            if signature is None:
-                return unauthorized("MISSING_HMAC", "Missing x-hmac")
-            timestamp = request.headers.get("x-timestamp")
-            if timestamp is None:
-                return unauthorized("MISSING_TIMESTAMP", "Missing x-timestamp")
-            if not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) > 19:
-                return unauthorized("INVALID_TIMESTAMP", "Invalid timestamp")
-            if abs(time.time_ns() // 1_000_000 - int(timestamp)) > 300_000:
-                return unauthorized("INVALID_TIMESTAMP", "Invalid timestamp")
-            message = request_message(request, timestamp, await request.body())
-            expected = base64.b64encode(hmac.digest(key, message, "sha256")).decode("ascii")
-            if not signature.isascii() or not hmac.compare_digest(expected, signature):
-                return unauthorized("INVALID_HMAC", "Invalid HMAC")
-            request.state.client_id = UUID(client_id)
+            failure = await verify_hmac(request)
+            if failure is not None:
+                return failure
             return await handler(request)
 
         return authenticated
+
+
+def session_signed_route(store):
+    class SessionSignedRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+
+            async def authenticated(request: Request):
+                failure = await verify_hmac(request)
+                if failure is not None:
+                    return failure
+                token_header = request.headers.get("x-session-token")
+                if token_header is None:
+                    return unauthorized("MISSING_SESSION_TOKEN", "Missing x-session-token")
+                try:
+                    token = UUID(token_header)
+                except ValueError:
+                    return unauthorized("INVALID_SESSION_TOKEN", "Invalid session token")
+                if str(token) != token_header:
+                    return unauthorized("INVALID_SESSION_TOKEN", "Invalid session token")
+                session = await run_in_threadpool(store.auth_session, token)
+                if session is None:
+                    return unauthorized("INVALID_SESSION_TOKEN", "Invalid session token")
+                request.state.client_id = session["deviceId"]
+                request.state.session_token = session["token"]
+                return await handler(request)
+
+            return authenticated
+
+    return SessionSignedRoute

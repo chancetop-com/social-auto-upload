@@ -43,6 +43,12 @@ class Installation(WireModel):
     batchId: UUID | None = None
 
 
+class CreateAuthSession(WireModel):
+    deviceId: UUID
+    token: UUID | None = None
+    version: Identifier | None = None
+
+
 class Session(WireModel):
     installation: Installation | None = None
     mode: Literal["worker", "self-check"] = "worker"

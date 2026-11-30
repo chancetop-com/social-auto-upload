@@ -60,10 +60,11 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
                 )
             }
             assert "alembic_version" in tables
+            assert "client_session" in tables
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert len(Base.metadata.tables) == 8
+            assert len(Base.metadata.tables) == 9
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
             assert version == "0001_initial_schema"

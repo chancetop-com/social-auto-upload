@@ -14,7 +14,7 @@ import sys
 import tarfile
 import threading
 from importlib.metadata import version
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -332,28 +332,33 @@ def stage(root, assignment, *, builder=build_runtime, check=probe):
     atomic_write(versions / "switch", assignment["revision"])
 
 
-def enroll_machine(state, client_id):
+def ensure_machine_id(state, preferred=None):
     identity = state / "machine-id"
+    candidate = preferred or str(uuid4())
+    if str(UUID(candidate)) != candidate:
+        raise ValueError("machine-id must be a canonical lowercase UUID")
     if not identity.exists():
         with lock(state / "machine.lock") as acquired:
             if acquired and not identity.exists():
-                atomic_write(identity, client_id)
+                atomic_write(identity, candidate)
     if not identity.is_file():
         raise ValueError("Another process is initializing the machine identity; retry")
-    if str(UUID(identity.read_text().strip())) != client_id:
-        raise ValueError("SAU_CLIENT_ID does not match this installation's machine-id")
+    actual = identity.read_text().strip()
+    if str(UUID(actual)) != actual:
+        raise ValueError("Invalid machine-id on disk")
+    return actual
 
 
-def installation(root, client_id):
+def installation(root):
     program = root / "program"
     marker = program / "release.revision"
     if not marker.exists():
         return None
     state = root / "state"
-    enroll_machine(state, client_id)
+    machine_id = ensure_machine_id(state)
     manifest = read(program / "release.json")
     observed = {
-        "machineId": client_id,
+        "machineId": machine_id,
         "revision": marker.read_text().strip(),
         "target": manifest["target"],
     }
@@ -377,9 +382,9 @@ def assignment_for(value, target):
     return result
 
 
-def progress_body(root, batch, phase, *, client_id, **extra):
+def progress_body(root, batch, phase, **extra):
     return {key: batch[key] for key in ("releaseId", "batchId")} | {
-        "machineId": installation(root, client_id)["machineId"],
+        "machineId": installation(root)["machineId"],
         "phase": phase,
         **extra,
     }
@@ -400,7 +405,7 @@ class ReleaseAgent:
         return response.json()
 
     def progress(self, batch, phase, **extra):
-        return self.post("progress", progress_body(self.root, batch, phase, client_id=self.auth.client_id, **extra))
+        return self.post("progress", progress_body(self.root, batch, phase, **extra))
 
     def clear(self):
         # Only the supervisor clears the previous program and the assignment.
@@ -414,7 +419,7 @@ class ReleaseAgent:
         self.pending.unlink(missing_ok=True)
 
     def discover(self):
-        observed = installation(self.root, self.auth.client_id)
+        observed = installation(self.root)
         if not observed:
             return
         observed.pop("batchId", None)
@@ -479,7 +484,7 @@ class ReleaseAgent:
             if not self.progress(batch, "staging")["active"]:
                 self.clear()
                 return False
-            actual = installation(self.root, self.auth.client_id)
+            actual = installation(self.root)
             if any(batch[k] != actual[k] for k in ("revision", "target")):
 
                 def check_grant(image, pinned):

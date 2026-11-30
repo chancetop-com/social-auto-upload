@@ -52,12 +52,16 @@ def installation(tmp_path):
             data = json.loads(body)
             if self.path.startswith(("/session", "/publish-task")):
                 assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
+                assert self.headers.get("x-session-token") == CREDENTIALS["SAU_SESSION_TOKEN"]
             if self.path == "/browser/list":
                 assert self.headers.get("x-hmac") is None
                 reply = {"success": True, "data": {"list": [{"id": "win"}]}} if local.ready else {"success": False}
             elif not local.online:
                 self.send_error(503)
                 return
+            elif self.path == "/auth/session":
+                assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
+                reply = {"token": CREDENTIALS["SAU_SESSION_TOKEN"], "deviceId": data["deviceId"]}
             elif self.path == "/session":
                 local.reports.append(data)
                 reply = {}

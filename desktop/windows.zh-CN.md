@@ -67,7 +67,7 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & (Join-Path $InstallRoot 'cli-service.cmd') status
 ```
 
-引导程序从配置的 Gateway 查询已批准的 Windows x64 包，核验 SHA-256 后安装。全新环境可以由首台参加验证。`state\machine-id` 保存登记的客户端 ID，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
+引导程序从配置的 Gateway 查询已批准的 Windows x64 版本，直接从 GitHub 拉取对应 commit 并在本地 `uv` 虚拟环境中安装。全新环境可以由首台参加验证。`state\machine-id` 与 `state\session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
 
 发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例），直接向网关登记 Git 提交：
 

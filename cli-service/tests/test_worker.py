@@ -104,3 +104,36 @@ def test_location_hub_signature_matches_bytes_sent(monkeypatch):
         request = client.post(url, content='{ "caption":"雪" }'.encode(), auth=GatewayAuth.from_env(CLIENT_ENV)).request
     assert request.headers["x-hmac"] == "J3hdGakQ3aNbQWiGMwixK7dkywnlczCoID+Qzdzuwq8="
     assert request.headers["x-timestamp"] == "1734345555123"
+
+
+def test_gateway_auth_exchanges_and_persists_session_token(tmp_path):
+    from sau_worker.auth import GatewayAuth
+
+    state = tmp_path / "state"
+    state.mkdir()
+    calls = []
+    issued = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+    def handler(request):
+        calls.append((request.url.path, request.headers.get("x-session-token")))
+        if request.url.path == "/auth/session":
+            assert request.headers.get("x-hmac")
+            assert request.headers.get("x-timestamp")
+            return httpx.Response(200, json={"token": issued, "deviceId": json.loads(request.content)["deviceId"]})
+        return httpx.Response(200, json={"ok": True})
+
+    env = {
+        "SAU_CLIENT_ID": CLIENT_ENV["SAU_CLIENT_ID"],
+        "SAU_CLIENT_SECRET": CLIENT_ENV["SAU_CLIENT_SECRET"],
+        "SAU_INSTALL_ROOT": str(tmp_path),
+    }
+    auth = GatewayAuth.from_env(env)
+    with httpx.Client(base_url="https://gateway.test", transport=httpx.MockTransport(handler)) as client:
+        assert client.post("/session", json={}, auth=auth).json() == {"ok": True}
+        assert client.post("/publish-task/claim", json={}, auth=auth).json() == {"ok": True}
+    assert calls == [
+        ("/auth/session", None),
+        ("/session", issued),
+        ("/publish-task/claim", issued),
+    ]
+    assert (state / "session-token").read_text() == issued

@@ -13,7 +13,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
-from gateway_fixture import desktop_auth, tls_ingress, write_registry
+from gateway_fixture import SHARED_CLIENT_ID, SHARED_SECRET_KEY, desktop_auth, tls_ingress
 
 
 @pytest.fixture
@@ -28,13 +28,17 @@ def image_fixture(tmp_path):
     docker_host = os.environ.get('GATEWAY_TEST_PG_HOST', 'host.docker.internal')
     docker_port = os.environ.get('GATEWAY_TEST_PG_PORT', conninfo_to_dict(admin).get('port', '5432'))
     dsn = make_conninfo(host=docker_host, port=docker_port, dbname=owner, user=owner, password=password)
-    registry = write_registry(tmp_path / 'clients.json')
-    env = dict(os.environ, GATEWAY_DATABASE_URL=dsn)
+    env = dict(
+        os.environ,
+        GATEWAY_DATABASE_URL=dsn,
+        GATEWAY_AUTH_CLIENT_ID=SHARED_CLIENT_ID,
+        GATEWAY_AUTH_SECRET_KEY=SHARED_SECRET_KEY,
+    )
 
     def docker(*args, check=True):
         return subprocess.run(['docker', *args], env=env, capture_output=True, text=True, check=check).stdout.strip()
 
-    args = ['-e', 'GATEWAY_DATABASE_URL', '-v', f'{registry}:/etc/gateway-auth/clients.json:ro']
+    args = ['-e', 'GATEWAY_DATABASE_URL', '-e', 'GATEWAY_AUTH_CLIENT_ID', '-e', 'GATEWAY_AUTH_SECRET_KEY']
     if os.environ.get('GATEWAY_TEST_IMAGE_REDIS_URL'):
         env.update(GATEWAY_REDIS_URL=os.environ['GATEWAY_TEST_IMAGE_REDIS_URL'],
                    GATEWAY_REDIS_CHANNEL='test:publish-task-gateway-web-api:' + container)

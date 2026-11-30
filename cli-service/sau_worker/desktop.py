@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from . import __version__
 from .state import atomic_write, lock, read, write
 from .host import write_host
-from .rollout import assignment_for, enroll_machine, verify_image
+from .rollout import assignment_for, ensure_machine_id, verify_image
 from .login import native_login
 from .supervisor import claimed_worker, drain, interpreter, local_status, start, supervise
 from .__main__ import main as worker_main
@@ -58,7 +58,10 @@ def configure(state, env, prompt=getpass):
             values[key] = prompt(f"{key}: ").strip()
             if not values[key]:
                 raise ValueError(f"Missing {key}")
-    enroll_machine(state, selected.auth.client_id)
+    ensure_machine_id(state, preferred=env.get("SAU_BOOTSTRAP_MACHINE_ID"))
+    bootstrap_token = (env.get("SAU_BOOTSTRAP_SESSION_TOKEN") or "").strip()
+    if bootstrap_token and not (state / "session-token").exists():
+        atomic_write(state / "session-token", bootstrap_token)
     atomic_write(state / "settings.json", json.dumps(values))
     return values
 

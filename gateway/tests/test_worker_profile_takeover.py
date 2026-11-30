@@ -124,7 +124,7 @@ class MobileNetwork(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request):
         # FBR dev publishes only these two path prefixes for desktop traffic.
         if ("x-hmac" in request.headers
-                and request.url.path.split("/")[1] not in ("session", "publish-task")):
+                and request.url.path.split("/")[1] not in ("auth", "session", "publish-task")):
             return httpx.Response(404, request=request)
         if self.offline and request.url.path == '/publish-task/profile-lease/renew':
             raise httpx.ConnectError('fixture disconnect', request=request)

@@ -91,8 +91,9 @@ def test_observation_reads_current_revision_and_keeps_machine_id_across_sessions
     program.mkdir()
     (program / "release.json").write_text(json.dumps({"revision": "a" * 40, "target": "macos-arm64"}))
     (program / "release.revision").write_text("a" * 40)
-    before = installation(tmp_path, CLIENT_ID)
-    assert before == {"machineId": CLIENT_ID, "revision": "a" * 40, "target": "macos-arm64"}
+    before = installation(tmp_path)
+    assert before["revision"] == "a" * 40 and before["target"] == "macos-arm64"
+    assert (state / "machine-id").read_text().strip() == before["machineId"]
     (state / "upgrade.json").write_text(
         json.dumps(
             {
@@ -103,10 +104,10 @@ def test_observation_reads_current_revision_and_keeps_machine_id_across_sessions
             }
         )
     )
-    assert installation(tmp_path, CLIENT_ID) == before
+    assert installation(tmp_path) == before
     (program / "release.json").write_text(json.dumps({"revision": "b" * 40, "target": "macos-arm64"}))
     (program / "release.revision").write_text("b" * 40)
-    assert installation(tmp_path, CLIENT_ID) == {**before, "batchId": "batch", "revision": "b" * 40}
+    assert installation(tmp_path) == {**before, "batchId": "batch", "revision": "b" * 40}
 
 
 def test_grant_drains_before_staging_and_transient_error_does_not_switch(tmp_path, monkeypatch):
@@ -227,16 +228,19 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
             wire_body = self.rfile.read(int(self.headers["Content-Length"]))
             assert_signed(self.headers, "POST", "127.0.0.1", self.path, wire_body)
             requests.append((self.path, json.loads(wire_body)))
-            body = json.dumps(
-                {
-                    "approved": {
-                        "releaseId": str(uuid4()),
-                        "revision": "b" * 40,
-                        "target": "wrong-target",
-                        "version": "0.1.0",
-                    },
-                }
-            ).encode()
+            if self.path == "/auth/session":
+                body = json.dumps({"token": str(uuid4()), "deviceId": requests[-1][1]["deviceId"]}).encode()
+            else:
+                body = json.dumps(
+                    {
+                        "approved": {
+                            "releaseId": str(uuid4()),
+                            "revision": "b" * 40,
+                            "target": "wrong-target",
+                            "version": "0.1.0",
+                        },
+                    }
+                ).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -276,9 +280,10 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
         finally:
             peer.shutdown()
     assert run.returncode, run.stdout
-    assert requests[0][0] == "/session/release/discover"
-    assert requests[0][1]["machineId"] == CLIENT_ID
+    assert [path for path, _ in requests] == ["/auth/session", "/session/release/discover"]
+    assert requests[0][1]["deviceId"] == requests[1][1]["machineId"]
     assert not (root / "state/machine-id").exists()
+    assert not (root / "state/session-token").exists()
     assert not (root / "program").exists()
     assert "release revision or target" in run.stderr.lower()
 

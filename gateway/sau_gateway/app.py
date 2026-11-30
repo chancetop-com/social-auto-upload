@@ -7,13 +7,13 @@ import httpx
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from .authentication import SignedRoute, read_clients
+from .authentication import SignedRoute, session_signed_route, signing_key
 
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
 from .wakeups import Wakeups
-from .database import Conflict, Missing, Store
-from .models import PreparedStart, CheckTarget, CheckTask, Claim, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
+from .database import Conflict, DeviceMismatch, InvalidSessionToken, Missing, Store
+from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
 
 
 def create_apps(stopping: asyncio.Event):
@@ -32,7 +32,8 @@ def create_apps(stopping: asyncio.Event):
 
     public = FastAPI(lifespan=lifespan, **options)
     internal = FastAPI(**options)
-    desktop = APIRouter(route_class=SignedRoute)
+    auth_router = APIRouter(route_class=SignedRoute)
+    desktop = APIRouter(route_class=session_signed_route(store))
     releases.register(desktop, internal, store)
 
     @public.exception_handler(Missing)
@@ -45,14 +46,32 @@ def create_apps(stopping: asyncio.Event):
     async def conflict(request, exc):
         return JSONResponse({"detail": "Session does not hold this claim"}, status_code=409)
 
+    @public.exception_handler(InvalidSessionToken)
+    async def invalid_session_token(request, exc):
+        return JSONResponse(
+            {"error_code": "INVALID_SESSION_TOKEN", "error_message": "Invalid session token", "status_code": 401},
+            status_code=401,
+        )
+
+    @public.exception_handler(DeviceMismatch)
+    async def device_mismatch(request, exc):
+        return JSONResponse(
+            {"error_code": "DEVICE_ID_NOT_MATCH", "error_message": "Device ID does not match session token", "status_code": 400},
+            status_code=400,
+        )
+
     @public.get("/health-check")
     @internal.get("/health-check")
     def ready():
         if stopping.is_set():
             raise HTTPException(503, "Gateway is draining")
-        read_clients()
+        signing_key()
         store.ready()
         return {"status": "ready"}
+
+    @auth_router.post("/auth/session")
+    def create_auth_session(body: CreateAuthSession):
+        return store.create_auth_session(body.deviceId, token=body.token, version=body.version)
 
     @desktop.post("/session")
     def report(session: Session, request: Request):
@@ -204,5 +223,6 @@ def create_apps(stopping: asyncio.Event):
         await wakeups.publish()
         return record
 
+    public.include_router(auth_router)
     public.include_router(desktop)
     return public, internal

@@ -5,13 +5,13 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
-from gateway_fixture import live_gateway, write_registry
+from gateway_fixture import SHARED_CLIENT_ID, SHARED_SECRET_KEY, live_gateway
 
 from sau_gateway.database import migrate
 
 
 @pytest.fixture
-def gateway_env(monkeypatch, tmp_path):
+def gateway_env(monkeypatch):
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:
         pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -21,7 +21,8 @@ def gateway_env(monkeypatch, tmp_path):
     try:
         dsn = make_conninfo(root, options="-c search_path=" + schema)
         monkeypatch.setenv("GATEWAY_DATABASE_URL", dsn)
-        monkeypatch.setenv("GATEWAY_CLIENTS_FILE", str(write_registry(tmp_path / "clients.json")))
+        monkeypatch.setenv("GATEWAY_AUTH_CLIENT_ID", SHARED_CLIENT_ID)
+        monkeypatch.setenv("GATEWAY_AUTH_SECRET_KEY", SHARED_SECRET_KEY)
         migrate(dsn)
         migrate(dsn)
         yield dsn

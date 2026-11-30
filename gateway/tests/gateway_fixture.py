@@ -21,23 +21,20 @@ from sau_worker.auth import GatewayAuth
 
 
 MACHINES = tuple(str(UUID(int=i)) for i in range(1, 9))
+SHARED_CLIENT_ID = "00000000-0000-4000-8000-000000000001"
+SHARED_SECRET_KEY = base64.b64encode(b"gateway-fixture-shared-secret-32").decode()
 
 
 def credentials(machine=MACHINES[0]):
-    # Give every synthetic machine its own reproducible test signing key.
-    key = base64.b64encode(hashlib.sha256(machine.encode()).digest()).decode()
-    return {"SAU_CLIENT_ID": machine, "SAU_CLIENT_SECRET": key}
+    return {
+        "SAU_CLIENT_ID": SHARED_CLIENT_ID,
+        "SAU_CLIENT_SECRET": SHARED_SECRET_KEY,
+        "SAU_DEVICE_ID": machine,
+    }
 
 
 def desktop_auth(machine=MACHINES[0]):
     return GatewayAuth.from_env(credentials(machine))
-
-
-def write_registry(path):
-    clients = {machine: {"id": machine, "secret_key": credentials(machine)["SAU_CLIENT_SECRET"],
-                         "platform": "DESKTOP", "active": True} for machine in MACHINES}
-    path.write_text(json.dumps(clients))
-    return path
 
 
 @dataclass

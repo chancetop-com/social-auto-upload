@@ -1,5 +1,6 @@
 from importlib.resources import files
 import os
+from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
@@ -9,7 +10,7 @@ from sqlalchemy.types import DateTime
 
 from . import leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
-from .schema import DesktopSession, Occurrence, build_engine
+from .schema import ClientSession, DesktopSession, Occurrence, build_engine
 
 
 class Missing(Exception):
@@ -17,6 +18,14 @@ class Missing(Exception):
 
 
 class Conflict(Exception):
+    pass
+
+
+class InvalidSessionToken(Exception):
+    pass
+
+
+class DeviceMismatch(Exception):
     pass
 
 
@@ -88,6 +97,61 @@ class Store:
     def ready(self):
         with self.connect() as db:
             db.execute(select(DesktopSession.client_id).limit(0))
+            db.execute(select(ClientSession.token).limit(0))
+
+    def create_auth_session(self, device_id, token=None, version=None):
+        with self.connect() as db:
+            if token is not None:
+                existing = one(
+                    db.execute(
+                        select(
+                            ClientSession.token,
+                            ClientSession.device_id,
+                            ClientSession.active,
+                        ).where(ClientSession.token == token)
+                    )
+                )
+                if existing is not None:
+                    if not existing["active"]:
+                        raise InvalidSessionToken()
+                    if existing["device_id"] != device_id:
+                        raise DeviceMismatch()
+                    values = {"updated_at": func.clock_timestamp()}
+                    if version is not None:
+                        values["version"] = version
+                    db.execute(
+                        update(ClientSession)
+                        .where(ClientSession.token == token)
+                        .values(**values)
+                    )
+                    return {"token": existing["token"], "deviceId": existing["device_id"]}
+            new_token = uuid4()
+            db.execute(
+                pg_insert(ClientSession).values(
+                    token=new_token,
+                    device_id=device_id,
+                    version=version,
+                    active=True,
+                )
+            )
+            return {"token": new_token, "deviceId": device_id}
+
+    def auth_session(self, token):
+        with self.connect() as db:
+            row = one(
+                db.execute(
+                    select(
+                        ClientSession.token,
+                        ClientSession.device_id,
+                    ).where(
+                        ClientSession.token == token,
+                        ClientSession.active.is_(True),
+                    )
+                )
+            )
+            if row is None:
+                return None
+            return {"token": row["token"], "deviceId": row["device_id"]}
 
     def require_owner(self, session_id, client_id):
         # The owner is immutable for the lifetime of the session.

@@ -56,7 +56,7 @@ def installed_services(tmp_path_factory, installations):
 @pytest.fixture
 def installed_gateway(gateway_env, installed_services, tmp_path):
     _, python = installed_services
-    env = {k: os.environ[k] for k in ("PATH", "GATEWAY_CLIENTS_FILE", "GATEWAY_DATABASE_URL")}
+    env = {k: os.environ[k] for k in ("PATH", "GATEWAY_AUTH_CLIENT_ID", "GATEWAY_AUTH_SECRET_KEY", "GATEWAY_DATABASE_URL")}
     gateway_cli = python.parent / "publish-task-gateway-web-api"
     subprocess.run([gateway_cli, "migrate"], env=env, cwd=tmp_path, check=True)
     with socket.socket() as public_sock, socket.socket() as internal_sock:
