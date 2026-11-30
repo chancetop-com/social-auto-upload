@@ -84,10 +84,15 @@ PROMPT_DISMISS_TEXT = re.compile(
     re.IGNORECASE,
 )
 # 配文页独有 Lexical 编辑器；data-lexical-editor 缺失时仍可凭 contenteditable+textbox 回退。
-INSTAGRAM_CAPTION_EDITOR = (
+_LEXICAL_CAPTION_EDITOR = (
     '[contenteditable="true"][role="textbox"][data-lexical-editor="true"]'
 )
 INSTAGRAM_CAPTION_EDITOR_FALLBACK = '[contenteditable="true"][role="textbox"]'
+# Re-evaluate the preference on each lookup, including after a composer remount.
+INSTAGRAM_CAPTION_EDITOR = (
+    f'{_LEXICAL_CAPTION_EDITOR}, '
+    f':scope:not(:has({_LEXICAL_CAPTION_EDITOR})) {INSTAGRAM_CAPTION_EDITOR_FALLBACK}'
+)
 # 创建页可操作性探测：只认 role=dialog / 原生 dialog[open]，一次快照取
 # 可见性、祖先 aria-hidden、是否含配文编辑器与首行文案。前台「放弃帖子？」
 # 覆盖创建页时，编辑器仍在 DOM 且可能仍有盒模型，必须显式看祖先 aria-hidden
@@ -245,14 +250,6 @@ async def _primary_action(dialog: Locator, *, publish: bool = False) -> Locator:
     return dialog.get_by_role('button', name=name)
 
 
-async def _caption_editor(dialog: Locator) -> Locator:
-    """返回配文编辑器；Lexical 标记缺失时退回 contenteditable 文本框。"""
-    return await _first_present(
-        dialog.locator(INSTAGRAM_CAPTION_EDITOR),
-        dialog.locator(INSTAGRAM_CAPTION_EDITOR_FALLBACK),
-    )
-
-
 def _dialog_label(dialog: dict) -> str:
     """取对话框首段可见文案，用于遮挡失败信息。"""
     text = str(dialog.get('text') or '').strip()
@@ -267,9 +264,7 @@ async def _composer_obstruction(page: Page) -> str | None:
     「放弃帖子？」）或创建页祖先 ``aria-hidden=true`` 都表示当前编辑器
     不可核对，必须停在 Share 前，不能把读不到开关误记成默认关闭。
     """
-    editor_selector = (
-        f'{INSTAGRAM_CAPTION_EDITOR}, {INSTAGRAM_CAPTION_EDITOR_FALLBACK}'
-    )
+    editor_selector = INSTAGRAM_CAPTION_EDITOR_FALLBACK
     try:
         dialogs = await page.evaluate(_COMPOSER_JS, editor_selector)
     except Exception:
@@ -989,7 +984,7 @@ class InstagramUploader:
             )
         # data-lexical-editor 标识真实正文编辑器；缺失时退回 contenteditable 文本框，
         # 仍限定当前创建弹窗，避免命中评论输入框。
-        editor = await _caption_editor(dialog)
+        editor = dialog.locator(INSTAGRAM_CAPTION_EDITOR)
         await expect(editor).to_have_count(
             1, timeout=budget.clamp_ms(30_000)
         )
@@ -1291,7 +1286,7 @@ class InstagramUploader:
             await self._reject_obscured_composer(page)
         # 配文页独有 Lexical 编辑器；标题栏唯一主动作此时是分享。
         dialog = page.get_by_role('dialog')
-        editor = await _caption_editor(dialog)
+        editor = dialog.locator(INSTAGRAM_CAPTION_EDITOR)
         caption = self._caption()
         # 清空后逐字写入（>1000 码点整段 insert_text），随后按渲染文本回读。
         await _type_caption(editor, caption, humanizer, budget=budget)

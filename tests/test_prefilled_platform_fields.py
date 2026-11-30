@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from patchright.async_api import async_playwright
 
-from uploader.meta_uploader.insgraph_uploader.main import _read_back_caption, _type_caption
+from uploader.meta_uploader.insgraph_uploader.main import INSTAGRAM_CAPTION_EDITOR, _read_back_caption, _type_caption
 from uploader.publish_timeout import PublishTimeoutBudget
 from uploader.rednote_uploader.main import RednoteVideo
 from uploader.tk_uploader.main_chrome import TiktokNote
@@ -107,6 +107,22 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
                 await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
                 self.assertEqual(await editor.locator("b, strong, i, em, li, .bold").count(), 0)
 
+    async def test_youtube_waits_for_editor_to_exit_an_empty_list(self):
+        editor = self.page.locator("#editor")
+        await editor.evaluate("""el => {
+            el.innerHTML = '<ul><li>draft</li></ul>';
+            el.addEventListener('keydown', event => {
+                if (event.key !== 'Backspace' || el.textContent || !el.querySelector('li')) return;
+                event.preventDefault();
+                el.dataset.outdents = Number(el.dataset.outdents || 0) + 1;
+                setTimeout(() => el.innerHTML = '<div><br></div>', 90);
+            });
+        }""")
+        await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True)
+        await _verify_editable(self.page, "#editor", "NEW", label="简介", multiline=True)
+        self.assertEqual(await editor.get_attribute("data-outdents"), "1")
+        self.assertEqual(await editor.locator("li").count(), 0)
+
     async def test_youtube_replaces_draft_when_editor_keeps_empty_paragraph(self):
         editor = self.page.locator("#editor")
         await editor.evaluate("""el => {
@@ -143,6 +159,8 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         for markup, expected in (
             ('<div style="text-transform:uppercase">#topic</div>\n<div>last</div>', "#TOPIC\nlast"),
             ('<div>first\nline</div><div><br></div>', "first line\n"),
+            ('<div>first</div><div></div><div>last</div>', "first\nlast"),
+            ('<div>first</div><div><span hidden>hint</span></div><div>last</div>', "first\nlast"),
         ):
             with self.subTest(markup=markup):
                 await self.page.locator("#editor").evaluate("(el, html) => el.innerHTML = html", markup)
@@ -166,6 +184,22 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
                 editor, "ready", budget=PublishTimeoutBudget("Instagram")
             )
         self.assertEqual(result, "ready")
+
+    async def test_instagram_uses_fallback_when_lexical_marker_disappears(self):
+        await self.page.set_content("""
+            <div role="dialog"><div contenteditable="true" role="textbox">other</div>
+            <div contenteditable="true" role="textbox" data-lexical-editor="true">draft</div></div>
+        """)
+        editor = self.page.get_by_role("dialog").locator(INSTAGRAM_CAPTION_EDITOR)
+        self.assertEqual(await editor.inner_text(), "draft")
+        await editor.evaluate("""el => setTimeout(() => {
+            const next = el.cloneNode();
+            next.removeAttribute('data-lexical-editor');
+            next.textContent = 'ready';
+            el.parentElement.replaceChildren(next);
+        }, 60)""")
+        self.assertEqual(await _read_back_caption(editor, "ready", budget=PublishTimeoutBudget("IG", timeout_seconds=0.5)),
+                         "ready")
 
     async def test_instagram_accepts_caption_revealed_by_the_editor(self):
         editor = self.page.locator("#editor")

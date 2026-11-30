@@ -56,7 +56,7 @@ from utils.dom import ensure_in_viewport
 from utils.dom import resolve
 from utils.dom import wait_dom_quiet
 from utils.dom import wait_resolved
-from utils.errors import LocationVerificationError, LoginRequiredError
+from utils.errors import LocationVerificationError, LoginRequiredError, PreSubmitTimeout
 from utils.local_browser import resolve_headless
 from utils.local_browser_session import local_browser_session
 from utils.humanize import MAYBE_DISPATCHED
@@ -2805,6 +2805,8 @@ class RednoteBaseUploader(BaseVideoUploader):
         except ElementUnusableError as exc:
             target = "内容类型声明入口" if phase == "entry" else "声明选项"
             reason = f"{target}不可用：{getattr(exc, 'reason', '') or exc}"
+        except PreSubmitTimeout:
+            raise
         except Exception as exc:
             reason = f"声明设置失败：{exc}"
 
@@ -2978,8 +2980,8 @@ class RednoteBaseUploader(BaseVideoUploader):
         await self._settle(page, REDNOTE_DECLARATION_DATE_SETTLE_MS)
         await humanizer.press("Enter")
         try:
-            await expect(date_input).to_have_value(
-                self.shoot_date, timeout=self._wait_ms(REDNOTE_DECLARATION_MODAL_TIMEOUT_MS)
+            await self.publish_budget.wait_for_upload(
+                expect(date_input).to_have_value(self.shoot_date, timeout=REDNOTE_DECLARATION_MODAL_TIMEOUT_MS)
             )
         except AssertionError as exc:
             raise RuntimeError("拍摄日期回读不符，尚未点击发布") from exc

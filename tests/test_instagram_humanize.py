@@ -61,7 +61,6 @@ from uploader.meta_uploader.insgraph_uploader.controls.location import (
 from uploader.meta_uploader.insgraph_uploader.controls.toggles import SwitchControl
 from uploader.meta_uploader.insgraph_uploader.main import (
     INSTAGRAM_CAPTION_EDITOR,
-    INSTAGRAM_CAPTION_EDITOR_FALLBACK,
     INSTAGRAM_PRIMARY_ACTION_NAME,
     InstagramUploader,
     _dismiss_optional_prompt,
@@ -798,8 +797,6 @@ class PublishDispatchGuardTests(unittest.IsolatedAsyncioTestCase):
             )
             app._humanizer_instance = humanizer
             with patch.object(
-                instagram_main, "_caption_editor", AsyncMock(return_value=share)
-            ), patch.object(
                 instagram_main, "_type_caption", AsyncMock()
             ), patch.object(
                 instagram_main, "_read_back_caption", AsyncMock()
@@ -820,7 +817,8 @@ class PublishDispatchGuardTests(unittest.IsolatedAsyncioTestCase):
     def _scene(self):
         page = _page()
         share = page.add("share", Field("share", page=page))
-        page.add("role:dialog", Field("dialog", page=page))
+        editor = Field("editor", page=page)
+        page.add("role:dialog", Field("dialog", page=page, children={INSTAGRAM_CAPTION_EDITOR: editor}))
         return page, share
 
     async def test_share_after_mouse_down_maps_to_unknown(self):
@@ -894,12 +892,12 @@ class PublishAttemptedTests(unittest.IsolatedAsyncioTestCase):
     def _scene(self, page=None):
         page = page if page is not None else _page()
         share = page.add("share", Field("share", page=page))
-        page.add("role:dialog", Field("dialog", page=page))
+        editor = Field("editor", page=page)
+        page.add("role:dialog", Field("dialog", page=page, children={INSTAGRAM_CAPTION_EDITOR: editor}))
         return page, share
 
     def _patch_common(self, page, share):
         return (
-            patch.object(instagram_main, "_caption_editor", AsyncMock(return_value=None)),
             patch.object(instagram_main, "_type_caption", AsyncMock()),
             patch.object(instagram_main, "dismiss_suggestions", AsyncMock()),
             patch.object(
@@ -1606,7 +1604,6 @@ class InstagramSuggestionPopoverTests(unittest.IsolatedAsyncioTestCase):
             children={
                 "role:heading:level=1": heading,
                 INSTAGRAM_CAPTION_EDITOR: editor,
-                INSTAGRAM_CAPTION_EDITOR_FALLBACK: editor,
                 f"role:button:{INSTAGRAM_PRIMARY_ACTION_NAME}": share,
             },
         )

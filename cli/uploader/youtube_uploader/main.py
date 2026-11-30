@@ -13,7 +13,7 @@ the dedicated persistent browser Profile retains the session for later uploads.
 import asyncio
 from pathlib import Path
 
-from patchright.async_api import BrowserContext, Page, Playwright, async_playwright
+from patchright.async_api import BrowserContext, Locator, Page, Playwright, async_playwright, expect
 
 from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
@@ -327,12 +327,8 @@ _STUDIO_EDITOR_TEXT = r"""editor => {
         }
         const block = style.visibility === 'visible' && ['block', 'list-item', 'flow-root'].includes(style.display);
         if (block) finishLine();
-        const start = lines.length;
         node.childNodes.forEach(visit);
-        if (block) {
-            finishLine();
-            if (lines.length === start) lines.push('');
-        }
+        if (block) finishLine();
     }
     editor.childNodes.forEach(visit);
     finishLine();
@@ -452,6 +448,21 @@ _STUDIO_DRAFT_WRAPPERS = """editor => {
 }"""
 
 
+async def _clear_studio_draft_format(box: Locator, humanizer: Humanizer) -> None:
+    # Reselecting an empty paragraph resets Chromium's cached typing style.
+    # Backspace on an empty list item removes one list level per keypress.
+    await humanizer.press("Backspace")
+    await expect(box).to_have_text("")
+    wrappers = await box.evaluate(_STUDIO_DRAFT_WRAPPERS)
+    while wrappers:
+        await box.select_text()
+        await humanizer.press("Backspace")
+        while (remaining := await box.evaluate(_STUDIO_DRAFT_WRAPPERS)) >= wrappers:
+            await asyncio.sleep(0.05)
+        wrappers = remaining
+    await box.select_text()
+
+
 async def _fill_editable(
     page: Page,
     selector: str,
@@ -488,19 +499,14 @@ async def _fill_editable(
     await humanizer.click(box)
     await box.select_text(timeout=timeout_ms())
     if multiline and value and await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms()):
-        # Clear a rich draft using the focused editor's own keys. Backspace on
-        # an empty list item unwraps one list level. Reselecting resets the
-        # typing style that Chromium remembers even after a bold run is gone.
-        await humanizer.press("Backspace")
-        await box.select_text(timeout=timeout_ms())
-        wrappers = await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms())
-        while wrappers:
-            await humanizer.press("Backspace")
-            await box.select_text(timeout=timeout_ms())
-            remaining = await box.evaluate(_STUDIO_DRAFT_WRAPPERS, timeout=timeout_ms())
-            if remaining >= wrappers:
-                raise RuntimeError("YouTube 无法清除旧草稿格式；未点击发布")
-            wrappers = remaining
+        clear = asyncio.wait_for(_clear_studio_draft_format(box, humanizer), timeout=30)
+        try:
+            if budget:
+                await budget.wait_for_upload(clear)
+            else:
+                await clear
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError("YouTube 无法清除旧草稿格式；未点击发布") from exc
     await humanizer.press("Delete")
     if value:
         if allow_hashtags:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -26,6 +27,7 @@ from patchright.async_api import async_playwright
 
 from uploader.rednote_uploader import main as rednote
 from uploader.xiaohongshu_uploader import main as xhs
+from utils.errors import PreSubmitTimeout
 from utils.humanize import Humanizer
 from utils.post_location import normalise_location_name
 
@@ -434,6 +436,29 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.page.locator(".date-picker input").input_value(), app.shoot_date)
                 self.assertEqual(await self.page.locator(".d-select-description").inner_text(), "人民公园")
 
+    async def test_self_shot_date_budget_expiry_reaches_declaration_caller(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                app.content_type = "self-shot"
+                await self._open_self_shot_form(app, accept_date=False)
+                press = self.humanizer.press
+
+                async def press_with_short_budget(key):
+                    await press(key)
+                    if key == "Enter":
+                        app.publish_budget.deadline = time.monotonic() + 0.12
+
+                with (
+                    patch.object(app, "_open_content_declaration_menu", AsyncMock(return_value=self.page.locator("body"))),
+                    patch.object(app, "_click_declaration_option", AsyncMock()),
+                    patch.object(app, "_assert_declaration_menu_collapsed", AsyncMock()),
+                    patch.object(self.humanizer, "press", press_with_short_budget),
+                    self.assertRaises(PreSubmitTimeout),
+                ):
+                    await app._add_content_declaration(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
+
     async def test_self_shot_wrong_date_stops_before_confirmation(self):
         for platform in ("xiaohongshu-note", "rednote-note"):
             with self.subTest(platform=platform):
@@ -441,7 +466,8 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 await self._open_self_shot_form(app, accept_date=False)
                 with (
                     patch.object(app, "_settle", AsyncMock()),
-                    patch.object(app, "_wait_ms", return_value=400),
+                    patch.object(xhs, "XHS_DECLARATION_MODAL_TIMEOUT_MS", 400),
+                    patch.object(rednote, "REDNOTE_DECLARATION_MODAL_TIMEOUT_MS", 400),
                     self.assertRaisesRegex(RuntimeError, "拍摄日期回读不符"),
                 ):
                     await app._fill_self_shot(self.page, humanizer=self.humanizer)

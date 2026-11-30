@@ -51,7 +51,7 @@ from utils.dom import ensure_in_viewport
 from utils.dom import resolve
 from utils.dom import wait_dom_quiet
 from utils.dom import wait_resolved
-from utils.errors import LocationVerificationError, LoginRequiredError
+from utils.errors import LocationVerificationError, LoginRequiredError, PreSubmitTimeout
 from utils.humanize import MAYBE_DISPATCHED
 from utils.humanize import MAYBE_DISPATCHED_VALUE
 from utils.text_validation import validate_single_line
@@ -2886,6 +2886,8 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             reason = (
                 f"{target}不可用：{getattr(exc, 'reason', '') or exc}"
             )
+        except PreSubmitTimeout:
+            raise
         except Exception as exc:
             reason = f"声明设置失败：{exc}"
 
@@ -3025,8 +3027,8 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         await humanizer.press("Enter")
 
         try:
-            await expect(date_input).to_have_value(
-                self.shoot_date, timeout=self._wait_ms(XHS_DECLARATION_MODAL_TIMEOUT_MS)
+            await self.publish_budget.wait_for_upload(
+                expect(date_input).to_have_value(self.shoot_date, timeout=XHS_DECLARATION_MODAL_TIMEOUT_MS)
             )
         except AssertionError as exc:
             raise RuntimeError("拍摄日期回读不符，尚未点击发布") from exc
