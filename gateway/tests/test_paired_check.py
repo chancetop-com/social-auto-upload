@@ -60,7 +60,7 @@ def installed_gateway(gateway_env, installed_services, tmp_path):
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
     env = {k: os.environ[k] for k in ("PATH", "GATEWAY_INTERNAL_TOKEN", "GATEWAY_DESKTOP_TOKEN", "GATEWAY_DATABASE_URL")}
-    subprocess.run([python.parent / "social-media-web-api", "migrate"], env=env, cwd=tmp_path, check=True)
+    subprocess.run([python.parent / "publish-task-gateway-web-api", "migrate"], env=env, cwd=tmp_path, check=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         url = "https://127.0.0.1:" + str(sock.getsockname()[1])

@@ -35,7 +35,7 @@ def create_app(stopping=None):
     desktop, internal = authorized(desktop_token), authorized(internal_token)
     store = Store(os.environ["GATEWAY_DATABASE_URL"])
     wakeups = Wakeups()
-    app = FastAPI(lifespan=wakeups.lifespan, title="social-media-web-api", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(lifespan=wakeups.lifespan, title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None)
 
     releases.register(app, store, desktop, internal)
 

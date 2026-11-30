@@ -11,7 +11,7 @@ from sau_worker.worker import Settings, Worker
 
 def test_desktop_defaults_and_local_override():
     defaults = Settings.from_env({"SAU_DESKTOP_TOKEN": "fixture"})
-    assert defaults.gateway == "https://social-media-web-api.connexup-dev.net"
+    assert defaults.gateway == "https://publish-task-gateway-web-api.connexup-dev.net"
     assert defaults.capacity == 1
     assert Path(defaults.cli[0]).is_absolute()
     local = Settings.from_env({"SAU_DESKTOP_TOKEN": "fixture", "SAU_GATEWAY_URL": "http://127.0.0.1:8080",

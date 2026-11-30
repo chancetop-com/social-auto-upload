@@ -10,7 +10,7 @@ COPY --from=build /opt/gateway /opt/gateway
 ENV PATH="/opt/gateway/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 65532:65532
 EXPOSE 8080
-ENTRYPOINT ["social-media-web-api"]
+ENTRYPOINT ["publish-task-gateway-web-api"]
 CMD ["serve"]
 ARG SOURCE_REVISION
 LABEL org.opencontainers.image.revision=$SOURCE_REVISION

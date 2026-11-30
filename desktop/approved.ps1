@@ -7,7 +7,7 @@ function Install-Approved([string]$Root) {
         if ($LASTEXITCODE -ne 0) { throw "Installed worker could not start" }
         return
     }
-    $gateway = if ($env:SAU_GATEWAY_URL) { $env:SAU_GATEWAY_URL.TrimEnd('/') } else { 'https://social-media-web-api.connexup-dev.net' }
+    $gateway = if ($env:SAU_GATEWAY_URL) { $env:SAU_GATEWAY_URL.TrimEnd('/') } else { 'https://publish-task-gateway-web-api.connexup-dev.net' }
     $uri = [Uri]$gateway
     if (!$uri.IsAbsoluteUri -or !$uri.Host -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or
         ($uri.Scheme -ne 'https' -and !($uri.Scheme -eq 'http' -and $uri.Host -in @('localhost','127.0.0.1','[::1]')))) {

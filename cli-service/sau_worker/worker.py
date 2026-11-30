@@ -27,7 +27,7 @@ from .providers import DEFAULT_BASES, inventory
 
 PLATFORMS = ("rednote", "xiaohongshu", "tiktok", "instagram")
 CAPABILITIES = [{"platform": platform, "action": "check"} for platform in PLATFORMS]
-DEFAULT_GATEWAY = "https://social-media-web-api.connexup-dev.net"
+DEFAULT_GATEWAY = "https://publish-task-gateway-web-api.connexup-dev.net"
 
 
 def endpoint(value, *, local=False):

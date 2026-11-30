@@ -57,7 +57,7 @@ def test_redis_wakeup_during_first_check_survives_duplicate_notifications(gatewa
     url = os.environ.get("GATEWAY_TEST_REDIS_URL")
     if not url:
         pytest.skip("set GATEWAY_TEST_REDIS_URL for Redis recovery")
-    channel = "test:social-media-web-api:" + uuid4().hex
+    channel = "test:publish-task-gateway-web-api:" + uuid4().hex
     monkeypatch.setenv("GATEWAY_REDIS_URL", url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "15")
@@ -120,7 +120,7 @@ def test_silent_commit_discovered_on_resubscribe_or_bounded_recheck(gateway_env,
         return record
 
     monkeypatch.setattr(Store, "claim", checked)
-    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "test:social-media-web-api:" + tag)
+    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "test:publish-task-gateway-web-api:" + tag)
     monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url + "?client_name=" + tag if resubscribe
                        else "redis://127.0.0.1:1/15")
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "25" if resubscribe else "1")

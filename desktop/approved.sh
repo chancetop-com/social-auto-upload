@@ -8,7 +8,7 @@ mkdir -p -- "$root/state"
 root=$(cd -- "$root" && pwd -P)
 if [ -f "$root/release-host.sh" ]; then exec "$root/cli-service" start; fi
 : "${SAU_DESKTOP_TOKEN:?Set SAU_DESKTOP_TOKEN}"
-base=${SAU_GATEWAY_URL:-https://social-media-web-api.connexup-dev.net}
+base=${SAU_GATEWAY_URL:-https://publish-task-gateway-web-api.connexup-dev.net}
 base=${base%/}
 export base
 /usr/bin/perl -MURI -e '
