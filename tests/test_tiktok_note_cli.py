@@ -136,6 +136,8 @@ class _Locator:
         return None
 
     async def click(self, **kwargs) -> None:
+        if kwargs.get("trial"):
+            return
         self.page.events.append(("click", self.selector))
         if "button-group" in self.selector:
             self.page.publish_clicked = True
@@ -152,6 +154,14 @@ class _Locator:
         if self.selector.endswith("div.public-DraftEditor-content"):
             return self.page.caption_text
         return ""
+
+    async def select_text(self) -> None:
+        if self.selector.endswith("div.public-DraftEditor-content"):
+            self.page.caption_selected = True
+
+    async def evaluate(self, expression):
+        assert expression == tk_main._DRAFT_CAPTION_TEXT
+        return self.page.caption_text
 
     async def all_inner_texts(self) -> list[str]:
         if '[data-e2e="poi_container"]' in self.selector and self.page.location_notice:
@@ -201,6 +211,9 @@ class _Keyboard:
 
     async def press(self, key: str) -> None:
         self.page.events.append(("press", key))
+        if key == "Backspace" and self.page.caption_selected:
+            self.page.caption_text = ""
+            self.page.caption_selected = False
 
 
 class _TextTab:
@@ -249,6 +262,7 @@ class _StudioPage:
         self.publish_clicked = False
         self.title_text = ""
         self.caption_text = ""
+        self.caption_selected = False
         self.body_text = ""
         self.location_notice = None
         self.keyboard_target = "caption"
@@ -1153,14 +1167,15 @@ class UploadNoteMetadataTests(unittest.TestCase):
                     any(event[0] == "fill" for event in page.events)
                 )
 
-    def test_caption_clear_uses_control_or_meta(self):
+    def test_note_replaces_an_existing_caption(self):
         page = self._page()
+        page.caption_text = "Previous draft"
         note = self._note(note="hello")
         note.locator_base = page.locator("body")
 
         asyncio.run(note.fill_metadata(page))
 
-        self.assertIn(("press", "ControlOrMeta+A"), page.events)
+        self.assertEqual(page.caption_text, "hello")
 
     def test_inline_topics_follow_the_note_text(self):
         page = self._page()

@@ -280,6 +280,7 @@ class EditorNode(FakeNode):
         super().__init__(name, page=page, box=_box(0.0, 0.0, 300.0, 120.0))
         self.buffer = initial
         self.selected = False
+        self.blocks_deletion = False
         self.mentions: list[str] = []
 
     def locator(self, selector: str) -> object:
@@ -288,7 +289,16 @@ class EditorNode(FakeNode):
         return super().locator(selector)
 
     async def inner_text(self) -> str:
-        return self.buffer
+        # Chromium renders an empty contenteditable with a single filler <br>.
+        return self.buffer or "\n"
+
+    async def evaluate(self, expression, arg=None):
+        if expression == tk_main._DRAFT_CAPTION_TEXT:
+            return self.buffer
+        return await super().evaluate(expression, arg)
+
+    async def select_text(self) -> None:
+        self.selected = True
 
 
 class FakeMouse:
@@ -334,12 +344,13 @@ class FakeKeyboard:
         editor = self.page.editor
         if editor is None:
             return
-        if key == "ControlOrMeta+A":
-            editor.selected = True
-        elif key == "Delete":
-            if editor.selected:
+        # On a macOS host with a Windows browser identity, the select-all
+        # shortcut leaves the selection collapsed at the end of the caption.
+        if key in ("Delete", "Backspace") and editor.selected:
+            if not editor.blocks_deletion:
                 editor.buffer = ""
-                editor.selected = False
+                editor.mentions.clear()
+            editor.selected = False
         elif key == "Enter":
             editor.buffer += "\n"
         elif key == "Space":
@@ -526,6 +537,7 @@ def _hashtag_page(*, option_texts=()) -> tuple[FakePage, FakeNode]:
     page = FakePage()
     page.editor = EditorNode("editor", page=page)
     base = FakeNode("base", page=page, children={"div.public-DraftEditor-content": page.editor})
+    base._children[tk_main._SCOPED_CAPTION_EDITOR] = page.editor
 
     options: list[FakeNode] = []
     for position, text in enumerate(option_texts):
@@ -572,12 +584,8 @@ class CaptionSequenceTests(unittest.IsolatedAsyncioTestCase):
         with _silent_humanizer_sleep():
             await video.fill_caption(page, "Hi", [])
 
-        # The platform's own sequence is preserved; every key is humanized.
         presses = [action[1] for action in page.keyboard.actions if action[0] == "press"]
-        self.assertEqual(
-            presses[:4], ["End", "ControlOrMeta+A", "Delete", "End"], presses
-        )
-        self.assertEqual(presses[4:6], ["H", "i"], presses)
+        self.assertEqual(presses[-2:], ["H", "i"], presses)
         self.assertNotIn(("insert_text", "Hi"), page.keyboard.actions)
         # ASCII goes through real key presses, not insert_text.
         self.assertNotIn(("insert_text", "H"), page.keyboard.actions)
@@ -1158,17 +1166,54 @@ class PlatformWideClickHoverTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FieldValueReadbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_caption_is_cleared_cleanly_before_typing(self):
+    async def test_video_caption_replaces_the_prefilled_filename(self):
         page, base = _hashtag_page()
-        page.editor.buffer = "OLD CAPTION THAT MUST GO"
+        page.editor.buffer = "demo"
         video = _video()
         video.locator_base = base
 
         with _silent_humanizer_sleep():
+            await video.fill_caption(page, "BitBrowser验收", [])
+
+        self.assertEqual(page.editor.buffer, "BitBrowser验收")
+
+    async def test_empty_video_caption_removes_the_prefilled_filename(self):
+        page, base = _hashtag_page()
+        page.editor.buffer = "demo"
+        video = _video()
+        video.locator_base = base
+
+        with _silent_humanizer_sleep():
+            await video.fill_caption(page, "", [])
+
+        self.assertEqual(page.editor.buffer, "")
+
+    async def test_failed_clear_stops_before_typing_the_new_caption(self):
+        page, base = _hashtag_page()
+        page.editor.buffer = "demo"
+        page.editor.blocks_deletion = True
+        video = _video()
+        video.locator_base = base
+
+        with (
+            patch.dict(os.environ, {"HUMANIZE": "0"}),
+            patch.object(tk_main, "_CAPTION_CLEAR_TIMEOUT_SECONDS", 0.1),
+            self.assertRaisesRegex(RuntimeError, "配文未清空"),
+        ):
             await video.fill_caption(page, "New caption", [])
 
-        self.assertEqual(page.editor.buffer, "New caption")
-        self.assertNotIn("OLD", page.editor.buffer)
+        self.assertEqual(page.editor.buffer, "demo")
+
+    async def test_caption_preserves_authored_whitespace(self):
+        for caption in ("\n", "  first\nsecond  "):
+            with self.subTest(caption=caption):
+                page, base = _hashtag_page()
+                page.editor.buffer = "demo"
+                video = _video()
+                video.locator_base = base
+                with _silent_humanizer_sleep():
+                    await video.fill_caption(page, caption, [])
+                self.assertEqual(page.editor.buffer, caption)
 
     async def test_hashtag_keeps_typed_text_and_picks_exact_first_line(self):
         page, base = _hashtag_page(

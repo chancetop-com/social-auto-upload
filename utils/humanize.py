@@ -251,9 +251,17 @@ class Humanizer:
         await self._pause(self.profile.keystroke)
 
     # -- clicking ----------------------------------------------------------
-    async def click(self, locator: Any, *, point: tuple[float, float] | None = None) -> None:
+    async def click(
+        self, locator: Any, *, point: tuple[float, float] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """坐标点击：移动 → 停顿 → stillOn 复核 → 按下 → 保持 → 抬起。"""
         if not self.enabled:
+            if before_dispatch is not None:
+                # Hover may have disabled the button. Finish the native
+                # actionability wait before validating the form for submission.
+                await locator.click(trial=True)
+                await before_dispatch()
             # Fast path: ``locator.click`` may fail *after* the browser already
             # dispatched the event, so we cannot prove "not dispatched".
             try:
@@ -303,6 +311,8 @@ class Humanizer:
             raise _not_dispatched(reason or "still-on")
 
         mouse = self.page.mouse
+        if before_dispatch is not None:
+            await before_dispatch()
         try:
             await mouse.down()
             await self._pause(self.profile.click_hold)
