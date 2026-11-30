@@ -15,23 +15,19 @@ while :; do
             if [ -d program ]; then test ! -e "$versions/previous"; move_dir program "$versions/previous"; fi
             move_dir "$versions/next" program
         fi
-        if [ ! -f program/package.sha256 ] || [ "$(cat program/package.sha256)" != "$(cat "$versions/switch")" ]; then
-            [ -d "$versions/previous" ] || [ -f program/package.sha256 ] || exit 1
+        if [ ! -f program/release.revision ] || [ "$(cat program/release.revision)" != "$(cat "$versions/switch")" ]; then
+            [ -d "$versions/previous" ] || [ -f program/release.revision ] || exit 1
             touch "$versions/repair" "$versions/rollback"
             continue
         fi
     fi
     [ "${1:-}" != recover ] || exit 0
     if [ -f state/disabled ] || [ -f state/uninstalled ]; then exit 0; fi
-    if [ -d "$versions/previous" ] && ! "$versions/previous/runtime/bin/python3.11" -IB verify-install.py; then
-        touch "$versions/repair" "$versions/rollback"
-        continue
-    fi
-    if [ -d "$versions/previous" ] && ! program/runtime/bin/python3.11 -IB -m sau_worker.desktop _probe-install; then
+    if [ -d "$versions/previous" ] && ! program/runtime/bin/python -IB -m sau_worker.desktop _probe-install; then
         touch "$versions/rollback"
         continue
     fi
     rc=0
-    program/runtime/bin/python3.11 -IB -m sau_worker.desktop _supervise || rc=$?
+    program/runtime/bin/python -IB -m sau_worker.desktop _supervise || rc=$?
     [ "$rc" = 75 ] || exit "$rc"
 done

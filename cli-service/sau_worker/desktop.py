@@ -22,8 +22,15 @@ from .providers import DEFAULT_BASES
 from .worker import Settings
 
 
-CONFIG_KEYS = {"SAU_RELEASE_CHECK_PROVIDER", "SAU_RELEASE_CHECK_PROFILE", "SAU_RELEASE_CHECK_PLATFORM", "SAU_GATEWAY_URL", "SAU_GATEWAY_CA_FILE", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET", "WORKER_MAX_CONCURRENCY",
-               "SAU_PROVIDERS", "SAU_DEV_CHROME_ALIASES", "BITBROWSER_APP_PATH", "ADSPOWER_APP_PATH", "BITBROWSER_API_BASE", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "ADSPOWER_API_KEY"}
+CONFIG_KEYS = {
+    "SAU_RELEASE_CHECK_PROVIDER", "SAU_RELEASE_CHECK_PROFILE", "SAU_RELEASE_CHECK_PLATFORM",
+    "SAU_GATEWAY_URL", "SAU_GATEWAY_CA_FILE", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET",
+    "WORKER_MAX_CONCURRENCY", "SAU_PROVIDERS", "SAU_DEV_CHROME_ALIASES",
+    "BITBROWSER_APP_PATH", "ADSPOWER_APP_PATH", "BITBROWSER_API_BASE", "BITBROWSER_API_KEY",
+    "ADSPOWER_API_BASE", "ADSPOWER_API_KEY",
+    "SAU_REPO_URL", "SAU_GIT_SSH_KEY", "SAU_GITHUB_TOKEN", "SAU_PIP_INDEX_URL",
+    "SAU_UV_BIN", "SAU_PYTHON_VERSION",
+}
 
 
 def settings(state, env):
@@ -84,7 +91,7 @@ def launcher_script(*, windows):
         return r"""@echo off
 setlocal
 if /i "%~1"=="run" if "%~2"=="" if exist "%~dp0release-host.ps1" goto managed_run
-"%~dp0program\runtime\python.exe" -IB -m sau_worker.desktop %*
+"%~dp0program\runtime\Scripts\python.exe" -IB -m sau_worker.desktop %*
 if errorlevel 1 exit /b %errorlevel%
 if /i not "%~1"=="uninstall" exit /b 0
 rd /s /q "%~dp0program"
@@ -101,16 +108,16 @@ if [ "$#" = 1 ] && [ "$1" = run ] && [ -x "$root/release-host.sh" ]; then
     exec "$root/release-host.sh"
 fi
 if [ "${1:-}" = uninstall ]; then
-    "$root/program/runtime/bin/python3.11" -IB -m sau_worker.desktop "$@"
+    "$root/program/runtime/bin/python" -IB -m sau_worker.desktop "$@"
     /bin/rm -rf -- "$root/program"
     /bin/rm -f -- "$root/cli-service"
 else
-    exec "$root/program/runtime/bin/python3.11" -IB -m sau_worker.desktop "$@"
+    exec "$root/program/runtime/bin/python" -IB -m sau_worker.desktop "$@"
 fi
 """
 
 
-def install(root, revision, sha256, target):
+def install(root, revision, target):
     root = Path(root).resolve()
     image = Path(sys.prefix).resolve().parent
     manifest = json.loads((image / "release.json").read_text(encoding="utf-8"))
@@ -119,7 +126,7 @@ def install(root, revision, sha256, target):
     expected = dict(schema=1, revision=revision, target=target, version=__version__)
     if (manifest != expected or target != system + "-" + machine or
             version("social-auto-upload") != __version__ or version("social-media-worker") != __version__):
-        raise ValueError("Package revision, target or paired CLI version mismatch")
+        raise ValueError("Release revision, target or paired CLI version mismatch")
     launcher = root / ("cli-service.cmd" if os.name == "nt" else "cli-service")
     program = root / "program"
     if not program.exists() and launcher.exists():
@@ -132,15 +139,15 @@ def install(root, revision, sha256, target):
             raise ValueError("Another installer is active")
         if (state / "uninstalled").exists() and program.exists():
             raise ValueError("Uninstall is still pending; finish cli-service uninstall before reinstalling")
-        marker = program / "package.sha256"
+        marker = program / "release.revision"
         assignment_path = os.environ.get("SAU_BOOTSTRAP_ASSIGNMENT")
         batch = assignment_for(read(Path(assignment_path)), target) if assignment_path else None
-        if batch and (batch["sha256"] != sha256 or batch["revision"] != revision):
+        if batch and batch["revision"] != revision:
             raise ValueError("Installer pin differs from the Gateway assignment")
         if program.exists():
             if not marker.is_file() or not interpreter(root).is_file() or not (program / "release.json").is_file():
                 raise ValueError("Expected an existing paired desktop installation")
-            if marker.read_text(encoding="ascii") != sha256:
+            if marker.read_text(encoding="ascii").strip() != revision:
                 raise ValueError("Another release occupies this root; use the managed upgrade")
         configure(state, os.environ)
         if batch and not read(state / "upgrade.json"):
@@ -149,8 +156,8 @@ def install(root, revision, sha256, target):
             # Copy out of the running staged interpreter on Windows before the atomic rename.
             with TemporaryDirectory(dir=root, prefix=".install-") as scratch:
                 installing = Path(scratch) / "program"
-                shutil.copytree(image, installing)
-                (installing / "package.sha256").write_text(sha256, encoding="ascii")
+                shutil.copytree(image, installing, symlinks=True)
+                (installing / "release.revision").write_text(revision, encoding="ascii")
                 installing.rename(program)
         write_host(root, windows=os.name == "nt")
         atomic_write(launcher, launcher_script(windows=os.name == "nt"), executable=True)
@@ -164,7 +171,7 @@ def main():
     if len(args) == 3 and args[0] == "_verify":
         verify_image(Path(sys.prefix).resolve().parent, {"revision": args[1], "target": args[2]})
         return 0
-    if len(args) == 5 and args[0] == "install":
+    if len(args) == 4 and args[0] == "install":
         return install(*args[1:])
     root = Path(sys.prefix).resolve().parents[1]
     if not (root / "program/release.json").is_file():

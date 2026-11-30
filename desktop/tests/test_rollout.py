@@ -1,56 +1,56 @@
-import hashlib
-import io
+import base64
 import json
-import stat
+import os
 import subprocess
-import zipfile
+import sys
+import time
 
 import pytest
 
 from desktop.tests.signing_fixture import CLIENT_ID, CREDENTIALS, assert_signed
 
 
-def test_staging_authenticates_bytes_and_probes_complete_pair_before_switch(tmp_path):
-    from sau_worker.rollout import DownloadError, PackageDefect, stage
+def test_staging_builds_runtime_and_probes_before_switch(tmp_path):
+    from sau_worker.rollout import ReleaseDefect, StageError, stage
 
-    image = io.BytesIO()
-    with zipfile.ZipFile(image, "w") as archive:
-        for name, data in [("release.json", b"{}"), ("runtime/bin/python3.11", b"fixture")]:
-            member = zipfile.ZipInfo(name)
-            member.external_attr = (stat.S_IFREG | 0o755) << 16
-            archive.writestr(member, data)
-    body = image.getvalue()
     assignment = {
         "releaseId": "r",
         "batchId": "b",
         "target": "macos-arm64",
         "revision": "a" * 40,
-        "sha256": hashlib.sha256(body).hexdigest(),
     }
     (tmp_path / "program").mkdir()
 
-    def incomplete(p, a):
-        assert p.is_relative_to(tmp_path / ".versions") and a == assignment
-        assert (p / "runtime/bin/python3.11").read_bytes() == b"fixture"
-        raise PackageDefect("paired CLI failed")
+    def failing_builder(root, revision, target, image):
+        raise StageError("transient git network error")
 
-    with pytest.raises(DownloadError):
-        stage(tmp_path, assignment, [body[:-1]], incomplete)
+    def ok_builder(root, revision, target, image):
+        (image / "runtime/bin").mkdir(parents=True)
+        (image / "runtime/bin/python").write_bytes(b"fixture")
+        (image / "release.json").write_text("{}")
+
+    def incomplete_probe(p, a):
+        assert p.is_relative_to(tmp_path / ".versions") and a == assignment
+        assert (p / "runtime/bin/python").read_bytes() == b"fixture"
+        raise ReleaseDefect("paired CLI failed")
+
+    with pytest.raises(StageError):
+        stage(tmp_path, assignment, builder=failing_builder, check=incomplete_probe)
     assert not (tmp_path / ".versions/switch").exists()
-    with pytest.raises(PackageDefect):
-        stage(tmp_path, assignment, [body], incomplete)
+
+    with pytest.raises(ReleaseDefect):
+        stage(tmp_path, assignment, builder=ok_builder, check=incomplete_probe)
     assert not (tmp_path / ".versions/switch").exists()
-    stage(tmp_path, assignment, [body], lambda path, a: None)
-    assert (tmp_path / ".versions/next/package.sha256").read_text() == assignment["sha256"]
-    assert (tmp_path / ".versions/switch").exists()
+
+    stage(tmp_path, assignment, builder=ok_builder, check=lambda path, a: None)
+    assert (tmp_path / ".versions/next/release.revision").read_text() == assignment["revision"]
+    assert (tmp_path / ".versions/switch").read_text() == assignment["revision"]
     assert list((tmp_path / "program").iterdir()) == []
 
 
 @pytest.mark.parametrize("step", ["staged", "old-moved", "committed"])
 @pytest.mark.parametrize("windows", [False, True])
 def test_login_host_resumes_each_interrupted_rename(tmp_path, step, windows):
-    import os
-
     from sau_worker.host import write_host
 
     root = tmp_path / "operator root"
@@ -61,9 +61,9 @@ def test_login_host_resumes_each_interrupted_rename(tmp_path, step, windows):
     new, old = versions / "next", root / "program"
     new.mkdir()
     old.mkdir()
-    (old / "package.sha256").write_text("a" * 64)
-    (new / "package.sha256").write_text("b" * 64)
-    (versions / "switch").write_text("b" * 64)
+    (old / "release.revision").write_text("a" * 40)
+    (new / "release.revision").write_text("b" * 40)
+    (versions / "switch").write_text("b" * 40)
     if step in ("old-moved", "committed"):
         old.rename(versions / "previous")
     if step == "committed":
@@ -75,14 +75,14 @@ def test_login_host_resumes_each_interrupted_rename(tmp_path, step, windows):
     run = [pwsh, "-NoProfile", "-NonInteractive", "-File", path] if windows else ["/bin/sh", path]
     # Exercise the same native recovery used at login without starting a worker.
     subprocess.run([*run, "recover"], check=True, env={**os.environ, "HOME": str(tmp_path)})
-    assert (old / "package.sha256").read_text() == "b" * 64
-    assert (versions / "previous/package.sha256").read_text() == "a" * 64
+    assert (old / "release.revision").read_text() == "b" * 40
+    assert (versions / "previous/release.revision").read_text() == "a" * 40
     (versions / "rollback").touch()
     subprocess.run([*run, "recover"], check=True, env={**os.environ, "HOME": str(tmp_path)})
-    assert (old / "package.sha256").read_text() == "a" * 64
+    assert (old / "release.revision").read_text() == "a" * 40
 
 
-def test_observation_reads_current_image_and_keeps_machine_id_across_sessions(tmp_path):
+def test_observation_reads_current_revision_and_keeps_machine_id_across_sessions(tmp_path):
     from sau_worker.rollout import installation
 
     state = tmp_path / "state"
@@ -90,16 +90,14 @@ def test_observation_reads_current_image_and_keeps_machine_id_across_sessions(tm
     program = tmp_path / "program"
     program.mkdir()
     (program / "release.json").write_text(json.dumps({"revision": "a" * 40, "target": "macos-arm64"}))
-    (program / "package.sha256").write_text("c" * 64)
+    (program / "release.revision").write_text("a" * 40)
     before = installation(tmp_path, CLIENT_ID)
-    assert before["machineId"] == CLIENT_ID
-    assert before["sha256"] == "c" * 64 and before["revision"] == "a" * 40
+    assert before == {"machineId": CLIENT_ID, "revision": "a" * 40, "target": "macos-arm64"}
     (state / "upgrade.json").write_text(
         json.dumps(
             {
                 "batchId": "batch",
                 "revision": "b" * 40,
-                "sha256": "e" * 64,
                 "target": "macos-arm64",
                 "step": "validating",
             }
@@ -107,27 +105,25 @@ def test_observation_reads_current_image_and_keeps_machine_id_across_sessions(tm
     )
     assert installation(tmp_path, CLIENT_ID) == before
     (program / "release.json").write_text(json.dumps({"revision": "b" * 40, "target": "macos-arm64"}))
-    (program / "package.sha256").write_text("e" * 64)
-    assert installation(tmp_path, CLIENT_ID) == {**before, "batchId": "batch", "revision": "b" * 40, "sha256": "e" * 64}
+    (program / "release.revision").write_text("b" * 40)
+    assert installation(tmp_path, CLIENT_ID) == {**before, "batchId": "batch", "revision": "b" * 40}
 
 
-def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path):
+def test_grant_drains_before_staging_and_transient_error_does_not_switch(tmp_path, monkeypatch):
     import httpx
     from sau_worker.auth import GatewayAuth
-    from sau_worker.rollout import ReleaseAgent
+    from sau_worker.rollout import ReleaseAgent, StageError
 
     (tmp_path / "state").mkdir()
     program = tmp_path / "program"
     program.mkdir()
     (program / "release.json").write_text(json.dumps({"revision": "a" * 40, "target": "macos-arm64"}))
-    (program / "package.sha256").write_text("b" * 64)
+    (program / "release.revision").write_text("a" * 40)
     batch = {
         "batchId": "35bdd7f9-ca24-4c4b-a90e-334be9d69027",
         "releaseId": "84e3d341-a494-4dc8-9030-48b061c27ebc",
         "revision": "c" * 40,
         "target": "macos-arm64",
-        "sha256": "e" * 64,
-        "url": "/session/release/packages/" + "e" * 64,
     }
     phases = []
 
@@ -135,11 +131,10 @@ def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path
         assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
         if request.url.path.endswith("/discover"):
             return httpx.Response(200, json={"assignment": batch, "approved": None})
-        if request.method == "GET":
-            return httpx.Response(200, content=b"truncated")
         phases.append(json.loads(request.content)["phase"])
         return httpx.Response(200, json={"active": True, "confirmed": False})
 
+    monkeypatch.setattr("sau_worker.rollout.stage", lambda *a, **kw: (_ for _ in ()).throw(StageError("git timeout")))
     client = httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send))
     agent = ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS))
     agent.discover()
@@ -147,7 +142,7 @@ def test_grant_drains_before_packaging_and_invalid_digest_cannot_switch(tmp_path
     assert not agent.after_drain()
     assert phases == ["draining", "draining", "staging"]
     assert not (tmp_path / ".versions/switch").exists()
-    assert (program / "package.sha256").read_text() == "b" * 64
+    assert (program / "release.revision").read_text() == "a" * 40
 
 
 def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatch):
@@ -162,13 +157,12 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
     batch = {
         "revision": "d" * 40,
         "target": "macos-arm64",
-        "sha256": "c" * 64,
         "batchId": str(uuid4()),
         "releaseId": str(uuid4()),
         "step": "validating",
     }
     (tmp_path / "program/release.json").write_text(json.dumps(batch))
-    (tmp_path / "program/package.sha256").write_text(batch["sha256"])
+    (tmp_path / "program/release.revision").write_text(batch["revision"])
     (tmp_path / "state/upgrade.json").write_text(json.dumps(batch))
     monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
     monkeypatch.setenv("SAU_RELEASE_CHECK_PROVIDER", "local-chrome")
@@ -215,9 +209,7 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("windows", [False, True])
-@pytest.mark.parametrize("pinned_url", [False, True], ids=["cross-origin", "signed-download"])
-def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows, pinned_url):
-    import os
+def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windows):
     import platform
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -235,16 +227,13 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
             wire_body = self.rfile.read(int(self.headers["Content-Length"]))
             assert_signed(self.headers, "POST", "127.0.0.1", self.path, wire_body)
             requests.append((self.path, json.loads(wire_body)))
-            target = "windows-x86_64" if windows else "macos-" + platform.machine()
             body = json.dumps(
                 {
-                    ("assignment" if pinned_url else "approved"): {
+                    "approved": {
                         "releaseId": str(uuid4()),
-                        "batchId": str(uuid4()),
                         "revision": "b" * 40,
-                        "sha256": "c" * 64,
-                        "target": target,
-                        "url": "/session/release/packages/" + "c" * 64 if pinned_url else "https://untrusted.invalid/package",
+                        "target": "wrong-target",
+                        "version": "0.1.0",
                     },
                 }
             ).encode()
@@ -252,13 +241,6 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-
-        def do_GET(self):
-            assert_signed(self.headers, "GET", "127.0.0.1", self.path, b"")
-            requests.append((self.path, None))
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"truncated download")
 
     if windows and not os.environ.get("SAU_TEST_PWSH"):
         pytest.skip("PowerShell required")
@@ -298,52 +280,20 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
     assert requests[0][1]["machineId"] == CLIENT_ID
     assert not (root / "state/machine-id").exists()
     assert not (root / "program").exists()
-    if pinned_url:
-        assert requests[1:] == [("/session/release/packages/" + "c" * 64, None)]
-        assert "sha-256 mismatch" in run.stderr.lower()
-    else:
-        assert "package source" in run.stderr.lower()
-        assert len(requests) == 1
+    assert "release revision or target" in run.stderr.lower()
 
 
-def test_recovery_rejects_incomplete_installed_tree_even_with_its_correct_digest_marker(tmp_path):
-    from sau_worker.verify_install import IncompleteImage, verify_committed
-
-    directory = tmp_path / ".versions/download"
-    directory.mkdir(parents=True)
-    archive = directory / "package.zip"
-    with zipfile.ZipFile(archive, "w") as package:
-        package.writestr("runtime/paired-module.py", b"complete")
-    program = tmp_path / "program"
-    (program / "runtime").mkdir(parents=True)
-    (program / "runtime/paired-module.py").write_bytes(b"partial")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (program / "package.sha256").write_text(digest)
-    with pytest.raises(IncompleteImage):
-        verify_committed(tmp_path, digest)
-    (program / "runtime/paired-module.py").write_bytes(b"complete")
-    verify_committed(tmp_path, digest)
-
-
-@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX kill injection")
-def test_interrupted_download_can_retry_and_install_complete_bytes(tmp_path):
-    import sys
-    import time
-
+@pytest.mark.skipif(os.name == "nt", reason="POSIX kill injection")
+def test_interrupted_staging_can_retry_and_switch(tmp_path):
     from sau_worker.host import write_host
     from sau_worker.rollout import stage
-
-    from desktop.build import member
 
     root = tmp_path / "operator"
     root.mkdir()
     program = root / "program"
     program.mkdir()
-    (program / "package.sha256").write_text("a" * 64)
-    archive = tmp_path / "package.zip"
-    with zipfile.ZipFile(archive, "w") as package, member(package, "runtime/bin/python3.11", 0o755) as binary:
-        binary.write(b"complete new runtime")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (program / "release.revision").write_text("a" * 40)
+    revision = "b" * 40
     ready = tmp_path / "partial"
     child = subprocess.Popen(
         [
@@ -351,17 +301,18 @@ def test_interrupted_download_can_retry_and_install_complete_bytes(tmp_path):
             "-c",
             """
 from pathlib import Path
-import sys,time
+import sys, time
 from sau_worker.rollout import stage
-def stream():
-    yield b'partial bytes'
+def slow_builder(root, rev, target, image):
+    (image / "runtime/bin").mkdir(parents=True)
+    (image / "runtime/bin/python").write_bytes(b"partial")
     Path(sys.argv[2]).touch()
     time.sleep(60)
-stage(Path(sys.argv[1]),{'sha256':sys.argv[3]},stream())
+stage(Path(sys.argv[1]), {"revision": sys.argv[3], "target": "macos-arm64"}, builder=slow_builder)
 """,
             root,
             ready,
-            digest,
+            revision,
         ]
     )
     try:
@@ -372,12 +323,17 @@ stage(Path(sys.argv[1]),{'sha256':sys.argv[3]},stream())
     finally:
         child.kill()
         child.wait(5)
-    assert (program / "package.sha256").read_text() == "a" * 64
-    stage(root, {"sha256": digest}, [archive.read_bytes()], lambda *_: None)
+    assert (program / "release.revision").read_text() == "a" * 40
+
+    def ok_builder(r, rev, target, image):
+        (image / "runtime/bin").mkdir(parents=True)
+        (image / "runtime/bin/python").write_bytes(b"complete new runtime")
+
+    stage(root, {"revision": revision, "target": "macos-arm64"}, builder=ok_builder, check=lambda *_: None)
     path = write_host(root, windows=False)
     subprocess.run([path, "recover"], check=True)
-    assert (program / "package.sha256").read_text() == digest
-    assert (program / "runtime/bin/python3.11").read_bytes() == b"complete new runtime"
+    assert (program / "release.revision").read_text() == revision
+    assert (program / "runtime/bin/python").read_bytes() == b"complete new runtime"
 
 
 def test_foreground_run_enters_recoverable_host_before_loading_program(tmp_path):
@@ -406,16 +362,21 @@ def test_late_validation_keeps_the_approved_installed_program(tmp_path):
     state.mkdir()
     program.mkdir()
     (tmp_path / ".versions/previous").mkdir(parents=True)
-    batch = {"batchId": str(uuid4()), "releaseId": str(uuid4()), "revision": "c" * 40,
-             "target": "macos-arm64", "sha256": "e" * 64, "step": "validating"}
+    batch = {
+        "batchId": str(uuid4()),
+        "releaseId": str(uuid4()),
+        "revision": "c" * 40,
+        "target": "macos-arm64",
+        "step": "validating",
+    }
     write(program / "release.json", {"revision": batch["revision"], "target": batch["target"]})
-    (program / "package.sha256").write_text(batch["sha256"])
+    (program / "release.revision").write_text(batch["revision"])
     (program / "paired-worker").write_text("healthy")
     write(state / "upgrade.json", batch)
     write(state / "release-check-result.json", {"batchId": batch["batchId"], "sessionId": str(uuid4()), "checkWorkflowId": "check-A"})
     reports = []
-    approved = {key: batch[key] for key in ("releaseId", "revision", "target", "sha256")}
-    approved["url"] = "/session/release/packages/" + batch["sha256"]
+    approved = {key: batch[key] for key in ("releaseId", "revision", "target")}
+    approved["version"] = "0.1.0"
 
     def gateway(request):
         assert request.method == "POST"
@@ -434,3 +395,45 @@ def test_late_validation_keeps_the_approved_installed_program(tmp_path):
     assert (program / "paired-worker").read_text() == "healthy"
     assert not (tmp_path / ".versions").exists()
     assert not (state / "upgrade.json").exists()
+
+
+def test_git_env_configures_credentials_and_worker_strips_them(monkeypatch):
+    from sau_worker.auth import GatewayAuth
+    from sau_worker.rollout import _git_env
+    from sau_worker.worker import Settings, Worker
+
+    env = _git_env({"SAU_GIT_SSH_KEY": "/tmp/id_ed25519", "SAU_GITHUB_TOKEN": "ghp_secret123"})
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert "-i /tmp/id_ed25519" in env["GIT_SSH_COMMAND"]
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    expected_b64 = base64.b64encode(b"x-access-token:ghp_secret123").decode("ascii")
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_b64}"
+
+    monkeypatch.setenv("SAU_GITHUB_TOKEN", "ghp_secret123")
+    monkeypatch.setenv("SAU_GIT_SSH_KEY", "/tmp/id_ed25519")
+    monkeypatch.setenv("SAU_REPO_URL", "https://github.com/org/repo.git")
+    worker = Worker(Settings(gateway="https://gw.test", auth=GatewayAuth.from_env(CREDENTIALS), cli=(sys.executable, "-m", "sau_cli"), capacity=1, providers={}), None)
+    seen_env = {}
+
+    class DummyCtx:
+        def __init__(self, args, child_env):
+            seen_env.update(child_env)
+
+        def __enter__(self):
+            class Proc:
+                args = []
+                returncode = 0
+
+                def communicate(self, timeout=None):
+                    return ("sau 0.1.0\n", "")
+
+            return Proc()
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(worker, "open_command", lambda args, child_env: DummyCtx(args, child_env))
+    worker.command(["--version"])
+    assert "SAU_GITHUB_TOKEN" not in seen_env
+    assert "SAU_GIT_SSH_KEY" not in seen_env
+    assert "SAU_REPO_URL" not in seen_env

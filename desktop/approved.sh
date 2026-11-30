@@ -10,7 +10,7 @@ if [ -n "${SAU_CLIENT_ID:-}" ] && [ -f "$root/state/machine-id" ] && [ "$SAU_CLI
     echo "SAU_CLIENT_ID differs from the enrolled machine-id" >&2; exit 1
 fi
 if [ -f "$root/cli-service" ]; then
-    if [ ! -f "$root/release-host.sh" ] || [ ! -f "$root/program/runtime/lib/python3.11/site-packages/sau_worker/auth.py" ]; then
+    if [ ! -f "$root/release-host.sh" ] || [ ! -f "$root/program/release.revision" ]; then
         echo "This directory requires a fresh signed desktop installation" >&2; exit 1
     fi
     exec "$root/cli-service" start
@@ -28,7 +28,7 @@ export base
 stage=$(/usr/bin/mktemp -d "$root/.approval.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
-# Bootstrap uses three fixed endpoints. None takes query parameters.
+# Bootstrap uses two fixed endpoints. None takes query parameters.
 req() {
     method=$1 url="$base$2" body_file=$3 output=$4
     /usr/bin/perl -MURI -MDigest::SHA=hmac_sha256 -MMIME::Base64 -MTime::HiRes=time -e '
@@ -56,19 +56,16 @@ req POST /session/release/discover "$stage/request" "$stage/reply"
   local $/; ($target,$stage)=@ARGV; open my $f,"<","$stage/reply" or die $!;
   my $reply=decode_json(<$f>); my $a=$reply->{assignment} // $reply->{approved};
   die "No eligible release yet; retry after the current batch\n" unless $a;
-  die "Invalid package source or pin\n" unless $a->{target} eq $target && $a->{revision}=~/^[a-f0-9]{40}\z/ &&
-    $a->{sha256}=~/^[a-f0-9]{64}\z/ && $a->{url} eq "/session/release/packages/".$a->{sha256};
-  for my $k (qw(revision sha256)) {open my $out,">","$stage/$k" or die $!; print $out $a->{$k};}
-  if ($reply->{assignment}) {open my $out,">","$stage/assignment.json" or die $!; print $out encode_json($a)}' \
+  die "Invalid release revision or target\n" unless $a->{target} eq $target && $a->{revision}=~/^[a-f0-9]{40}\z/;
+  open my $out,">","$stage/revision" or die $!; print $out $a->{revision};
+  if ($reply->{assignment}) {open my $ao,">","$stage/assignment.json" or die $!; print $ao encode_json($a)}' \
     "$target" "$stage"
 revision=$(cat "$stage/revision")
-digest=$(cat "$stage/sha256")
-req GET "/session/release/packages/$digest" "" "$stage/sau-desktop-$revision-$target.zip"
 if [ -f "$stage/assignment.json" ]; then export SAU_BOOTSTRAP_ASSIGNMENT="$stage/assignment.json"; fi
 # The installer runs in its own subshell with errexit enabled. A conditional
 # invocation of a shell function would disable its failure checks.
 set +e
-install_pinned "$revision" "$digest" "$stage" "$root"
+install_pinned "$revision" "$root"
 rc=$?
 set -e
 if [ "$rc" = 65 ] && [ -f "$stage/assignment.json" ]; then
@@ -76,7 +73,7 @@ if [ "$rc" = 65 ] && [ -f "$stage/assignment.json" ]; then
       sub load_file {local $/; open my $f,"<",$_[0] or die $!; decode_json(<$f>)}
       ($a,$r)=map {load_file($_)} @ARGV; print encode_json({machineId=>$r->{machineId},
         batchId=>$a->{batchId},releaseId=>$a->{releaseId},phase=>"defect",
-        reason=>"Verified native package failed the paired worker/CLI check"})' \
+        reason=>"Verified native release failed the paired worker/CLI check"})' \
       "$stage/assignment.json" "$stage/request" > "$stage/defect"
     req POST /session/release/progress "$stage/defect" /dev/null
 fi

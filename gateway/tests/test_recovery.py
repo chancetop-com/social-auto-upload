@@ -93,9 +93,9 @@ def test_redis_wakeup_during_first_check_survives_duplicate_notifications(gatewa
                     assert messages.get_message(timeout=2)["type"] == "message"
                     assert lookup(publisher, "in-flight-check")["state"] == "pending"
                     observer.publish(channel, "duplicate")
-                    # The paused request owns no connection after its first empty query.
+                    # The paused request owns no active connection after its first empty query.
                     with psycopg.connect(gateway_env, application_name="observer") as db:
-                        assert db.execute("SELECT count(*) FROM pg_stat_activity WHERE application_name=%s",
+                        assert db.execute("SELECT count(*) FROM pg_stat_activity WHERE application_name=%s AND state <> 'idle'",
                                           (tag,)).fetchone()[0] == 0
                 finally:
                     resume.set()

@@ -1,6 +1,6 @@
-"""Register or inspect a desktop release through the selected environment's internal Gateway."""
+"""Register or inspect a Git-revision-pinned desktop release through the Gateway internal API."""
 import argparse
-from hashlib import sha256
+import ast
 import http.client
 import json
 import os
@@ -8,16 +8,16 @@ from pathlib import Path
 import re
 import ssl
 import subprocess
-import sys
 import time
 from urllib.parse import urlsplit
 from uuid import UUID
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ("macos-arm64", "macos-x86_64", "windows-x86_64")
-ORIGINS = {"git@github.com:chancetop-com/social-auto-upload", "ssh://git@github.com/chancetop-com/social-auto-upload",
-           "https://github.com/chancetop-com/social-auto-upload"}
+ORIGINS = {
+    "git@github.com:chancetop-com/social-auto-upload",
+    "ssh://git@github.com/chancetop-com/social-auto-upload",
+    "https://github.com/chancetop-com/social-auto-upload",
+}
 
 
 def commit(ref):
@@ -34,50 +34,46 @@ def commit(ref):
     return revision
 
 
-def packages(directory, revision):
-    checked = {}
-    versions = set()
-    for target in TARGETS:
-        path = directory / f"sau-desktop-{revision}-{target}.zip"
-        if not path.is_file():
-            continue
-        fields = path.with_suffix(".sha256").read_text(encoding="ascii").split()
-        checksum = sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(512 * 1024), b""):
-                checksum.update(chunk)
-        digest = checksum.hexdigest()
-        if fields != [digest, path.name]:
-            raise ValueError(f"Package SHA-256 mismatch: {path.name}")
-        with zipfile.ZipFile(path) as archive:
-            members = set(archive.namelist())
-            site = ("runtime/Lib" if target.startswith("windows") else "runtime/lib/python3.11") + "/site-packages/"
-            python = "runtime/python.exe" if target.startswith("windows") else "runtime/bin/python3.11"
-            if (not {"release.json", python, site + "sau_cli.py", site + "sau_worker/__init__.py"} <= members
-                    or archive.getinfo("release.json").file_size > 4096):
-                raise ValueError("Incomplete private runtime, CLI, worker or release manifest")
-            manifest = json.loads(archive.read("release.json"))
-            version = manifest.get("version")
-            if (not isinstance(version, str) or not version.strip() or manifest !=
-                    dict(schema=1, revision=revision, target=target, version=version)):
-                raise ValueError("Package manifest does not match its selected commit and native target")
-            versions.add(version)
-        checked[target] = (path, digest)
-    if not checked or len(versions) != 1:
-        raise ValueError("Provide matched desktop/build.py packages for the selected repository commit")
-    return versions.pop(), checked
+def release_version(revision):
+    for required in ("pyproject.toml", "cli-service/pyproject.toml", "desktop/requirements.lock"):
+        subprocess.run(
+            ["git", "-C", ROOT, "cat-file", "-e", f"{revision}:{required}"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    source = subprocess.check_output(
+        ["git", "-C", ROOT, "show", f"{revision}:cli-service/sau_worker/__init__.py"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__version__":
+                    value = ast.literal_eval(node.value)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+    raise ValueError("Selected commit is missing sau_worker.__version__")
 
 
 class Gateway:
     def __init__(self):
         address = urlsplit(os.environ.get("SAU_RELEASE_GATEWAY_URL", ""))
-        if (address.hostname not in ("localhost", "127.0.0.1", "::1") or address.scheme not in ("http", "https")
-                or address.username or address.password or address.query or address.fragment
-                or address.path not in ("", "/")):
+        if (
+            address.hostname not in ("localhost", "127.0.0.1", "::1")
+            or address.scheme not in ("http", "https")
+            or address.username
+            or address.password
+            or address.query
+            or address.fragment
+            or address.path not in ("", "/")
+        ):
             raise ValueError("Set SAU_RELEASE_GATEWAY_URL to a loopback port-forward to the Gateway internal port")
         self.address = address
 
-    def request(self, method, path, *, body=None, length=None, content_type="application/json"):
+    def request(self, method, path, *, body=None):
         address = self.address
         if address.scheme == "https":
             context = ssl.create_default_context(cafile=os.environ.get("SAU_GATEWAY_CA_FILE"))
@@ -85,9 +81,7 @@ class Gateway:
         else:
             client = http.client.HTTPConnection(address.hostname, address.port, timeout=120)
         try:
-            headers = {"Content-Type": content_type}
-            if length is not None:
-                headers["Content-Length"] = str(length)
+            headers = {"Content-Type": "application/json"}
             client.request(method, path, body=body, headers=headers)
             response = client.getresponse()
             if not 200 <= response.status < 300:
@@ -106,7 +100,6 @@ def main():
         command.add_argument("--env", choices=["dev", "uat", "prod"], required=True)
         command.add_argument("--watch", action="store_true", help="print changed progress until validated or paused")
     worker.add_argument("--ref", default="main")
-    worker.add_argument("--artifacts", type=Path, default=Path(os.environ.get("SAU_RELEASE_ARTIFACT_DIR", "desktop/dist")))
     status.add_argument("--release-id", type=UUID, required=True)
     args = parser.parse_args()
     if args.env != "dev":
@@ -115,13 +108,13 @@ def main():
         gateway = Gateway()
         if args.command == "worker":
             revision = commit(args.ref)
-            version, checked = packages(args.artifacts, revision)
-            for path, digest in checked.values():
-                with path.open("rb") as stream:
-                    gateway.request("PUT", "/internal/releases/packages/" + digest, body=stream,
-                                    length=os.fstat(stream.fileno()).st_size, content_type="application/zip")
-            manifest = {"environment": args.env, "revision": revision, "version": version, "contractVersion": 1,
-                        "packages": {target: digest for target, (_, digest) in checked.items()}}
+            version = release_version(revision)
+            manifest = {
+                "environment": args.env,
+                "revision": revision,
+                "version": version,
+                "contractVersion": 1,
+            }
             info = gateway.request("POST", "/internal/releases", body=json.dumps(manifest).encode())
             release_id = info["releaseId"]
         else:
@@ -136,7 +129,7 @@ def main():
                 return
             time.sleep(3)
             info = gateway.request("GET", "/internal/releases/" + release_id)
-    except (OSError, ValueError, subprocess.CalledProcessError, http.client.HTTPException, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError, http.client.HTTPException) as exc:
         parser.exit(1, str(exc) + "\n")
 
 

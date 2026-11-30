@@ -23,7 +23,7 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 
 首次安装前请向负责人取得专属于本机的 UUID 和 Base64 密钥，开启系统自动校时。密钥轮换时由负责人更新登记，在本机导出新的 `SAU_CLIENT_SECRET` 后执行 `"$INSTALL_ROOT/cli-service" restart`。
 
-省略全部命令行参数使用默认目录从 Gateway 安装。发布负责人使用本地制品做离线包核验时，可另外指定完整固定参数 `./desktop/bootstrap.sh "$REVISION" "$SHA256" "$ARTIFACT_DIR" "$INSTALL_ROOT"`。
+省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`）。发布负责人核验指定提交时，可执行 `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"`。
 
 缺少选定提供方的 API Key 时，安装器在终端隐式输入。可预先导出 `BITBROWSER_API_KEY` 或 `ADSPOWER_API_KEY`。默认 Gateway 为 `https://publish-task-gateway-web-api.connexup-dev.net`；需要覆盖时在安装或重启前导出 `SAU_GATEWAY_URL`。两个 Local API 默认分别为本机 54345、50325 端口，可用 `BITBROWSER_API_BASE`、`ADSPOWER_API_BASE` 指定回环地址。容量默认 1，按机器实际能力设置 `WORKER_MAX_CONCURRENCY`。应用位于非标准位置时，把 `BITBROWSER_APP_PATH` 或 `ADSPOWER_APP_PATH` 设置为对应的绝对 `.app` 路径。
 
@@ -70,11 +70,10 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 
 首次安装从所连 Gateway 取本机芯片已批准的 ZIP 并验证 SHA-256。全新环境首台可取得验证批次。根目录的 `state/machine-id` 保存登记的客户端 ID，关机返场、重启和升级沿用同一标识。不要把此文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验、切换整包。新的 worker 会话与单独的检查会话均上报实际安装的摘要，Gateway 收到该窗口的成功回执后继续下一台。
 
-发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例）。制品目录放置相同提交的各目标 ZIP 及配套 `.sha256`。
+发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例），直接向网关登记 Git 提交：
 
 ```zsh
-ARTIFACT_DIR='/Volumes/Release Share/dev'
-python3 desktop/release.py worker --env dev --ref main --artifacts "$ARTIFACT_DIR" --watch
+python3 desktop/release.py worker --env dev --ref main --watch
 python3 desktop/release.py status --env dev --release-id "$RELEASE_ID" --watch
 ```
 

@@ -1,11 +1,9 @@
-"""Exercise the operator's executable against a restarted local Gateway."""
-import hashlib
+"""Exercise the operator's release CLI against a restarted local Gateway."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
 from gateway_fixture import live_gateway
 
@@ -14,8 +12,12 @@ CLI = [sys.executable, ROOT / "desktop/release.py"]
 
 
 def test_environment_is_checked_before_contacting_gateway():
-    for args, reason in (([], "--env"), (["--env", "uat"], "disabled"), (["--env", "prod"], "disabled"),
-                         (["--env", "qa"], "invalid choice")):
+    for args, reason in (
+        ([], "--env"),
+        (["--env", "uat"], "disabled"),
+        (["--env", "prod"], "disabled"),
+        (["--env", "qa"], "invalid choice"),
+    ):
         attempt = subprocess.run([*CLI, "worker", *args], capture_output=True, text=True, env={"PATH": os.defpath})
         assert attempt.returncode and reason in attempt.stderr
 
@@ -24,28 +26,19 @@ def run(env, *args):
     return subprocess.run([*CLI, *args], env=env, text=True, capture_output=True, timeout=20)
 
 
-def test_selected_commit_exact_checksums_and_status_after_terminal_exit(tmp_path, gateway_env):
+def test_selected_commit_registration_and_status_after_terminal_exit(gateway_env):
     revision = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
-    file = tmp_path / f"sau-desktop-{revision}-macos-arm64.zip"
-    with zipfile.ZipFile(file, "w") as archive:
-        archive.writestr("release.json", json.dumps(dict(schema=1, revision=revision, target="macos-arm64", version="0.1.0")))
-        archive.writestr("runtime/bin/python3.11", "fixture")
-        archive.writestr("runtime/lib/python3.11/site-packages/sau_worker/__init__.py", "fixture")
-        archive.writestr("runtime/lib/python3.11/site-packages/sau_cli.py", "fixture")
     env = {"PATH": os.environ["PATH"]}
-    command = ["worker", "--env", "dev", "--ref", revision, "--artifacts", str(tmp_path)]
+    command = ["worker", "--env", "dev", "--ref", revision]
     with live_gateway() as gateway:
         env["SAU_RELEASE_GATEWAY_URL"] = str(gateway.internal.base_url)
-        file.with_suffix(".sha256").write_text("0" * 64 + "  " + file.name + "\n")
-        bad = run(env, *command)
-        assert bad.returncode and "SHA-256" in bad.stderr
-        file.with_suffix(".sha256").write_text(hashlib.sha256(file.read_bytes()).hexdigest() + "  " + file.name + "\n")
         completed = run(env, *command)
         assert completed.returncode == 0, completed.stderr
         summary = json.loads(completed.stdout)
         assert summary["revision"] == revision
+        assert "packages" not in summary
     with live_gateway() as gateway:
         env["SAU_RELEASE_GATEWAY_URL"] = str(gateway.internal.base_url)
         again = run(env, "status", "--env", "dev", "--release-id", summary["releaseId"])
         assert again.returncode == 0, again.stderr
-        assert json.loads(again.stdout)["packages"] == summary["packages"]
+        assert json.loads(again.stdout)["revision"] == summary["revision"]

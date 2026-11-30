@@ -21,7 +21,7 @@ def registration(root, *, windows, user):
         return plistlib.dumps({
             "Label": label(root), "RunAtLoad": True, "LimitLoadToSessionType": "Aqua",
             "KeepAlive": {"SuccessfulExit": False},
-            "ProgramArguments": [str(host)] if host.exists() else [str(root / "program/runtime/bin/python3.11"),
+            "ProgramArguments": [str(host)] if host.exists() else [str(root / "program/runtime/bin/python"),
                                  "-IB", "-m", "sau_worker.desktop", "_supervise"],
             "WorkingDirectory": str(root),
             "StandardOutPath": str(root / "state/worker.log"),
@@ -41,7 +41,7 @@ def registration(root, *, windows, user):
     ET.SubElement(retry, "Interval").text = "PT1M"
     ET.SubElement(retry, "Count").text = "999"
     action = ET.SubElement(ET.SubElement(task, "Actions", Context="Operator"), "Exec")
-    ET.SubElement(action, "Command").text = "powershell.exe" if host.is_file() else str(root / "program/runtime/python.exe")
+    ET.SubElement(action, "Command").text = "powershell.exe" if host.is_file() else str(root / "program/runtime/Scripts/python.exe")
     ET.SubElement(action, "Arguments").text = (f'-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{host}"'
                                                if host.is_file() else "-IB -m sau_worker.desktop _supervise")
     ET.SubElement(action, "WorkingDirectory").text = str(root)

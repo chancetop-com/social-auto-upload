@@ -26,7 +26,7 @@ def installation(tmp_path):
     root = tmp_path / "Worker root"
     runtime = root / "program/runtime"
     venv.EnvBuilder(symlinks=True).create(runtime)
-    py = runtime / "bin/python3.11"
+    py = runtime / "bin/python"
     site = next((runtime / "lib").glob("python*/site-packages"))
     code = Path(__file__).resolve().parents[2] / "cli-service"
     site.joinpath("worker.pth").write_text(str(code) + "\n" + str(Path(pytest.__file__).resolve().parents[1]) + "\n")
@@ -309,7 +309,7 @@ def test_second_install_root_cannot_claim_in_same_login_session(installation):
     new_site = next((other / "program/runtime/lib").glob("python*/site-packages"))
     (new_site / "worker.pth").write_bytes((old_site / "worker.pth").read_bytes())
     env = {"HOME": str(root.parent / "home"), "PATH": str(root.parent / "native") + ":/usr/bin:/bin"}
-    run = subprocess.run([other / "program/runtime/bin/python3.11", "-IB", "-m", "sau_worker.desktop", "start"],
+    run = subprocess.run([other / "program/runtime/bin/python", "-IB", "-m", "sau_worker.desktop", "start"],
                          env=env, cwd=other, text=True, capture_output=True, timeout=6)
     assert run.returncode != 0 and "another installation" in run.stderr
     assert len({r["sessionId"] for r in api.reports}) == 1 and cli("status")["claimReady"]

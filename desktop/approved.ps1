@@ -1,4 +1,4 @@
-# Discovery, package fetches and defect receipts have fixed paths without query strings.
+# Discovery and defect receipts have fixed paths without query strings.
 function Send-GatewayRequest($Client, [string]$Method, [Uri]$Url, $Body) {
     $timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString([Globalization.CultureInfo]::InvariantCulture)
     $message = "$Method`n$($Url.DnsSafeHost.ToLowerInvariant())`n$($Url.AbsolutePath)`n$timestamp"
@@ -29,7 +29,7 @@ function Install-Approved([string]$Root) {
     }
     if (Test-Path -LiteralPath (Join-Path $Root 'cli-service.cmd') -PathType Leaf) {
         if (!(Test-Path -LiteralPath (Join-Path $Root 'release-host.ps1')) -or
-            !(Test-Path -LiteralPath (Join-Path $Root 'program/runtime/Lib/site-packages/sau_worker/auth.py'))) {
+            !(Test-Path -LiteralPath (Join-Path $Root 'program/release.revision'))) {
             throw 'This directory requires a fresh signed desktop installation'
         }
         & (Join-Path $Root 'cli-service.cmd') start
@@ -66,22 +66,16 @@ function Install-Approved([string]$Root) {
         } finally { $response.Dispose() }
         $a = if ($reply.assignment) { $reply.assignment } else { $reply.approved }
         if (!$a) { throw 'No eligible release yet; retry after the current batch' }
-        if ($a.target -cne 'windows-x86_64' -or $a.revision -cnotmatch '^[0-9a-f]{40}$' -or
-            $a.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $a.url -cne ("/session/release/packages/" + $a.sha256)) {
-            throw 'Invalid package source or pin'
+        if ($a.target -cne 'windows-x86_64' -or $a.revision -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Invalid release revision or target'
         }
-        $archive = Join-Path $dir ("sau-desktop-" + $a.revision + "-windows-x86_64.zip")
-        $download = Send-GatewayRequest $client GET ($gateway+$a.url) $null
-        [void]$download.EnsureSuccessStatusCode()
-        $file = [IO.File]::Create($archive)
-        try { $download.Content.CopyToAsync($file).GetAwaiter().GetResult() | Out-Null } finally { $file.Dispose(); $download.Dispose() }
         if ($reply.assignment) {
             $env:SAU_BOOTSTRAP_ASSIGNMENT = Join-Path $dir 'assignment.json'
             [IO.File]::WriteAllText($env:SAU_BOOTSTRAP_ASSIGNMENT, ($a | ConvertTo-Json -Compress))
         }
-        & (Join-Path $PSScriptRoot 'bootstrap.ps1') -Revision $a.revision -Sha256 $a.sha256 -ArtifactDir $dir -InstallRoot $Root
+        & (Join-Path $PSScriptRoot 'bootstrap.ps1') -Revision $a.revision -InstallRoot $Root
     } catch {
-        if ($reply.assignment -and $_.Exception.Message -eq 'Verified native package failed the paired worker/CLI check') {
+        if ($reply.assignment -and $_.Exception.Message -eq 'Verified native release failed the paired worker/CLI check') {
             $defect = @{machineId=$body.machineId;releaseId=$a.releaseId;batchId=$a.batchId;phase='defect';reason=$_.Exception.Message}
             $report = Send-GatewayRequest $client POST "$gateway/session/release/progress" $defect
             try { [void]$report.EnsureSuccessStatusCode() } finally { $report.Dispose() }
@@ -90,6 +84,6 @@ function Install-Approved([string]$Root) {
     } finally {
         $env:SAU_BOOTSTRAP_ASSIGNMENT = $oldAssignment
         $client.Dispose()
-        Remove-Item -LiteralPath $dir -Recurse -Force
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

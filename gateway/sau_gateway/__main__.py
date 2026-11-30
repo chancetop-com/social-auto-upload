@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import os
 import socket
+import sys
 
 import uvicorn
 
@@ -29,6 +30,21 @@ class GatewayServer(uvicorn.Server):
         await super().shutdown(sockets=sockets)
 
 
+def _run_startup_migration(dsn: str) -> None:
+    print("[startup-migrate] running alembic upgrade head", flush=True)
+    try:
+        migrate(dsn)
+    except Exception as exc:
+        print(f"[startup-migrate] FAILED: {exc}", file=sys.stderr, flush=True)
+        print(
+            "[startup-migrate] refusing to start server; existing database rows are preserved.",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    print("[startup-migrate] database schema is up to date", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["migrate", "serve"])
@@ -36,10 +52,12 @@ def main():
     parser.add_argument("--port", default=8080, type=int)
     parser.add_argument("--internal-port", default=8081, type=int)
     args = parser.parse_args()
+    dsn = os.environ["GATEWAY_DATABASE_URL"]
     if args.command == "migrate":
-        migrate(os.environ["GATEWAY_DATABASE_URL"])
+        migrate(dsn)
         return
 
+    _run_startup_migration(dsn)
     family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
     with socket.create_server((args.host, args.port), family=family) as public:
         with socket.create_server((args.host, args.internal_port), family=family) as internal:

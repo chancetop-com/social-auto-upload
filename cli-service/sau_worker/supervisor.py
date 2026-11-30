@@ -39,7 +39,7 @@ def owner_directory():
 
 
 def interpreter(root):
-    return root / "program/runtime" / ("python.exe" if os.name == "nt" else "bin/python3.11")
+    return root / "program/runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def requested(state, generation):

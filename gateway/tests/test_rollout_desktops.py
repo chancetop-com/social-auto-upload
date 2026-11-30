@@ -1,82 +1,17 @@
 """Two temporary macOS installations, PostgreSQL and the operator CLI, with a no-browser check fixture."""
 
-import hashlib
 import json
 import os
 import platform
 import subprocess
 import time
-import zipfile
 from contextlib import ExitStack
 
 import pytest
 
-from desktop.build import member
 from desktop.tests.native_login_fixture import stub_commands
 from gateway_fixture import MACHINES, credentials, live_gateway
 from test_release_command import ROOT, run
-
-
-def fixture_bundle(directory, source, revision, *, defective=False):
-    """Keep native CPython and HTTP dependencies; replace the account probe with a controlled process."""
-    target = "macos-arm64"
-    filename = directory / f"sau-desktop-{revision}-{target}.zip"
-    site = "runtime/lib/python3.11/site-packages/"
-    dependencies = {
-        "anyio",
-        "certifi",
-        "h11",
-        "httpcore",
-        "httpx",
-        "idna",
-        "sniffio",
-        "typing_extensions.py",
-        "exceptiongroup",
-    }
-    with zipfile.ZipFile(source) as base, zipfile.ZipFile(filename, "w") as package:
-        for entry in base.infolist():
-            name = entry.filename
-            if name.startswith(site):
-                library = name.removeprefix(site).split("/")[0]
-                if library not in dependencies and not library.startswith(
-                    ("social_auto_upload-", "social_media_worker-")
-                ):
-                    continue
-            elif not (name == "runtime/bin/python3.11" or name.startswith("runtime/lib/")):
-                continue
-            if "/test/" in name or name.endswith(".a"):
-                continue
-            package.writestr(entry, base.read(entry))
-        with member(package, "release.json", 0o644) as f:
-            f.write(
-                json.dumps({"schema": 1, "revision": revision, "target": target, "version": "0.1.0"}).encode()
-            )
-        for code in (ROOT / "cli-service/sau_worker").iterdir():
-            if code.is_file() and code.suffix in {".py", ".sh", ".ps1"}:
-                with member(package, site + "sau_worker/" + code.name, 0o644) as f:
-                    f.write(code.read_bytes())
-        with member(package, site + "sau_cli.py", 0o644) as f:
-            f.write(
-                b"raise SystemExit(1)"
-                if defective
-                else b"""
-import os, sys, time
-from pathlib import Path
-if sys.argv[1:] == ['--version']:
-    print('sau 0.1.0')
-elif sys.argv[1:3] == ['tiktok','check']:
-    root = Path(os.environ['SAU_INSTALL_ROOT']) / 'state'
-    (root / 'fixture-check').touch()
-    while (root / 'hold').exists(): time.sleep(.05)
-    if 'SAU_WINDOW_CLOSED_FILE' in os.environ: Path(os.environ['SAU_WINDOW_CLOSED_FILE']).touch()
-    print('valid')
-else: raise SystemExit(2)
-"""
-            )
-    with filename.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    filename.with_suffix(".sha256").write_text(digest + "  " + filename.name + "\n")
-    return digest
 
 
 def until(check, timeout=90):
@@ -91,17 +26,13 @@ def until(check, timeout=90):
 
 @pytest.mark.skipif(
     platform.system() != "Darwin"
-    or platform.machine() != "arm64"
-    or not os.environ.get("SAU_TEST_DESKTOP_ARTIFACT"),
-    reason="requires the native 36 fixture archive",
+    or os.environ.get("SAU_TEST_SOURCE_ROLLOUT") != "1",
+    reason="set SAU_TEST_SOURCE_ROLLOUT=1 to run the full uv source-pull rollout fixture",
 )
 def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway_env):
-    source = os.environ["SAU_TEST_DESKTOP_ARTIFACT"]
     revisions = subprocess.check_output(
         ["git", "-C", ROOT, "rev-list", "--first-parent", "-3", "HEAD"], text=True
     ).splitlines()[::-1]
-    for revision in revisions:
-        fixture_bundle(tmp_path, source, revision, defective=revision == revisions[-1])
     with live_gateway() as gateway, ExitStack() as cleanup:
         operator = {
             "PATH": os.environ["PATH"],
@@ -109,7 +40,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
         }
 
         def release(revision):
-            result = run(operator, "worker", "--env", "dev", "--artifacts", str(tmp_path), "--ref", revision)
+            result = run(operator, "worker", "--env", "dev", "--ref", revision)
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)["releaseId"]
 
@@ -126,6 +57,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
             env = {
                 "HOME": str(home),
                 "PATH": stub_commands(home / "commands-bin"),
+                "SAU_REPO_URL": str(ROOT),
                 "SAU_GATEWAY_URL": str(gateway.public.base_url),
                 **credentials(machine),
                 "SAU_DEV_CHROME_ALIASES": name,
@@ -136,7 +68,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
             result = subprocess.run(
                 [ROOT / "desktop/bootstrap.sh", "--approved", root],
                 capture_output=True,
-                timeout=90,
+                timeout=180,
                 check=False,
                 text=True,
                 env=env,

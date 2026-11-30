@@ -44,10 +44,11 @@ def image_fixture(tmp_path):
         try:
             conn.execute(sql.SQL('CREATE DATABASE {} OWNER {}').format(sql.Identifier(owner), sql.Identifier(owner)))
             assert docker('image', 'inspect', '-f', '{{.Os}}/{{.Architecture}}', image) == 'linux/amd64'
-            for _ in range(2):
-                docker('run', '--rm', *args, image, 'migrate')
+            # Default `serve` auto-migrates a fresh database on startup, and `migrate` remains idempotent.
             docker('run', '-d', '--name', container, '-p', '127.0.0.1::8080', '-p', '127.0.0.1::8081', *args, image)
             yield docker, container
+            for _ in range(2):
+                docker('run', '--rm', *args, image, 'migrate')
         finally:
             docker('rm', '-f', container, check=False)
             conn.execute(sql.SQL('DROP DATABASE IF EXISTS {}').format(sql.Identifier(owner)))

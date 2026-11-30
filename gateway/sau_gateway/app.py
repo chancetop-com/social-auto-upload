@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import os
 from uuid import UUID, uuid4
 
@@ -20,7 +21,16 @@ def create_apps(stopping: asyncio.Event):
     wakeups = Wakeups()
     options = dict(title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None,
                    redirect_slashes=False)
-    public = FastAPI(lifespan=wakeups.lifespan, **options)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            async with wakeups.lifespan(app):
+                yield
+        finally:
+            store.close()
+
+    public = FastAPI(lifespan=lifespan, **options)
     internal = FastAPI(**options)
     desktop = APIRouter(route_class=SignedRoute)
     releases.register(desktop, internal, store)

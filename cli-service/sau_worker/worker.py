@@ -153,7 +153,12 @@ class Worker:
         return body
 
     def command(self, args, provider=None, timeout=120, on_processing=None):
-        env = {key: value for key, value in os.environ.items() if not key.startswith(("GATEWAY_", "SAU_CLIENT_", "SAU_DESKTOP_"))}
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("GATEWAY_", "SAU_CLIENT_", "SAU_DESKTOP_"))
+            and key not in ("SAU_GITHUB_TOKEN", "SAU_GIT_SSH_KEY", "SAU_REPO_URL")
+        }
         env.pop("SAU_WINDOW_CLOSED_FILE", None)
         if provider == "local-chrome" and (marker := local_close_marker.get()):
             env["SAU_WINDOW_CLOSED_FILE"] = str(marker)

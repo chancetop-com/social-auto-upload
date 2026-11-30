@@ -1,20 +1,22 @@
-# Build and install a desktop release
+# Install and upgrade a desktop release (0-packaging source-pull + uv)
 
-Build on a native macOS ARM64, macOS x86_64 or Windows x86_64 runner. Use Python 3.11.11, Git, uv 0.11.32, a clean copy of the relocatable python-build-standalone CPython 3.11.11 tree for that target, and read access to the selected repository revision. The runner needs access to the dependency index or a populated uv cache. The desktop needs the trusted repository bootstrap scripts, read access to the resulting ZIP, its approved revision and SHA-256, and a prepared BitBrowser window or AdsPower profile. macOS uses its bundled shell, Perl Archive::Zip and shasum. Windows uses PowerShell 5.1 or later and .NET ZIP support. Installation runs as the browser user.
+Managed desktops require Git, `uv`, read-only access to the `social-auto-upload` GitHub repository (via a read-only Deploy Key `SAU_GIT_SSH_KEY` or Fine-grained PAT `SAU_GITHUB_TOKEN`), and PyPI/mirror access when third-party dependencies in `desktop/requirements.lock` change. Pure business-code commits hit the local `uv` cache and stage in seconds.
 
-## Produce the artifact
-
-Verify the runtime input against the distributor's trusted download or provision it on the build runner using uv's verified Python download. For example, `uv python install --no-config --no-bin --install-dir runtime-input 3.11.11` installs the standalone tree. Record its immutable tree pin using `python desktop/build.py runtime-digest PATH_TO_STANDALONE_TREE`. Use the recorded value on subsequent builds. Do not use a venv.
-
-From a checkout of the selected commit, run the following on each matching runner. Supply the full Git commit and the approved tree pin. On Windows use `windows-x86_64` as the target. The other macOS target is `macos-x86_64`.
+To refresh the dependency lock deliberately, export the standalone CLI's pins with `uv export --frozen --no-dev --no-emit-project --no-hashes --output-file cli-constraints.txt` and run `uv pip compile --no-config --python-version 3.11 --universal --generate-hashes --no-header --no-annotate -c cli-constraints.txt pyproject.toml cli-service/pyproject.toml -o desktop/requirements.lock`.
 
 ```sh
-python desktop/build.py build --revision "$REVISION" --target macos-arm64 --runtime "$RUNTIME" --runtime-sha256 "$RUNTIME_SHA256" --out "$ARTIFACT_DIR"
+./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+# or pin an explicit 40-char commit SHA:
+./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"
 ```
 
-The builder extracts the CLI and worker sources from that commit, checks the runtime architecture and installs wheels with the hashes in `desktop/requirements.lock`. It starts the private interpreter and verifies the imported native dependencies and matched project versions. It writes `sau-desktop-REVISION-TARGET.zip` and its `.sha256` sidecar. Publish the ZIP on the approved artifact share and communicate the digest through the trusted release configuration. Keep together the bootstrap scripts from that repository revision, including `expand-package.ps1`. This workflow uses a local or mounted artifact directory and works without a GitHub Release.
+```powershell
+& .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
+# or pin an explicit 40-char commit SHA:
+& .\desktop\bootstrap.ps1 -Revision $Revision -InstallRoot $InstallRoot
+```
 
-To refresh the dependency lock deliberately, export the standalone CLI's pins with `uv export --frozen --no-dev --no-emit-project --no-hashes --output-file cli-constraints.txt` and run `uv pip compile --no-config --python-version 3.11 --universal --generate-hashes --no-header --no-annotate -c cli-constraints.txt pyproject.toml cli-service/pyproject.toml -o desktop/requirements.lock`. Review the resulting versions and wheel hashes.
+The stable launcher runs `program/runtime/bin/python` (macOS) or `program\runtime\Scripts\python.exe` (Windows) inside an isolated `uv` virtual environment and invokes `sau_worker.desktop`. Git credentials (`SAU_GITHUB_TOKEN`, `SAU_GIT_SSH_KEY`, `SAU_REPO_URL`) are stripped before launching browser/CLI child processes.
 
 ## Bootstrap and check
 

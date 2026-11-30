@@ -12,8 +12,8 @@ while ($true) {
             if (Test-Path -LiteralPath 'program') { [IO.Directory]::Move("$PSScriptRoot/program", "$PSScriptRoot/.versions/previous") }
             [IO.Directory]::Move("$PSScriptRoot/.versions/next", "$PSScriptRoot/program")
         }
-        if (!(Test-Path 'program/package.sha256') -or [IO.File]::ReadAllText("$PSScriptRoot/program/package.sha256") -ne [IO.File]::ReadAllText("$PSScriptRoot/.versions/switch")) {
-            if (!(Test-Path '.versions/previous') -and !(Test-Path 'program/package.sha256')) { throw 'Missing complete installation' }
+        if (!(Test-Path 'program/release.revision') -or [IO.File]::ReadAllText("$PSScriptRoot/program/release.revision") -ne [IO.File]::ReadAllText("$PSScriptRoot/.versions/switch")) {
+            if (!(Test-Path '.versions/previous') -and !(Test-Path 'program/release.revision')) { throw 'Missing complete installation' }
             [IO.File]::WriteAllText("$PSScriptRoot/.versions/repair","")
             [IO.File]::WriteAllText("$PSScriptRoot/.versions/rollback","")
             continue
@@ -23,16 +23,7 @@ while ($true) {
     if ((Test-Path 'state/disabled') -or (Test-Path 'state/uninstalled')) { exit 0 }
     if (Test-Path -LiteralPath '.versions/previous') {
         try {
-            & "$PSScriptRoot/.versions/previous/runtime/python.exe" -IB "$PSScriptRoot/verify-install.py"
-            $intact = $LASTEXITCODE -eq 0
-        } catch { $intact = $false }
-        if (!$intact) {
-            [IO.File]::WriteAllText("$PSScriptRoot/.versions/repair", "")
-            [IO.File]::WriteAllText("$PSScriptRoot/.versions/rollback", "")
-            continue
-        }
-        try {
-            & "$PSScriptRoot/program/runtime/python.exe" -IB -m sau_worker.desktop _probe-install
+            & "$PSScriptRoot/program/runtime/Scripts/python.exe" -IB -m sau_worker.desktop _probe-install
             $ok = $LASTEXITCODE -eq 0
         } catch { $ok = $false }
         if (!$ok) {
@@ -40,6 +31,6 @@ while ($true) {
             continue
         }
     }
-    & "$PSScriptRoot/program/runtime/python.exe" -IB -m sau_worker.desktop _supervise
+    & "$PSScriptRoot/program/runtime/Scripts/python.exe" -IB -m sau_worker.desktop _supervise
     if ($LASTEXITCODE -ne 75) { exit $LASTEXITCODE }
 }
