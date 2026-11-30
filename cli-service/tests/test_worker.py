@@ -129,9 +129,10 @@ def test_adopt_legacy_managed_install_replaces_previous_rollout_markers(tmp_path
     write(image / "release.json", batch)
     package = tmp_path / "approved.zip"
     package.write_bytes(b"approved fixture")
-    for key, value in {**CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "fixture",
-                       "SAU_VERIFIED_ARCHIVE": str(package)}.items():
-        monkeypatch.setenv(key, value)
+    # The installer applies its saved settings to the process environment.
+    monkeypatch.setattr(desktop.os, "environ", {
+        **CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "fixture", "SAU_VERIFIED_ARCHIVE": str(package),
+    })
     monkeypatch.setattr(desktop, "drain", lambda root: None)
     monkeypatch.setattr(desktop, "verify_image", lambda image, batch: None)
     monkeypatch.setattr("sau_worker.supervisor.owner_directory", lambda: tmp_path)

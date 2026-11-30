@@ -111,6 +111,9 @@ def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
         assert docker('inspect', '-f', '{{.State.ExitCode}}', name) in {'0', '143'}
         docker('start', name)
         _, restarted = ready_client(docker, name)
-        with closing(restarted):
+        # Docker can allocate new host ports when restarting a stopped container.
+        restarted_port = int(docker('port', name, '8081/tcp').rsplit(':', 1)[1])
+        with closing(restarted), httpx.Client(base_url=f'http://127.0.0.1:{restarted_port}',
+                                              trust_env=False) as restarted_internal:
             assert restarted.get(lookup).status_code == 404
-            assert internal.get(lookup).json() == stored
+            assert restarted_internal.get(lookup).json() == stored
