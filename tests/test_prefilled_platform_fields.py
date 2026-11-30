@@ -100,7 +100,8 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         await self.page.add_style_tag(content=".bold { font-weight: bold; }")
         await self.page.evaluate("() => { document.execCommand = () => { throw new Error('unavailable'); }; }")
         for markup in ("<p><strong>draft</strong></p>", "<ul><li>draft</li></ul>",
-                       '<span class="bold">draft</span>', "<ol><li><em>draft</em></li></ol>"):
+                       '<span class="bold">draft</span>', '<strong style="display:contents">draft</strong>',
+                       "<ol><li><em>draft</em></li></ol>"):
             with self.subTest(draft=markup):
                 await editor.evaluate("(el, html) => el.innerHTML = html", markup)
                 await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True)
@@ -112,7 +113,7 @@ class PrefilledPlatformFieldTests(unittest.IsolatedAsyncioTestCase):
         await editor.evaluate("""el => {
             el.innerHTML = '<strong>draft</strong>';
             el.addEventListener('input', () => {
-                if (!el.innerText.trim()) el.innerHTML = '<div><br></div><span hidden style="font-weight:bold">hint</span>';
+                if (!el.innerText.trim()) el.innerHTML = '<div><br></div><span hidden><b style="display:contents">hint</b></span>';
             });
         }""")
         await _fill_editable(self.page, "#editor", "NEW", Humanizer(self.page), multiline=True,

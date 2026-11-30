@@ -441,7 +441,15 @@ _STUDIO_DRAFT_WRAPPERS = """editor => {
     const properties = ['fontWeight', 'fontStyle', 'fontSize', 'fontFamily', 'color', 'textDecorationLine', 'textTransform'];
     return [...editor.querySelectorAll(':not(br)')].filter(node => {
         const style = getComputedStyle(node);
-        if (style.visibility !== 'visible' || (!node.getClientRects().length && style.display !== 'contents')) return false;
+        if (style.visibility !== 'visible') return false;
+        if (!node.getClientRects().length) {
+            // display:contents has no box of its own. Count it only if its
+            // descendants actually render text or a caret line in this editor.
+            if (style.display !== 'contents' || !node.innerText) return false;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            if (!range.getClientRects().length) return false;
+        }
         if (node.matches('a, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6')) return true;
         const parent = getComputedStyle(node.parentElement);
         return properties.some(property => style[property] !== parent[property]);
