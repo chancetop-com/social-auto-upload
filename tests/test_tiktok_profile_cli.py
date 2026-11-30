@@ -418,6 +418,8 @@ class TikTokProfileCliTests(unittest.TestCase):
                 return await super(Locator, inner).get_attribute(name, timeout=timeout)
             async def click(inner, **kwargs):
                 await super(Locator, inner).click(**kwargs)
+                if kwargs.get('trial'):
+                    return
                 if inner.selector == '[data-e2e="post_video_button"]':
                     inner.page.publish_clicks += 1
                     if outcome == 'login': inner.page.url = 'https://www.tiktok.com/login'

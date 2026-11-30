@@ -70,6 +70,29 @@ _LOGIN_URL_MARKERS = ("/login", "captcha", "verify", "two-factor", "2fa")
 TIKTOK_RESULT_READ_TIMEOUT_MS = 30_000
 TIKTOK_HASHTAG_SUGGESTION_TIMEOUT_MS = 3_000
 TIKTOK_HASHTAG_SETTLE_MS = 600
+_CAPTION_CLEAR_TIMEOUT_SECONDS = 2
+_SCOPED_CAPTION_EDITOR = ':is(.caption-textarea, [data-e2e*="caption"]) div.public-DraftEditor-content'
+_DRAFT_CAPTION_TEXT = r"""editor => {
+    function renderedText(node) {
+        const text = node.innerText;
+        return text === '\n' && node.textContent === '' && node.querySelectorAll('br').length === 1
+            ? '' : text;
+    }
+    const blocks = Array.from(editor.querySelectorAll('[data-block="true"]'));
+    if (!blocks.length) return renderedText(editor);
+    // A partially rendered editor can still have a filename outside its blocks.
+    if (blocks.map(block => block.textContent).join('') !== editor.textContent
+        || [...editor.querySelectorAll('br')].some(br => !br.closest('[data-block="true"]')))
+        return renderedText(editor);
+    return blocks.map(block => {
+        const text = renderedText(block);
+        // Draft renders one extra newline in the last leaf after a soft break.
+        const leaf = Array.from(block.querySelectorAll('[data-text="true"]')).pop();
+        if (leaf?.matches('span') && leaf.textContent.endsWith('\n\n') && text.endsWith('\n\n'))
+            return text.slice(0, -1);
+        return text;
+    }).join('\n');
+}"""
 TIKTOK_TOPIC_ERROR_SELECTOR = (
     ':is([data-e2e*="caption"], .caption-textarea) '
     ':is([role="alert"],[class*="error" i],[aria-live="assertive"],[aria-live="polite"]):visible'
@@ -175,7 +198,7 @@ def _offline_humanizer() -> Humanizer:
     return Humanizer(None, profile=replace(DEFAULT_PROFILE, enabled=False))
 
 
-async def _humanized_click(humanizer: Humanizer | None, target) -> None:
+async def _humanized_click(humanizer: Humanizer | None, target, *, before_dispatch=None) -> None:
     """The module's only click entry: hover the target, then click it (§2.5.1).
 
     TikTok Studio animates/hover-expands most controls (option rows, dialogs,
@@ -193,7 +216,10 @@ async def _humanized_click(humanizer: Humanizer | None, target) -> None:
     if humanizer is None:
         humanizer = _offline_humanizer()
     await humanizer.hover(target)
-    await humanizer.click(target)
+    if before_dispatch is None:
+        await humanizer.click(target)
+    else:
+        await humanizer.click(target, before_dispatch=before_dispatch)
 
 
 async def _label_body(target):
@@ -1884,6 +1910,7 @@ class TiktokBaseUploader(BaseVideoUploader):
         managed: bool,
         budget: PublishTimeoutBudget | None,
     ) -> None:
+        self._verified_caption = None
         # 1. open the upload page and pick the locator base
         await self.open_upload_page(page, managed=managed)
         # Snapshot HUMANIZE at page creation; never read the env mid-run.
@@ -1894,6 +1921,7 @@ class TiktokBaseUploader(BaseVideoUploader):
         await self.fill_metadata(page)
         # 4. wait until the editor finished processing the media
         await self.wait_media_ready(page, deadline=budget)
+        await self._caption_ready(page, allow_clear=True)
         # 5. publish options (privacy / comments / reuse)
         await self.apply_options(page)
         # 6. custom cover (video only; base is a no-op)
@@ -3476,6 +3504,9 @@ class TiktokBaseUploader(BaseVideoUploader):
 
         try:
             text = await editor.inner_text()
+            if "\n" in text:
+                # The root's innerText counts filler <br>s as extra block breaks.
+                text = await editor.evaluate(_DRAFT_CAPTION_TEXT)
         except Exception as exc:
             raise TiktokTopicError(
                 "TikTok 配文话题: stage=read text-error "
@@ -3724,32 +3755,28 @@ class TiktokBaseUploader(BaseVideoUploader):
 
     async def fill_caption(self, page, text, tags=None, *, editor=None) -> None:
         # Python callers can still supply tags. CLI callers supply only the caption.
-        editor_locator = (
-            editor
-            if editor is not None
-            else self.locator_base.locator('div.public-DraftEditor-content')
-        )
+        self._verified_caption = None
+        editor_locator = editor
+        if editor_locator is None:
+            editor_locator = self.locator_base.locator(_SCOPED_CAPTION_EDITOR)
+            if await editor_locator.count() == 0:
+                editor_locator = self.locator_base.locator('div.public-DraftEditor-content')
         humanizer = self._humanizer(page)
         await self._click_editor(page, editor_locator)
 
-        await humanizer.press("End")
-
-        # Playwright maps ControlOrMeta to Cmd on macOS and Ctrl elsewhere;
-        # Control+A alone leaves the old caption on macOS.
-        await humanizer.press("ControlOrMeta+A")
-
-        await humanizer.press("Delete")
-
-        await humanizer.press("End")
-
-        await page.wait_for_timeout(1000)  # 等待1秒
+        text_before, mentions_before = await self._read_topic_state(editor_locator)
+        if text_before or mentions_before:
+            # The host and managed browser can disagree on select-all shortcuts.
+            await editor_locator.select_text()
+            await humanizer.press("Backspace")
+            timeout = self.publish_budget.clamp_seconds(_CAPTION_CLEAR_TIMEOUT_SECONDS)
+            try:
+                await asyncio.wait_for(self._wait_for_empty_caption(editor_locator), timeout)
+            except asyncio.TimeoutError:
+                raise RuntimeError("TikTok 配文未清空，已在写入新配文前停止。") from None
 
         caption = self._compose_caption(text, tags)
         self.topic_outcomes: list[TiktokTopicOutcome] = []
-        if not caption:
-            # Nothing public to verify; the clear sequence above is unchanged.
-            return
-
         parsed: CaptionTopics = parse_caption_topics(caption)
         cursor = 0
         linked: list[str] = []
@@ -3836,6 +3863,29 @@ class TiktokBaseUploader(BaseVideoUploader):
                 "未点击发布。"
             )
 
+        self._verified_caption = (page, editor_locator, expected_text, linked)
+
+    async def _wait_for_empty_caption(self, editor) -> None:
+        while await self._read_topic_state(editor) != ("", []):
+            await asyncio.sleep(0.05)
+
+    async def _caption_ready(self, page, *, allow_clear: bool) -> bool:
+        """Recheck the field written on this page; omitted photo descriptions have no expectation."""
+        expectation = getattr(self, "_verified_caption", None)
+        if expectation is None or expectation[0] is not page:
+            return True
+        _, editor, expected, linked = expectation
+        text, mentions = await self._read_topic_state(editor)
+        if _normalise_caption_newlines(text) == expected and mentions == linked:
+            return True
+        if expected:
+            raise RuntimeError("TikTok 发布前配文或话题已变化，未点击发布。")
+        if not allow_clear:
+            raise RuntimeError("TikTok 发布前空配文再次出现内容，未点击发布。")
+        # The filename can arrive after media processing or a scheduled wait.
+        await self.fill_caption(page, "", editor=editor)
+        return False
+
     async def wait_publish_ready(
         self,
         page,
@@ -3862,6 +3912,7 @@ class TiktokBaseUploader(BaseVideoUploader):
         ))
         ready_deadline = time.monotonic() + window
         poll = TIKTOK_DRY_RUN_POLL_MS / 1000
+        allow_caption_clear = True
         while True:
             if budget.remaining_seconds() <= 0:
                 raise budget.pre_click_error()
@@ -3869,7 +3920,10 @@ class TiktokBaseUploader(BaseVideoUploader):
             button = await self._publish_button_ready(page)
             await self._check_topic_limit(page)
             if button is not None:
-                return button
+                if await self._caption_ready(page, allow_clear=allow_caption_clear):
+                    return button
+                # Editing can change button readiness. Check both again before dispatch.
+                allow_caption_clear = False
             remaining = min(
                 ready_deadline - time.monotonic(),
                 budget.remaining_seconds(),
@@ -3960,8 +4014,14 @@ class TiktokBaseUploader(BaseVideoUploader):
         await humanizer.before_submit()
         await self._check_topic_limit(page)
         budget.check_pre_click()
+
+        async def confirm_before_dispatch() -> None:
+            await self._caption_ready(page, allow_clear=False)
+            budget.check_pre_click()
+
         try:
-            await _humanized_click(humanizer, publish_button)
+            guard = confirm_before_dispatch if getattr(self, "_verified_caption", None) else None
+            await _humanized_click(humanizer, publish_button, before_dispatch=guard)
         except Exception as e:
             await _guard_login(
                 page, publish_attempted=_maybe_dispatched(e)

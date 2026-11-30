@@ -177,6 +177,10 @@ class _Editor:
     async def inner_text(self):
         return self.env.buffer
 
+    async def evaluate(self, expression):
+        assert expression == tk_main._DRAFT_CAPTION_TEXT
+        return self.env.buffer
+
     async def hover(self):
         return None
 
