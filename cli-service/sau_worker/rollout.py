@@ -1,6 +1,7 @@
 """Stage an authenticated Git revision with uv before a native host switches it."""
 
 import base64
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,119 @@ from . import __version__
 from .state import atomic_write, held, lock, read, write
 
 DEFAULT_REPO_URL = "git@github.com:chancetop-com/social-auto-upload.git"
+DEFAULT_HTTPS_REPO_URL = "https://github.com/chancetop-com/social-auto-upload.git"
+MAX_DEFECT_REASON_LEN = 512
+
+_TRANSIENT_UV_MARKERS = (
+    "failed to fetch",
+    "failed to download",
+    "error sending request",
+    "request failed",
+    "client error",
+    "timed out",
+    "timeout",
+    "temporary failure",
+    "name or service not known",
+    "nodename nor servname",
+    "network is unreachable",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "could not connect",
+    "proxy",
+    "ssl",
+    "tls",
+    "certificate",
+    "no cached",
+    "offline",
+    "failed to resolve requirements from `build-system.requires`",
+    "failed to resolve requirements from build-system.requires",
+    "failed to install build dependencies",
+    "http status 429",
+    "http status 500",
+    "http status 502",
+    "http status 503",
+    "http status 504",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+)
+
+_LOCK_DEFECT_MARKERS = (
+    "hash mismatch",
+    "hashes are required",
+    "missing a hash",
+    "does not match the hashes",
+    "does not match the expected hash",
+    "invalid requirement",
+    "failed to parse",
+    "no solution found",
+    "no wheels with a matching",
+    "no matching distribution",
+    "unsatisfiable",
+)
+
+_SOURCE_DEFECT_MARKERS = (
+    "failed to parse",
+    "pyproject.toml",
+    "build backend returned an error",
+    "syntaxerror",
+    "importerror",
+    "modulenotfounderror",
+    "attributeerror",
+    "does not appear to be a python project",
+    "invalid metadata",
+)
+
+
+def summarize_defect_reason(prefix: str, detail: str = "", *, max_length: int = MAX_DEFECT_REASON_LEN) -> str:
+    head = " ".join((prefix or "").split())
+    tail = " ".join((detail or "").split())
+    if tail and head:
+        combined = f"{head}: {tail}"
+    else:
+        combined = head or tail or "Release defect"
+    if len(combined) <= max_length:
+        return combined
+    if max_length <= 3:
+        return combined[:max_length]
+    return combined[: max_length - 3].rstrip() + "..."
+
+
+def _uv_failure_kind(stderr: str, defect_markers) -> str:
+    """Classify a uv failure by root cause, not by its outer download wrapper.
+
+    uv nests an integrity error under a generic ``Failed to download`` header, so
+    explicit lock/source defect markers must win over transient-network markers.
+    """
+    lowered = stderr.lower()
+    if any(marker in lowered for marker in defect_markers):
+        return "defect"
+    if any(marker in lowered for marker in _TRANSIENT_UV_MARKERS):
+        return "transient"
+    return "transient"
+
+
+def _record_defect_log(root: Path, revision: str, summary: str, detail: str) -> None:
+    try:
+        state = Path(root) / "state"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = f"[{timestamp}] revision={revision} {summary}\n{detail}\n\n"
+        with (state / "release-defect.log").open("a", encoding="utf-8") as handle:
+            handle.write(entry)
+    except OSError:
+        pass
+
+
+def resolve_repo_url(env=None):
+    merged = env if env is not None else os.environ
+    explicit = (merged.get("SAU_REPO_URL") or "").strip()
+    if explicit:
+        return explicit
+    if (merged.get("SAU_GITHUB_TOKEN") or "").strip() and not (merged.get("SAU_GIT_SSH_KEY") or "").strip():
+        return DEFAULT_HTTPS_REPO_URL
+    return DEFAULT_REPO_URL
 
 
 class StageError(ValueError):
@@ -86,7 +200,7 @@ def _git_env(env=None):
 
 def fetch_source(root, revision, destination, *, env=None):
     merged = _git_env(env)
-    repo_url = merged.get("SAU_REPO_URL") or DEFAULT_REPO_URL
+    repo_url = resolve_repo_url(merged)
     cache = root / "state/repo.git"
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not (cache / "HEAD").is_file():
@@ -218,22 +332,26 @@ def build_runtime(root, revision, target, image, *, env=None):
     )
     if deps_run.returncode != 0:
         err = deps_run.stderr.strip()
-        if "hash" in err.lower() or "requirements" in err.lower():
-            raise ReleaseDefect(f"Locked dependency install failed: {err}")
-        raise StageError(f"uv pip install dependencies failed: {err}")
+        if _uv_failure_kind(err, _LOCK_DEFECT_MARKERS) == "defect":
+            summary = summarize_defect_reason("Locked dependency install failed", err)
+            _record_defect_log(root, revision, "Locked dependency install failed", err)
+            raise ReleaseDefect(summary)
+        raise StageError(summarize_defect_reason("uv pip install dependencies failed", err))
 
+    app_cmd = [
+        uv,
+        "pip",
+        "install",
+        "--no-config",
+        "--python",
+        str(venv_python),
+        "--no-deps",
+    ]
+    if index_url:
+        app_cmd.extend(["--default-index", index_url])
+    app_cmd.extend([str(source), str(source / "cli-service")])
     app_run = subprocess.run(
-        [
-            uv,
-            "pip",
-            "install",
-            "--no-config",
-            "--python",
-            str(venv_python),
-            "--no-deps",
-            str(source),
-            str(source / "cli-service"),
-        ],
+        app_cmd,
         env=uv_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -241,7 +359,12 @@ def build_runtime(root, revision, target, image, *, env=None):
         check=False,
     )
     if app_run.returncode != 0:
-        raise ReleaseDefect(f"Local source install failed: {app_run.stderr.strip()}")
+        err = app_run.stderr.strip()
+        if _uv_failure_kind(err, _SOURCE_DEFECT_MARKERS) == "defect":
+            summary = summarize_defect_reason("Local source install failed", err)
+            _record_defect_log(root, revision, "Local source install failed", err)
+            raise ReleaseDefect(summary)
+        raise StageError(summarize_defect_reason("uv pip install local source failed", err))
 
     ver_run = subprocess.run(
         [str(venv_python), "-IB", "-c", "import sau_worker; print(sau_worker.__version__)"],
@@ -405,6 +528,8 @@ class ReleaseAgent:
         return response.json()
 
     def progress(self, batch, phase, **extra):
+        if phase == "defect" and isinstance(extra.get("reason"), str):
+            extra = {**extra, "reason": summarize_defect_reason(extra["reason"])}
         return self.post("progress", progress_body(self.root, batch, phase, **extra))
 
     def clear(self):
@@ -499,7 +624,7 @@ class ReleaseAgent:
         except BatchClosed:
             self.clear()
         except ReleaseDefect as exc:
-            write(self.pending, {**batch, "defect": str(exc)})
+            write(self.pending, {**batch, "defect": summarize_defect_reason(str(exc))})
         except (StageError, httpx.HTTPError, OSError, subprocess.SubprocessError) as exc:
             print(f"Release staging will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
         return False

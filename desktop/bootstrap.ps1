@@ -2,14 +2,32 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Pinned')][ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
     [Parameter(ParameterSetName='Approved')][switch]$Approved,
+    [switch]$Migrate,
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'social-auto-upload')
 )
 $ErrorActionPreference = 'Stop'
+
+function Assert-UvInstall([int]$Code, [string]$ErrPath, [string]$Fallback) {
+    $detail = if (Test-Path -LiteralPath $ErrPath -PathType Leaf) { Get-Content -LiteralPath $ErrPath -Raw } else { '' }
+    if ($detail) { [Console]::Error.Write($detail) }
+    if ($Code -eq 0) { return }
+    if ($detail -match '(?i)hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse|no solution found|no wheels with a matching|no matching distribution|unsatisfiable|pyproject\.toml|build backend returned an error') {
+        throw 'Verified native release failed the paired worker/CLI check'
+    }
+    throw $Fallback
+}
+
 $nativeCpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($nativeCpu -ne 'AMD64') { throw "Unsupported Windows architecture: $nativeCpu" }
 if ($PSCmdlet.ParameterSetName -eq 'Approved') {
-    . (Join-Path $PSScriptRoot 'approved.ps1')
-    Install-Approved $InstallRoot
+    $oldMigrate = $env:SAU_BOOTSTRAP_MIGRATE
+    try {
+        if ($Migrate) { $env:SAU_BOOTSTRAP_MIGRATE = '1' }
+        . (Join-Path $PSScriptRoot 'approved.ps1')
+        Install-Approved $InstallRoot
+    } finally {
+        $env:SAU_BOOTSTRAP_MIGRATE = $oldMigrate
+    }
     return
 }
 $target = 'windows-x86_64'
@@ -31,7 +49,13 @@ $uvBin = if ($env:SAU_UV_BIN) { $env:SAU_UV_BIN } else {
     }
 }
 
-$repoUrl = if ($env:SAU_REPO_URL) { $env:SAU_REPO_URL } else { 'git@github.com:chancetop-com/social-auto-upload.git' }
+$repoUrl = if ($env:SAU_REPO_URL) {
+    $env:SAU_REPO_URL
+} elseif ($env:SAU_GITHUB_TOKEN -and !$env:SAU_GIT_SSH_KEY) {
+    'https://github.com/chancetop-com/social-auto-upload.git'
+} else {
+    'git@github.com:chancetop-com/social-auto-upload.git'
+}
 $cache = Join-Path $state 'repo.git'
 $oldPrompt = $env:GIT_TERMINAL_PROMPT
 $oldSsh = $env:GIT_SSH_COMMAND
@@ -39,8 +63,10 @@ $oldCfgCount = $env:GIT_CONFIG_COUNT
 $oldCfgKey = $env:GIT_CONFIG_KEY_0
 $oldCfgVal = $env:GIT_CONFIG_VALUE_0
 $oldBytecode = $env:PYTHONDONTWRITEBYTECODE
+$oldMigrate = $env:SAU_BOOTSTRAP_MIGRATE
 
 try {
+    if ($Migrate) { $env:SAU_BOOTSTRAP_MIGRATE = '1' }
     $env:GIT_TERMINAL_PROMPT = '0'
     $env:PYTHONDONTWRITEBYTECODE = '1'
     if ($env:SAU_GIT_SSH_KEY) {
@@ -83,10 +109,14 @@ try {
     $py = Join-Path $runtime 'Scripts/python.exe'
     $pipArgs = @('pip', 'install', '--no-config', '--python', $py, '--only-binary', ':all:', '--require-hashes', '-r', $lock)
     if ($env:SAU_PIP_INDEX_URL) { $pipArgs += @('--default-index', $env:SAU_PIP_INDEX_URL) }
-    & $uvBin @pipArgs
-    if ($LASTEXITCODE -ne 0) { throw 'uv pip install dependencies failed' }
-    & $uvBin pip install --no-config --python $py --no-deps $source (Join-Path $source 'cli-service')
-    if ($LASTEXITCODE -ne 0) { throw 'uv pip install local packages failed' }
+    $uvErr = Join-Path $stage 'uv.err'
+    & $uvBin @pipArgs 2>$uvErr
+    Assert-UvInstall $LASTEXITCODE $uvErr 'uv pip install dependencies failed'
+    $localArgs = @('pip', 'install', '--no-config', '--python', $py, '--no-deps')
+    if ($env:SAU_PIP_INDEX_URL) { $localArgs += @('--default-index', $env:SAU_PIP_INDEX_URL) }
+    $localArgs += @($source, (Join-Path $source 'cli-service'))
+    & $uvBin @localArgs 2>$uvErr
+    Assert-UvInstall $LASTEXITCODE $uvErr 'uv pip install local packages failed'
     $ver = (& $py -IB -c 'import sau_worker; print(sau_worker.__version__)').Trim()
     if ($LASTEXITCODE -ne 0 -or !$ver) { throw 'Verified native release failed the paired worker/CLI check' }
     $manifest = @{schema=1; revision=$Revision; target=$target; version=$ver} | ConvertTo-Json -Compress
@@ -106,5 +136,6 @@ try {
     $env:GIT_CONFIG_KEY_0 = $oldCfgKey
     $env:GIT_CONFIG_VALUE_0 = $oldCfgVal
     $env:PYTHONDONTWRITEBYTECODE = $oldBytecode
+    $env:SAU_BOOTSTRAP_MIGRATE = $oldMigrate
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }

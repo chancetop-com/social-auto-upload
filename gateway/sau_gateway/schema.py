@@ -74,11 +74,26 @@ class Base(DeclarativeBase):
     pass
 
 
+class ClientDevice(Base):
+    __tablename__ = "client_device"
+
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+
 class ClientSession(Base):
     __tablename__ = "client_session"
 
     token: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
-    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    device_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("client_device.device_id"), nullable=False
+    )
     version: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(

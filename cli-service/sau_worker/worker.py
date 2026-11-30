@@ -379,7 +379,7 @@ class Worker:
         if self.installation.get("batchId") != batch["batchId"]:
             return True
         response = await self.post("/session/release/progress", progress_body(
-            self.state.parent, batch, "switched", client_id=self.settings.auth.client_id, sessionId=self.session_id))
+            self.state.parent, batch, "switched", sessionId=self.session_id))
         receipt = read(self.state / "release-check-result.json")
         if not response["active"] or (
             receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id

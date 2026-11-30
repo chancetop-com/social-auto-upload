@@ -44,10 +44,10 @@ def installed_services(tmp_path_factory, installations):
     dependencies = [p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"}]
     (cloud_packages / "fixture_dependencies.pth").write_text("\n".join(dependencies) + "\n")
     install_service("gateway", cloud_python, build / "gateway-wheel")
-    artifact = os.environ.get("SAU_TEST_DESKTOP_ARTIFACT")
-    if artifact:
+    revision = os.environ.get("SAU_TEST_DESKTOP_REVISION")
+    if revision:
         from desktop_fixture import bootstrapped_worker
-        with bootstrapped_worker(ROOT, build, Path(artifact)) as launcher:
+        with bootstrapped_worker(ROOT, build, revision) as launcher:
             yield launcher, cloud_python
     else:
         yield private_bin / "cli-service", cloud_python
@@ -114,7 +114,7 @@ def test_installed_self_check_reports_only_offline_login_evidence(
     assert client.get("/internal/occurrences/" + record["workflowId"]).json() == record
     report = client.get("/internal/sessions/" + record["sessionId"]).json()
     assert report["release"] == report["cliRelease"] == "0.1.0"
-    expected = 3 if os.environ.get("SAU_TEST_DESKTOP_ARTIFACT") else 1
+    expected = 3 if os.environ.get("SAU_TEST_DESKTOP_REVISION") else 1
     assert (report["capacity"], report["freeSlots"]) == (expected, expected)
     assert {"platform": "tiktok", "action": "check"} in report["capabilities"]
     assert harness.site.documents == ([] if outcome in ("missing", "offline") else [(platform, "/publish/publish" if platform == "rednote" else "/tiktokstudio/upload")])

@@ -10,7 +10,7 @@ from sqlalchemy.types import DateTime
 
 from . import leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
-from .schema import ClientSession, DesktopSession, Occurrence, build_engine
+from .schema import Base, ClientDevice, ClientSession, DesktopSession, Occurrence, build_engine
 
 
 class Missing(Exception):
@@ -29,7 +29,23 @@ class DeviceMismatch(Exception):
     pass
 
 
+class DeviceRevoked(Exception):
+    pass
+
+
 MIGRATION_LOCK_ID = 893672101
+LEGACY_SQL_MIGRATIONS = frozenset(
+    {
+        "001_sessions_occurrences.sql",
+        "002_publish_start.sql",
+        "029_occurrence_deadlines.sql",
+        "030_result_evidence.sql",
+        "031_media_preparation.sql",
+        "035_profile_leases.sql",
+        "038_desktop_releases.sql",
+        "038b_defective_desktop_packages.sql",
+    }
+)
 
 
 def one(result) -> dict | None:
@@ -41,6 +57,55 @@ def all_rows(result) -> list[dict]:
     return [dict(row) for row in result.mappings()]
 
 
+def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
+    existing = {
+        row[0]
+        for row in conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+        )
+    }
+    if "alembic_version" in existing:
+        return
+    if "gateway_migration" in existing:
+        applied = {
+            row[0] for row in conn.execute(text("SELECT name FROM gateway_migration"))
+        }
+        missing = sorted(LEGACY_SQL_MIGRATIONS - applied)
+        if missing:
+            raise RuntimeError(
+                "Legacy gateway schema is missing required SQL migrations before Alembic adoption: "
+                + ", ".join(missing)
+            )
+        # Retire every legacy ZIP release before adopting the source-pull schema.
+        # Otherwise approved_release() keeps selecting an unbuildable old pin and
+        # next_batch() excludes new desktops behind its ready batch.
+        conn.execute(
+            text(
+                "UPDATE desktop_release SET superseded = true, "
+                "pause_reason = COALESCE(pause_reason, 'Retired legacy ZIP release')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE desktop_release_batch SET phase = 'superseded' "
+                "WHERE phase IN ('assigned', 'draining', 'staging', 'switched')"
+            )
+        )
+        conn.execute(text("DROP TABLE IF EXISTS desktop_package_chunk"))
+        conn.execute(text("DROP TABLE IF EXISTS desktop_package"))
+        conn.execute(text("ALTER TABLE desktop_release DROP COLUMN IF EXISTS packages"))
+        conn.execute(text("ALTER TABLE desktop_installation DROP COLUMN IF EXISTS sha256"))
+        conn.execute(text("DROP TABLE gateway_migration"))
+        command.stamp(cfg, "0001_initial_schema")
+        return
+    overlap = sorted(existing & set(Base.metadata.tables.keys()))
+    if overlap:
+        raise RuntimeError(
+            "Existing gateway tables found without alembic_version or gateway_migration: "
+            + ", ".join(overlap)
+        )
+
+
 def migrate(dsn: str) -> None:
     engine = build_engine(dsn, null_pool=True)
     try:
@@ -49,6 +114,7 @@ def migrate(dsn: str) -> None:
             cfg = Config()
             cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
             cfg.attributes["connection"] = conn
+            _adopt_legacy_sql_schema(conn, cfg)
             command.upgrade(cfg, "head")
     finally:
         engine.dispose()
@@ -97,10 +163,25 @@ class Store:
     def ready(self):
         with self.connect() as db:
             db.execute(select(DesktopSession.client_id).limit(0))
+            db.execute(select(ClientDevice.active).limit(0))
             db.execute(select(ClientSession.token).limit(0))
 
     def create_auth_session(self, device_id, token=None, version=None):
         with self.connect() as db:
+            db.execute(
+                pg_insert(ClientDevice)
+                .values(device_id=device_id, active=True)
+                .on_conflict_do_nothing(index_elements=[ClientDevice.device_id])
+            )
+            device = one(
+                db.execute(
+                    select(ClientDevice.active)
+                    .where(ClientDevice.device_id == device_id)
+                    .with_for_update()
+                )
+            )
+            if device is None or not device["active"]:
+                raise DeviceRevoked()
             if token is not None:
                 existing = one(
                     db.execute(
@@ -125,6 +206,16 @@ class Store:
                         .values(**values)
                     )
                     return {"token": existing["token"], "deviceId": existing["device_id"]}
+            revoked_session = db.execute(
+                select(1)
+                .where(
+                    ClientSession.device_id == device_id,
+                    ClientSession.active.is_(False),
+                )
+                .limit(1)
+            ).first()
+            if revoked_session is not None:
+                raise DeviceRevoked()
             new_token = uuid4()
             db.execute(
                 pg_insert(ClientSession).values(
@@ -143,9 +234,12 @@ class Store:
                     select(
                         ClientSession.token,
                         ClientSession.device_id,
-                    ).where(
+                    )
+                    .join(ClientDevice, ClientDevice.device_id == ClientSession.device_id)
+                    .where(
                         ClientSession.token == token,
                         ClientSession.active.is_(True),
+                        ClientDevice.active.is_(True),
                     )
                 )
             )

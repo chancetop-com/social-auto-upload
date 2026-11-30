@@ -1,6 +1,6 @@
 # Install and upgrade a desktop release (0-packaging source-pull + uv)
 
-Managed desktops require Git, `uv`, read-only access to the `social-auto-upload` GitHub repository (via a read-only Deploy Key `SAU_GIT_SSH_KEY` or Fine-grained PAT `SAU_GITHUB_TOKEN`), and PyPI/mirror access when third-party dependencies in `desktop/requirements.lock` change. Pure business-code commits hit the local `uv` cache and stage in seconds.
+Managed desktops require Git, `uv`, read-only access to the `social-auto-upload` GitHub repository (via a read-only Deploy Key `SAU_GIT_SSH_KEY` or Fine-grained PAT `SAU_GITHUB_TOKEN`; when `SAU_REPO_URL` is unset and only `SAU_GITHUB_TOKEN` is set, the repository URL defaults to HTTPS), and PyPI/mirror access when third-party dependencies in `desktop/requirements.lock` change. Pure business-code commits hit the local `uv` cache and stage in seconds.
 
 To refresh the dependency lock deliberately, export the standalone CLI's pins with `uv export --frozen --no-dev --no-emit-project --no-hashes --output-file cli-constraints.txt` and run `uv pip compile --no-config --python-version 3.11 --universal --generate-hashes --no-header --no-annotate -c cli-constraints.txt pyproject.toml cli-service/pyproject.toml -o desktop/requirements.lock`.
 
@@ -26,16 +26,20 @@ For an explicitly authorized development profile, set `SAU_DEV_CHROME_ALIASES` t
 
 
 ```sh
-./desktop/bootstrap.sh "$REVISION" "$SHA256" "$ARTIFACT_DIR" "$INSTALL_ROOT"
+./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+# migrate an existing pre-session-token installation while preserving state/:
+./desktop/bootstrap.sh --migrate --approved "$INSTALL_ROOT"
 "$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "$WINDOW_ID" --platform tiktok
 ```
 
 ```powershell
-& .\desktop\bootstrap.ps1 -Revision $Revision -Sha256 $Digest -ArtifactDir $ArtifactDir -InstallRoot $InstallRoot
+& .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
+# migrate an existing pre-session-token installation while preserving state\:
+& .\desktop\bootstrap.ps1 -Approved -Migrate -InstallRoot $InstallRoot
 & (Join-Path $InstallRoot 'cli-service.cmd') check --provider bitbrowser --profile-id $WindowId --platform tiktok
 ```
 
-Omit the installation-root argument for `~/Library/Application Support/social-auto-upload` or `%LOCALAPPDATA%\social-auto-upload`. Both commands accept a root containing spaces. The stable launcher runs `program/runtime/bin/python3.11` or `program\runtime\python.exe` and invokes the installed CLI module by its private interpreter. The application writes CLI data under `state/cli`. It keeps operator-installed CLI executables and their data separate. Repeating the bootstrap for the same release reuses its worker. A user-level OS lock prevents claiming from two install roots. Bootstrap rejects an occupied root containing a different package digest. The managed upgrade flow owns release switches.
+Omit the installation-root argument for `~/Library/Application Support/social-auto-upload` or `%LOCALAPPDATA%\social-auto-upload`. Both commands accept a root containing spaces. The stable launcher runs `program/runtime/bin/python` or `program\runtime\Scripts\python.exe` and invokes the installed CLI module by its private interpreter. The application writes CLI data under `state/cli`. It keeps operator-installed CLI executables and their data separate. Repeating `--approved` bootstrap for a modern installation reuses its worker, while legacy pre-session-token installs (or explicit `--migrate` / `-Migrate`) drain the old worker, preserve `state/`, exchange `x-session-token`, and switch atomically. A user-level OS lock prevents claiming from two install roots. Non-migrating pinned bootstrap rejects an occupied root containing a different revision. The managed upgrade flow owns routine release switches.
 
 A successful bootstrap prints its install root and supervisor PID. See the [Windows](windows.zh-CN.md) and [macOS](macos.zh-CN.md) operator guides for login setup and maintenance. The self-check prints the Gateway occurrence, the selected profile and the receipt. A valid session reports `cloudConnected=true`, `profileVisible=true`, `cliInvoked=true` and `platformLogin="valid"`. An unavailable Local API prints the selected provider name on standard error. A hidden profile reports no CLI invocation. A login challenge reports `platformLogin="login-required"`. The self-check has no publish step.
 
@@ -47,6 +51,6 @@ For a managed switch, wait for `stop` to exit successfully before replacing the 
 
 ## Local verification
 
-Run `PYTHONPATH=cli-service python -m pytest -q desktop/tests cli-service/tests`. Set `SAU_TEST_PWSH` to a portable PowerShell executable if PowerShell is outside PATH. The Windows fixtures run the actual PowerShell ZIP extraction, digest and root selection with synthetic Windows files. A Windows native runtime and interactive user session are required for a field install.
+Run `PYTHONPATH=cli-service python -m pytest -q desktop/tests cli-service/tests`. Set `SAU_TEST_PWSH` to a portable PowerShell executable if PowerShell is outside PATH. The Windows fixtures run the actual PowerShell Git/uv staging and root selection with synthetic Windows files. A Windows native runtime and interactive user session are required for a field install.
 
-On an ARM64 or Intel Mac, set `SAU_TEST_DESKTOP_ARTIFACT` to the absolute path to its built ZIP and run the Gateway process fixture from [the Gateway README](../gateway/README.md). With `SAU_TEST_PAIRED_CHECK=1`, `python -m pytest -q gateway/tests/test_paired_check.py` exercises two temporary browser users, default and space-containing roots, two installations per root, the actual private CLI, capacity and receipts through PostgreSQL, a local TLS Gateway and an offline provider/browser fixture. The fixture stubs login registration and browser-app launch at the native command boundary. Its separate account lookup for the browser-sharing lock points to the synthetic user.
+On an ARM64 or Intel Mac, set `SAU_TEST_DESKTOP_REVISION` to a 40-character commit SHA and run the Gateway process fixture from [the Gateway README](../gateway/README.md). With `SAU_TEST_PAIRED_CHECK=1`, `python -m pytest -q gateway/tests/test_paired_check.py` exercises two temporary browser users, default and space-containing roots, two installations per root, the actual private CLI, capacity and receipts through PostgreSQL, a local TLS Gateway and an offline provider/browser fixture. The fixture builds the selected revision with the same Git/uv bootstrap used in production. It stubs login registration and browser-app launch at the native command boundary. Its separate account lookup for the browser-sharing lock points to the synthetic user.

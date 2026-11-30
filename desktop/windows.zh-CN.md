@@ -1,6 +1,6 @@
 # Windows 桌面发布节点
 
-在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、分配给本机的客户端 ID、签名密钥及目标平台的现有登录态。默认引导从 Gateway 取得本机的 `windows-x86_64` 私有运行时包。
+在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、共享的客户端 ID、签名密钥及目标平台的现有登录态。默认引导从 Gateway 取得本机 `windows-x86_64` 已批准的 Git 提交，在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`。
 
 ## 准备窗口和安装来源
 
@@ -12,8 +12,8 @@
 $Revision = '替换为40位提交SHA'
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'social-auto-upload'
 $env:SAU_PROVIDERS = 'bitbrowser'
-$env:SAU_CLIENT_ID = '替换为本机登记的小写 UUID'
-$key = Read-Host '本机 Base64 签名密钥' -AsSecureString
+$env:SAU_CLIENT_ID = '替换为共享客户端小写 UUID'
+$key = Read-Host '共享 Base64 签名密钥' -AsSecureString
 $env:SAU_CLIENT_SECRET = ([pscredential]::new('desktop', $key)).GetNetworkCredential().Password
 $env:SAU_RELEASE_CHECK_PROVIDER = 'bitbrowser'
 $env:SAU_RELEASE_CHECK_PLATFORM = 'tiktok'
@@ -21,9 +21,9 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
 ```
 
-首次安装前请向负责人取得专属于本机的 UUID 和 Base64 密钥，开启系统自动校时。密钥轮换时由负责人更新登记，在本机设置新的 `SAU_CLIENT_SECRET` 后执行 `& (Join-Path $InstallRoot 'cli-service.cmd') restart`。
+首次安装前请向负责人取得共享的 `SAU_CLIENT_ID` 和 Base64 签名密钥，开启系统自动校时。每台机器会自动持久化唯一 `state\machine-id` 和后端签发的 `state\session-token`。密钥轮换时由负责人更新登记，在本机设置新的 `SAU_CLIENT_SECRET` 后执行 `& (Join-Path $InstallRoot 'cli-service.cmd') restart`。若本机此前安装过无 `x-session-token` 的旧版本，保留 `state` 目录重跑 `& .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot`（或显式加 `-Migrate`）即可排空旧 worker 并迁移。
 
-省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`）。发布负责人核验指定提交时，可执行 `& .\desktop\bootstrap.ps1 -Revision $Revision -InstallRoot $InstallRoot`。
+省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`；仅配置 `SAU_GITHUB_TOKEN` 时自动使用 HTTPS 地址拉取）。发布负责人核验指定提交时，可执行 `& .\desktop\bootstrap.ps1 -Revision $Revision -InstallRoot $InstallRoot`。
 
 也可选择 `adspower` 或 `bitbrowser,adspower`。需要时设置 `BITBROWSER_API_KEY`、`ADSPOWER_API_KEY`；缺少已选提供方的 Key 时安装器会在本机提示输入。Local API 默认使用回环地址上的 54345（比特浏览器）和 50325（AdsPower）端口，覆盖变量分别为 `BITBROWSER_API_BASE`、`ADSPOWER_API_BASE`。若客户端安装在自定义路径，设置 `BITBROWSER_APP_PATH` 或 `ADSPOWER_APP_PATH` 为实际 EXE 的完整路径，例如 `$env:BITBROWSER_APP_PATH = 'D:\Apps\BitBrowser\BitBrowser.exe'`。默认 Gateway 是 `https://publish-task-gateway-web-api.connexup-dev.net`，通过 `SAU_GATEWAY_URL` 覆盖；默认容量 1，通过 `WORKER_MAX_CONCURRENCY` 调整。安装及重启保存本用户设置。
 
@@ -53,7 +53,7 @@ $Ctl = Join-Path $InstallRoot 'cli-service.cmd'
 
 空闲 worker 崩溃第一次立即重启，连续故障依次退避 10、20、40、80、160 秒，之后每次 300 秒。稳定运行满 10 分钟后重置。忙时崩溃仍在执行的可识别 CLI 继续占用一个名额。新 worker 创建新会话，既不重跑旧发布，也不重发旧回执。云端未确认时，请先到目标平台核对账号和内容。浏览器或网络暂时不可用时，worker 保持运行，恢复后重新上报。
 
-根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\settings.json` 存放该用户的私有设置，`state\cli` 存放工作资料。相同包可重复安装。跨版本升级由发布负责人分批安排，排空后切换整包，执行不发布自检并等待 Gateway 确认。原安装器会拒绝在已占用的目录覆盖其他摘要。单独安装的 CLI 使用自己的路径。
+根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\settings.json` 存放该用户的私有设置，`state\cli` 存放工作资料。相同提交可重复安装。跨版本升级由发布负责人分批安排，排空后切换安装目录，执行不发布自检并等待 Gateway 确认。非迁移安装会拒绝在已占用的目录覆盖其他提交；从旧 ZIP 版本升级时使用 `-Migrate`。单独安装的 CLI 使用自己的路径。
 
 ### 从 Gateway 安装、升级和处理断电
 

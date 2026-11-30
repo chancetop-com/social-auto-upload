@@ -71,6 +71,7 @@ TIKTOK_RESULT_READ_TIMEOUT_MS = 30_000
 TIKTOK_HASHTAG_SUGGESTION_TIMEOUT_MS = 3_000
 TIKTOK_HASHTAG_SETTLE_MS = 600
 _CAPTION_CLEAR_TIMEOUT_SECONDS = 2
+_CAPTION_MOUNT_TIMEOUT_SECONDS = 15
 _SCOPED_CAPTION_EDITOR = ':is(.caption-textarea, [data-e2e*="caption"]) div.public-DraftEditor-content'
 _DRAFT_CAPTION_TEXT = r"""editor => {
     function renderedText(node) {
@@ -3759,14 +3760,30 @@ class TiktokBaseUploader(BaseVideoUploader):
         )
         return False
 
+    async def _wait_for_caption_editor(self, page):
+        """Wait for the scoped TikTok caption editor without falling back to unrelated editors."""
+        scoped = self.locator_base.locator(_SCOPED_CAPTION_EDITOR)
+        budget = self.publish_budget
+        window = max(0.0, budget.clamp_seconds(_CAPTION_MOUNT_TIMEOUT_SECONDS))
+        deadline = time.monotonic() + window
+        while True:
+            budget.check_pre_click()
+            await self.dismiss_blocking_overlays(page)
+            if await scoped.count() > 0:
+                return scoped
+            remaining = min(deadline - time.monotonic(), budget.remaining_seconds())
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"TikTok 配文编辑器未挂载（{_SCOPED_CAPTION_EDITOR}），未点击发布。"
+                )
+            await asyncio.sleep(min(0.15, remaining))
+
     async def fill_caption(self, page, text, tags=None, *, editor=None) -> None:
         # Python callers can still supply tags. CLI callers supply only the caption.
         self._verified_caption = None
         editor_locator = editor
         if editor_locator is None:
-            editor_locator = self.locator_base.locator(_SCOPED_CAPTION_EDITOR)
-            if await editor_locator.count() == 0:
-                editor_locator = self.locator_base.locator('div.public-DraftEditor-content')
+            editor_locator = await self._wait_for_caption_editor(page)
         humanizer = self._humanizer(page)
         await self._click_editor(page, editor_locator)
 
@@ -4647,8 +4664,7 @@ class TiktokNote(TiktokBaseUploader):
         'input[placeholder="Add a catchy title"]',
     )
     _PHOTO_CAPTION_CANDIDATES = (
-        "div.caption-textarea div.public-DraftEditor-content",
-        "div.public-DraftEditor-content",
+        _SCOPED_CAPTION_EDITOR,
     )
     _PHOTO_INPUT_SELECTOR = 'input[type="file"][accept*="image"]'
     _MULTI_INPUT_SELECTOR = 'input[type="file"][multiple]'

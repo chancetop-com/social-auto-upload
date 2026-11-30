@@ -1,6 +1,6 @@
 # macOS 桌面发布节点
 
-使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和分配给本机的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的包（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`）。包内含 Python、worker 和配套 CLI。
+使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和共享的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的 Git 提交（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`），在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`。
 
 ## 准备浏览器、窗口和安装包
 
@@ -12,8 +12,8 @@
 REVISION='替换为40位提交SHA'
 INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload"
 export SAU_PROVIDERS=bitbrowser
-export SAU_CLIENT_ID='替换为本机登记的小写 UUID'
-read -rs 'SAU_CLIENT_SECRET?本机 Base64 签名密钥：'; echo
+export SAU_CLIENT_ID='替换为共享客户端小写 UUID'
+read -rs 'SAU_CLIENT_SECRET?共享 Base64 签名密钥：'; echo
 export SAU_CLIENT_SECRET
 # 同时使用两个浏览器时设置 SAU_PROVIDERS=bitbrowser,adspower
 export SAU_RELEASE_CHECK_PROVIDER=bitbrowser SAU_RELEASE_CHECK_PLATFORM=tiktok
@@ -21,15 +21,15 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
 ```
 
-首次安装前请向负责人取得专属于本机的 UUID 和 Base64 密钥，开启系统自动校时。密钥轮换时由负责人更新登记，在本机导出新的 `SAU_CLIENT_SECRET` 后执行 `"$INSTALL_ROOT/cli-service" restart`。
+首次安装前请向负责人取得共享的 `SAU_CLIENT_ID` 和 Base64 签名密钥，开启系统自动校时。每台机器会自动持久化唯一 `state/machine-id` 和后端签发的 `state/session-token`。密钥轮换时由负责人更新登记，在本机导出新的 `SAU_CLIENT_SECRET` 后执行 `"$INSTALL_ROOT/cli-service" restart`。若本机此前安装过无 `x-session-token` 的旧版本，保留 `state` 目录重跑 `./desktop/bootstrap.sh --approved "$INSTALL_ROOT"`（或显式加 `--migrate`）即可排空旧 worker 并迁移。
 
-省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`）。发布负责人核验指定提交时，可执行 `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"`。
+省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`；仅配置 `SAU_GITHUB_TOKEN` 时自动使用 HTTPS 地址拉取）。发布负责人核验指定提交时，可执行 `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"`。
 
 缺少选定提供方的 API Key 时，安装器在终端隐式输入。可预先导出 `BITBROWSER_API_KEY` 或 `ADSPOWER_API_KEY`。默认 Gateway 为 `https://publish-task-gateway-web-api.connexup-dev.net`；需要覆盖时在安装或重启前导出 `SAU_GATEWAY_URL`。两个 Local API 默认分别为本机 54345、50325 端口，可用 `BITBROWSER_API_BASE`、`ADSPOWER_API_BASE` 指定回环地址。容量默认 1，按机器实际能力设置 `WORKER_MAX_CONCURRENCY`。应用位于非标准位置时，把 `BITBROWSER_APP_PATH` 或 `ADSPOWER_APP_PATH` 设置为对应的绝对 `.app` 路径。
 
 ## 启动、状态和不发布自检
 
-安装命令验证摘要并打印根目录和监督进程 PID。相同包重复安装沿用同一服务。启动项位于 `~/Library/LaunchAgents/net.connexup.social-auto-upload.*.plist`，绑定当前图形登录会话。锁屏后节点继续工作；睡眠期间暂停，唤醒、联网后重新枚举窗口、上报容量，进程持续运行时沿用原会话。某个提供方晚启动时，其他已就绪的提供方可以先接单。
+安装命令验证提交并打印根目录和监督进程 PID。相同提交重复安装沿用同一服务。启动项位于 `~/Library/LaunchAgents/net.connexup.social-auto-upload.*.plist`，绑定当前图形登录会话。锁屏后节点继续工作；睡眠期间暂停，唤醒、联网后重新枚举窗口、上报容量，进程持续运行时沿用原会话。某个提供方晚启动时，其他已就绪的提供方可以先接单。
 
 ```zsh
 ctl="$INSTALL_ROOT/cli-service"
@@ -55,7 +55,7 @@ ctl="$INSTALL_ROOT/cli-service"
 
 空闲 worker 意外退出后，监督进程第一次立即重启，连续退出依次等待 10、20、40、80、160 秒，随后每次 300 秒；运行满 10 分钟重置。忙时崩溃留下的可识别 CLI 继续占用容量，结束后才释放。新会话只领取新的工作。可查看 `state/worker.log` 及 `status` 的最后退出原因和下次时间。网络或浏览器暂时不可用时，worker 原地重试。
 
-安装根目录中的 `program` 存放配套运行时和版本清单，`cli-service` 是稳定入口；`state` 存放用户私有配置、日志和 `cli` 数据。更换版本走发布负责人的分批升级流程，等待排空、切换、无发布自检及 Gateway 确认。原安装器拒绝覆盖另一摘要。卸载删除本安装的程序、入口及登录项，保留 `state` 以便保管浏览器资料和配置。用户单独安装的 CLI 可继续使用。
+安装根目录中的 `program` 存放配套运行时和版本清单，`cli-service` 是稳定入口；`state` 存放用户私有配置、日志和 `cli` 数据。更换版本走发布负责人的分批升级流程，等待排空、切换、无发布自检及 Gateway 确认。非迁移安装拒绝覆盖另一提交；从旧 ZIP 版本升级时加 `--migrate`。卸载删除本安装的程序、入口及登录项，保留 `state` 以便保管浏览器资料和配置。用户单独安装的 CLI 可继续使用。
 
 ### 从 Gateway 首装和滚动升级
 
@@ -68,7 +68,7 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 "$INSTALL_ROOT/cli-service" status
 ```
 
-首次安装直接从 GitHub 拉取所连 Gateway 已批准的 commit 并在本地 `uv` 虚拟环境中安装。全新环境首台可取得验证批次。根目录的 `state/machine-id` 与 `state/session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，关机返场、重启和升级沿用同一标识。不要把这两个文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验、切换整包。新的 worker 会话与单独的检查会话均上报实际安装的摘要，Gateway 收到该窗口的成功回执后继续下一台。
+首次安装直接从 GitHub 拉取所连 Gateway 已批准的 commit 并在本地 `uv` 虚拟环境中安装。全新环境首台可取得验证批次。根目录的 `state/machine-id` 与 `state/session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，关机返场、重启和升级沿用同一标识。不要把这两个文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验提交、切换安装目录。新的 worker 会话与单独的检查会话均上报实际安装的提交，Gateway 收到该窗口的成功回执后继续下一台。
 
 发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例），直接向网关登记 Git 提交：
 

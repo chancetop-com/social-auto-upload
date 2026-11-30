@@ -20,20 +20,64 @@ function Send-GatewayRequest($Client, [string]$Method, [Uri]$Url, $Body, [string
     } finally { $request.Dispose() }
 }
 
+function Write-AtomicText([string]$Path, [string]$Value) {
+    $dir = Split-Path -Parent $Path
+    $tmp = Join-Path $dir ('.' + (Split-Path -Leaf $Path) + '.' + [Guid]::NewGuid().ToString('N'))
+    try {
+        $utf8NoBom = [Text.UTF8Encoding]::new($false)
+        [IO.File]::WriteAllText($tmp, $Value, $utf8NoBom)
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            [IO.File]::Replace($tmp, $Path, $null)
+        } else {
+            [IO.File]::Move($tmp, $Path)
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-Approved([string]$Root) {
     $Root = [IO.Path]::GetFullPath($Root)
     $state = Join-Path $Root 'state'
     [void][IO.Directory]::CreateDirectory($state)
     $idPath = Join-Path $state 'machine-id'
     $tokenPath = Join-Path $state 'session-token'
+    $migrating = ($env:SAU_BOOTSTRAP_MIGRATE -eq '1')
+    $program = Join-Path $Root 'program'
+    if (!(Test-Path -LiteralPath $program -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'cli-service.cmd') -PathType Leaf)) {
+        $backups = @((Join-Path $Root '.install-backup'))
+        $backups += @(Get-ChildItem -LiteralPath $Root -Directory -Filter '.install-*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'previous-program' })
+        foreach ($backup in $backups) {
+            if (Test-Path -LiteralPath (Join-Path $backup 'release.json') -PathType Leaf) {
+                Move-Item -LiteralPath $backup -Destination $program
+                break
+            }
+        }
+    }
     if (Test-Path -LiteralPath (Join-Path $Root 'cli-service.cmd') -PathType Leaf) {
         if (!(Test-Path -LiteralPath (Join-Path $Root 'release-host.ps1')) -or
-            !(Test-Path -LiteralPath (Join-Path $Root 'program/release.revision'))) {
+            (!(Test-Path -LiteralPath (Join-Path $program 'release.revision')) -and
+             !(Test-Path -LiteralPath (Join-Path $program 'package.sha256')))) {
             throw 'This directory requires a fresh signed desktop installation'
         }
-        & (Join-Path $Root 'cli-service.cmd') start
-        if ($LASTEXITCODE -ne 0) { throw "Installed worker could not start" }
-        return
+        if (!(Test-Path -LiteralPath (Join-Path $program 'release.revision'))) { $migrating = $true }
+        $pyExe = @(
+            (Join-Path $program 'runtime\Scripts\python.exe'),
+            (Join-Path $program 'runtime\python.exe')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        $supportsSessionToken = $false
+        if (!$migrating -and $pyExe) {
+            & $pyExe -IB -c "import sau_worker.auth as a, sys; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) else 1)" 2>$null
+            $supportsSessionToken = ($LASTEXITCODE -eq 0)
+        }
+        if (!$migrating -and $supportsSessionToken) {
+            & (Join-Path $Root 'cli-service.cmd') start
+            if ($LASTEXITCODE -ne 0) { throw "Installed worker could not start" }
+            return
+        }
+        $migrating = $true
     }
     $gateway = if ($env:SAU_GATEWAY_URL) { $env:SAU_GATEWAY_URL.TrimEnd('/') } else { 'https://publish-task-gateway-web-api.connexup-dev.net' }
     $uri = [Uri]$gateway
@@ -45,9 +89,15 @@ function Install-Approved([string]$Root) {
         throw 'Set SAU_CLIENT_SECRET to the enrolled Base64 secret'
     }
     $machineId = if (Test-Path -LiteralPath $idPath -PathType Leaf) {
-        [IO.File]::ReadAllText($idPath).Trim()
+        $existingId = [IO.File]::ReadAllText($idPath).Trim()
+        if ($existingId -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+            throw 'Invalid machine-id on disk'
+        }
+        $existingId
     } else {
-        [Guid]::NewGuid().ToString('D')
+        $newId = [Guid]::NewGuid().ToString('D').ToLowerInvariant()
+        Write-AtomicText $idPath $newId
+        $newId
     }
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
@@ -60,20 +110,42 @@ function Install-Approved([string]$Root) {
     $oldAssignment = $env:SAU_BOOTSTRAP_ASSIGNMENT
     $oldMachineId = $env:SAU_BOOTSTRAP_MACHINE_ID
     $oldSessionToken = $env:SAU_BOOTSTRAP_SESSION_TOKEN
+    $oldMigrate = $env:SAU_BOOTSTRAP_MIGRATE
     try {
         $sessionToken = if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
-            [IO.File]::ReadAllText($tokenPath).Trim()
+            $existingToken = [IO.File]::ReadAllText($tokenPath).Trim()
+            if ($existingToken -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+                throw 'Invalid session-token on disk'
+            }
+            $existingToken
         } else {
             $authResp = Send-GatewayRequest $client POST "$gateway/auth/session" @{deviceId=$machineId}
             try {
                 [void]$authResp.EnsureSuccessStatusCode()
                 $authReply = $authResp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-                $authReply.token
+                $issuedToken = [string]$authReply.token
+                if ($issuedToken -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+                    throw 'Invalid session token'
+                }
+                Write-AtomicText $tokenPath $issuedToken
+                $issuedToken
             } finally { $authResp.Dispose() }
         }
         $env:SAU_BOOTSTRAP_MACHINE_ID = $machineId
         $env:SAU_BOOTSTRAP_SESSION_TOKEN = $sessionToken
+        $env:SAU_BOOTSTRAP_MIGRATE = if ($migrating) { '1' } else { '0' }
         $body = @{machineId=$machineId; target='windows-x86_64'}
+        $revPath = Join-Path $Root 'program\release.revision'
+        $manifestPath = Join-Path $Root 'program\release.json'
+        $currentRev = ''
+        if (Test-Path -LiteralPath $revPath -PathType Leaf) {
+            $currentRev = [IO.File]::ReadAllText($revPath).Trim()
+        } elseif (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            try { $currentRev = [string](Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).revision } catch { $currentRev = '' }
+        }
+        if ($currentRev -cmatch '^[0-9a-f]{40}$') {
+            $body.revision = $currentRev
+        }
         $response = Send-GatewayRequest $client POST "$gateway/session/release/discover" $body $sessionToken
         try {
             [void]$response.EnsureSuccessStatusCode()
@@ -100,6 +172,7 @@ function Install-Approved([string]$Root) {
         $env:SAU_BOOTSTRAP_ASSIGNMENT = $oldAssignment
         $env:SAU_BOOTSTRAP_MACHINE_ID = $oldMachineId
         $env:SAU_BOOTSTRAP_SESSION_TOKEN = $oldSessionToken
+        $env:SAU_BOOTSTRAP_MIGRATE = $oldMigrate
         $client.Dispose()
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }

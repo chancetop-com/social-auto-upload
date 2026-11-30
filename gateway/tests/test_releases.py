@@ -274,3 +274,90 @@ def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(
     second = poll(gateway, b, **old)["assignment"]
     assert second and second["releaseId"] == first["releaseId"] and second["batchId"] != catchup["batchId"]
     assert poll(gateway, a, **good_pins)["assignment"] is None
+
+
+def test_real_worker_validate_release_reports_switched_and_completes_ready(gateway, tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import sys
+
+    import httpx
+    from sau_worker import __version__
+    from sau_worker.rollout import ReleaseAgent
+    from sau_worker.worker import Settings, Worker
+
+    body = manifest("3" * 40)
+    release = gateway.internal.post("/internal/releases", json=body).json()
+    machine = MACHINES[0]
+    assignment = poll(gateway, machine, revision="0" * 40)["assignment"]
+    for phase in ("draining", "staging"):
+        assert progress(gateway, machine, assignment, phase)["active"]
+
+    (tmp_path / "program").mkdir()
+    (tmp_path / "state").mkdir()
+    (tmp_path / "program/release.json").write_text(
+        json.dumps({"schema": 1, "revision": body["revision"], "target": TARGET, "version": __version__})
+    )
+    (tmp_path / "program/release.revision").write_text(body["revision"])
+    (tmp_path / "state/machine-id").write_text(machine)
+    (tmp_path / "state/upgrade.json").write_text(
+        json.dumps(
+            {
+                "releaseId": assignment["releaseId"],
+                "batchId": assignment["batchId"],
+                "revision": body["revision"],
+                "target": TARGET,
+                "step": "validating",
+            }
+        )
+    )
+    cli = tmp_path / "stub_sau_cli.py"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        f"    print('sau {__version__}')\n"
+        "else:\n"
+        "    if marker := os.environ.get('SAU_WINDOW_CLOSED_FILE'):\n"
+        "        Path(marker).touch()\n"
+        "    print('valid')\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+
+    from gateway_fixture import credentials
+
+    env = {
+        **credentials(machine),
+        "SAU_GATEWAY_URL": str(gateway.public.base_url),
+        "SAU_INSTALL_ROOT": str(tmp_path),
+        "SAU_CLI_PATH": str(cli),
+        "SAU_DEV_CHROME_ALIASES": "fixture",
+        "SAU_RELEASE_CHECK_PROVIDER": "local-chrome",
+        "SAU_RELEASE_CHECK_PROFILE": "fixture",
+        "SAU_RELEASE_CHECK_PLATFORM": "tiktok",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    async def validate_with_worker():
+        settings = Settings.from_env(env)
+        async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+            worker = Worker(settings, client)
+            await worker.report()
+            assert await worker.validate_release()
+            return worker.session_id
+
+    worker_session_id = asyncio.run(validate_with_worker())
+    receipt = json.loads((tmp_path / "state/release-check-result.json").read_text())
+    assert receipt["batchId"] == assignment["batchId"]
+    assert receipt["sessionId"] == worker_session_id
+
+    agent = ReleaseAgent(tmp_path, gateway.public, desktop_auth(machine))
+    agent.discover()
+    info = gateway.internal.get("/internal/releases/" + release["releaseId"]).json()
+    assert info["onlineReady"] is True
+    assert info["batches"][0]["phase"] == "ready"
+    assert not (tmp_path / "state/upgrade.json").exists()

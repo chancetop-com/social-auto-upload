@@ -12,7 +12,7 @@ from .authentication import SignedRoute, session_signed_route, signing_key
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
 from .wakeups import Wakeups
-from .database import Conflict, DeviceMismatch, InvalidSessionToken, Missing, Store
+from .database import Conflict, DeviceMismatch, DeviceRevoked, InvalidSessionToken, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
 
 
@@ -58,6 +58,13 @@ def create_apps(stopping: asyncio.Event):
         return JSONResponse(
             {"error_code": "DEVICE_ID_NOT_MATCH", "error_message": "Device ID does not match session token", "status_code": 400},
             status_code=400,
+        )
+
+    @public.exception_handler(DeviceRevoked)
+    async def device_revoked(request, exc):
+        return JSONResponse(
+            {"error_code": "DEVICE_REVOKED", "error_message": "Device is revoked", "status_code": 401},
+            status_code=401,
         )
 
     @public.get("/health-check")

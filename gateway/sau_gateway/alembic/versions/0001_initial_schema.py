@@ -242,32 +242,8 @@ def upgrade() -> None:
         sa.UniqueConstraint("batch_id", "evidence", name="desktop_release_late_report_batch_id_evidence_key"),
     )
 
-    op.create_table(
-        "client_session",
-        sa.Column("token", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("device_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("version", sa.Text(), nullable=True),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.text("clock_timestamp()"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.text("clock_timestamp()"),
-            nullable=False,
-        ),
-        sa.PrimaryKeyConstraint("token"),
-    )
-    op.create_index("client_session_device_id", "client_session", ["device_id"], unique=False)
-
 
 def downgrade() -> None:
-    op.drop_index("client_session_device_id", table_name="client_session")
-    op.drop_table("client_session")
     op.drop_table("desktop_release_late_report")
     op.drop_index("desktop_machine_batches", table_name="desktop_release_batch")
     op.drop_index(

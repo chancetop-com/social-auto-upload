@@ -173,6 +173,22 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
     async def post(request):
         body = json.loads(request.content)
+        if request.url.path == "/session/release/progress":
+            assert "client_id" not in body
+            assert set(body) == {"releaseId", "batchId", "machineId", "phase", "sessionId"}
+            try:
+                from sau_gateway.releases import Progress
+            except ImportError:
+                pass
+            else:
+                Progress.model_validate(body)
+        elif request.url.path == "/session":
+            try:
+                from sau_gateway.models import Session
+            except ImportError:
+                pass
+            else:
+                Session.model_validate(body)
         seen.append((request.url.path, body))
         return httpx.Response(200, json={"confirmed": False, "active": True})
 
@@ -196,6 +212,14 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
                 )
             )
             assert await worker.validate_release()
+            progress_calls = [body for path, body in seen if path == "/session/release/progress"]
+            assert progress_calls == [{
+                "releaseId": batch["releaseId"],
+                "batchId": batch["batchId"],
+                "machineId": seen[0][1]["installation"]["machineId"],
+                "phase": "switched",
+                "sessionId": worker.session_id,
+            }]
             receipt = json.loads((tmp_path / "state/release-check-result.json").read_text())
             assert receipt == {
                 "batchId": batch["batchId"],
@@ -282,10 +306,24 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
     assert run.returncode, run.stdout
     assert [path for path, _ in requests] == ["/auth/session", "/session/release/discover"]
     assert requests[0][1]["deviceId"] == requests[1][1]["machineId"]
-    assert not (root / "state/machine-id").exists()
-    assert not (root / "state/session-token").exists()
-    assert not (root / "program").exists()
+    assert (root / "state/machine-id").read_text().strip() == requests[0][1]["deviceId"]
+    assert (root / "state/session-token").is_file()
     assert "release revision or target" in run.stderr.lower()
+    assert not (root / "program").exists()
+
+    # Retrying after an interrupted bootstrap reuses the persisted machine-id and session-token.
+    requests.clear()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
+        thread = Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        retry_env = {**env, "SAU_GATEWAY_URL": f"http://127.0.0.1:{peer.server_port}"}
+        try:
+            retry = subprocess.run(args, env=retry_env, text=True, capture_output=True, timeout=20, check=False)
+        finally:
+            peer.shutdown()
+    assert retry.returncode, retry.stdout
+    assert [path for path, _ in requests] == ["/session/release/discover"]
+    assert requests[0][1]["machineId"] == (root / "state/machine-id").read_text().strip()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX kill injection")
@@ -442,3 +480,320 @@ def test_git_env_configures_credentials_and_worker_strips_them(monkeypatch):
     assert "SAU_GITHUB_TOKEN" not in seen_env
     assert "SAU_GIT_SSH_KEY" not in seen_env
     assert "SAU_REPO_URL" not in seen_env
+
+
+def test_resolve_repo_url_prefers_explicit_then_pat_https_then_ssh():
+    from sau_worker.rollout import DEFAULT_HTTPS_REPO_URL, DEFAULT_REPO_URL, resolve_repo_url
+
+    assert resolve_repo_url({}) == DEFAULT_REPO_URL
+    assert resolve_repo_url({"SAU_GITHUB_TOKEN": "ghp_pat"}) == DEFAULT_HTTPS_REPO_URL
+    assert resolve_repo_url({"SAU_GIT_SSH_KEY": "/tmp/id", "SAU_GITHUB_TOKEN": "ghp_pat"}) == DEFAULT_REPO_URL
+    assert (
+        resolve_repo_url(
+            {
+                "SAU_REPO_URL": "https://mirror.example/sau.git",
+                "SAU_GITHUB_TOKEN": "ghp_pat",
+            }
+        )
+        == "https://mirror.example/sau.git"
+    )
+
+
+def test_build_runtime_classifies_transient_build_dep_errors_and_caps_defect_reason(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    import httpx
+    from sau_worker import __version__
+    from sau_worker.auth import GatewayAuth
+    from sau_worker.rollout import ReleaseAgent, ReleaseDefect, StageError, build_runtime
+
+    root = tmp_path / "desktop-root"
+    (root / "state").mkdir(parents=True)
+    image = root / ".versions/staging/image"
+    image.mkdir(parents=True)
+    source = image.parent / "source"
+
+    def fake_fetch(_root, _rev, dest, *, env=None):
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "desktop").mkdir()
+        (dest / "cli-service").mkdir()
+        (dest / "desktop/requirements.lock").write_text("httpx==0.28.1\n")
+        (dest / "pyproject.toml").write_text("[project]\nname='social-auto-upload'\n")
+        (dest / "cli-service/pyproject.toml").write_text("[project]\nname='social-media-worker'\n")
+
+    monkeypatch.setattr("sau_worker.rollout.fetch_source", fake_fetch)
+    monkeypatch.setattr("sau_worker.rollout._uv_bin", lambda env=None: "/usr/bin/uv")
+
+    def run_for(mode):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "venv":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "--require-hashes" in cmd:
+                if mode == "deps_network":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        "",
+                        "error: Failed to fetch: https://pypi.org/simple/httpx/ while reading desktop/requirements.lock",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if mode == "app_offline_700":
+                detail = (
+                    "× Failed to download and build `file://" + str(source) + "`\n"
+                    "├─▶ Failed to resolve requirements from `build-system.requires`\n"
+                    "╰─▶ Failed to fetch: `https://pypi.org/simple/setuptools/` "
+                    + ("extra-network-context " * 30)
+                )
+                assert len(detail) > 690
+                return subprocess.CompletedProcess(cmd, 1, "", detail)
+            if mode == "app_defect_750":
+                detail = (
+                    "error: Failed to parse `" + str(source / "pyproject.toml") + "`\n"
+                    "╰─▶ invalid TOML syntax in project table: "
+                    + ("bad-field-detail " * 45)
+                )
+                assert len(detail) > 700
+                return subprocess.CompletedProcess(cmd, 1, "", detail)
+            return subprocess.CompletedProcess(cmd, 0, __version__, "")
+
+        return fake_run
+
+    monkeypatch.setattr("sau_worker.rollout.subprocess.run", run_for("deps_network"))
+    with pytest.raises(StageError):
+        build_runtime(root, "a" * 40, "macos-arm64", image, env={})
+
+    monkeypatch.setattr("sau_worker.rollout.subprocess.run", run_for("app_offline_700"))
+    with pytest.raises(StageError):
+        build_runtime(root, "a" * 40, "macos-arm64", image, env={})
+
+    monkeypatch.setattr("sau_worker.rollout.subprocess.run", run_for("app_defect_750"))
+    with pytest.raises(ReleaseDefect) as defect_exc:
+        build_runtime(root, "a" * 40, "macos-arm64", image, env={})
+    reason = str(defect_exc.value)
+    assert 1 <= len(reason) <= 512
+    assert reason.endswith("...")
+    log_text = (root / "state/release-defect.log").read_text(encoding="utf-8")
+    assert ("bad-field-detail " * 45).strip() in log_text
+
+    # Oversized persisted defect strings are also capped before Gateway validation.
+    (root / "program").mkdir()
+    (root / "program/release.json").write_text(json.dumps({"revision": "a" * 40, "target": "macos-arm64"}))
+    (root / "program/release.revision").write_text("a" * 40)
+    batch = {
+        "releaseId": str(uuid4()),
+        "batchId": str(uuid4()),
+        "revision": "b" * 40,
+        "target": "macos-arm64",
+        "step": "staging",
+        "defect": "x" * 700,
+    }
+    (root / "state/upgrade.json").write_text(json.dumps(batch))
+    posted = []
+
+    def gateway(request):
+        body = json.loads(request.content)
+        if request.url.path == "/session/release/progress":
+            posted.append(body)
+            try:
+                from sau_gateway.releases import Progress
+            except ImportError:
+                pass
+            else:
+                Progress.model_validate(body)
+        return httpx.Response(200, json={"approved": None, "assignment": None, "active": False, "confirmed": False})
+
+    with httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(gateway)) as client:
+        agent = ReleaseAgent(root, client, GatewayAuth.from_env(CREDENTIALS))
+        agent.discover()
+    assert len(posted) == 1
+    assert posted[0]["phase"] == "defect"
+    assert len(posted[0]["reason"]) <= 512
+
+
+def test_uv_hash_mismatch_is_a_release_defect_not_a_transient_retry(tmp_path, monkeypatch):
+    from sau_worker.rollout import ReleaseDefect, build_runtime
+
+    root = tmp_path / "desktop-root"
+    (root / "state").mkdir(parents=True)
+    image = root / ".versions/staging/image"
+    image.mkdir(parents=True)
+
+    def fake_fetch(_root, _rev, dest, *, env=None):
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "desktop").mkdir()
+        (dest / "cli-service").mkdir()
+        (dest / "desktop/requirements.lock").write_text("idna==3.11\n")
+        (dest / "pyproject.toml").write_text("[project]\nname='social-auto-upload'\n")
+        (dest / "cli-service/pyproject.toml").write_text("[project]\nname='social-media-worker'\n")
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1] == "venv":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "  × Failed to download `idna==3.11`\n"
+            "  ╰─▶ Hash mismatch for `idna==3.11`\n",
+        )
+
+    monkeypatch.setattr("sau_worker.rollout.fetch_source", fake_fetch)
+    monkeypatch.setattr("sau_worker.rollout._uv_bin", lambda env=None: "/usr/bin/uv")
+    monkeypatch.setattr("sau_worker.rollout.subprocess.run", fake_run)
+
+    with pytest.raises(ReleaseDefect) as exc:
+        build_runtime(root, "a" * 40, "macos-arm64", image, env={})
+    assert "Hash mismatch" in str(exc.value)
+    assert "Hash mismatch" in (root / "state/release-defect.log").read_text(encoding="utf-8")
+
+
+def test_install_migration_drains_and_replaces_existing_release_preserving_state(tmp_path, monkeypatch):
+    from sau_worker import __version__
+    from sau_worker.desktop import install
+
+    root = tmp_path / "Worker Root"
+    program = root / "program"
+    state = root / "state"
+    (program / "runtime/bin").mkdir(parents=True)
+    (state / "cli").mkdir(parents=True)
+    old_rev = "1" * 40
+    new_rev = "2" * 40
+    target = "windows-x86_64" if os.name == "nt" else ("macos-arm64" if os.uname().machine == "arm64" else "macos-x86_64")
+    (program / "release.revision").write_text(old_rev)
+    (program / "release.json").write_text(json.dumps({"schema": 1, "revision": old_rev, "target": target, "version": __version__}))
+    interp_name = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    (program / "runtime" / interp_name).parent.mkdir(parents=True, exist_ok=True)
+    (program / "runtime" / interp_name).write_text("old-python")
+    (state / "machine-id").write_text("11111111-1111-4111-8111-111111111111")
+    (state / "session-token").write_text("22222222-2222-4222-8222-222222222222")
+    (state / "cli/profile.txt").write_text("keep-me")
+    (state / "upgrade.json").write_text(json.dumps({"step": "draining"}))
+    (root / ".versions").mkdir()
+
+    staged_image = tmp_path / "stage/image"
+    staged_py = staged_image / "runtime" / interp_name
+    staged_py.parent.mkdir(parents=True)
+    staged_py.write_text("new-python")
+    (staged_image / "release.json").write_text(
+        json.dumps({"schema": 1, "revision": new_rev, "target": target, "version": __version__})
+    )
+
+    monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
+    monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
+    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+        monkeypatch.setenv(key, value)
+
+    # Without SAU_BOOTSTRAP_MIGRATE=1, replacing another revision is rejected.
+    monkeypatch.delenv("SAU_BOOTSTRAP_MIGRATE", raising=False)
+    with pytest.raises(ValueError, match="Another release occupies this root"):
+        install(root, new_rev, target)
+
+    events = []
+    monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
+    monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: events.append(("drain", r)))
+    monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: events.append(("start", cmd)) or 0)
+
+    assert install(root, new_rev, target) == 0
+    assert events[0] == ("drain", root.resolve())
+    assert events[1][0] == "start"
+    assert events[1][1][1:] == ["-IB", "-m", "sau_worker.desktop", "start"]
+    assert (program / "release.revision").read_text() == new_rev
+    assert (program / "runtime" / interp_name).read_text() == "new-python"
+    assert (state / "machine-id").read_text().strip() == "11111111-1111-4111-8111-111111111111"
+    assert (state / "session-token").read_text().strip() == "22222222-2222-4222-8222-222222222222"
+    assert (state / "cli/profile.txt").read_text() == "keep-me"
+    assert json.loads((state / "settings.json").read_text())["BITBROWSER_API_KEY"] == "kept-bit-key"
+    assert not (root / ".versions").exists()
+    assert not (state / "upgrade.json").exists()
+
+
+@pytest.mark.parametrize("backup_path", [".install-backup", ".install-deadbeef/previous-program"])
+def test_install_recovers_program_moved_aside_by_an_interrupted_switch(tmp_path, monkeypatch, backup_path):
+    from sau_worker import __version__
+    from sau_worker.desktop import install
+
+    root = tmp_path / "Interrupted Root"
+    state = root / "state"
+    state.mkdir(parents=True)
+    old_rev = "1" * 40
+    new_rev = "2" * 40
+    target = "windows-x86_64" if os.name == "nt" else ("macos-arm64" if os.uname().machine == "arm64" else "macos-x86_64")
+    interp_name = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    backup = root / backup_path
+    (backup / "runtime" / interp_name).parent.mkdir(parents=True)
+    (backup / "runtime" / interp_name).write_text("old-python")
+    (backup / "release.json").write_text(json.dumps({"schema": 1, "revision": old_rev, "target": target, "version": __version__}))
+    (backup / "release.revision").write_text(old_rev)
+    (root / "cli-service").write_text("#!/bin/sh\nexit 0\n")
+    (root / "release-host.sh").write_text("#!/bin/sh\nexit 0\n")
+    (state / "machine-id").write_text("11111111-1111-4111-8111-111111111111")
+    (state / "session-token").write_text("22222222-2222-4222-8222-222222222222")
+
+    staged_image = tmp_path / "stage/image"
+    staged_py = staged_image / "runtime" / interp_name
+    staged_py.parent.mkdir(parents=True)
+    staged_py.write_text("new-python")
+    (staged_image / "release.json").write_text(
+        json.dumps({"schema": 1, "revision": new_rev, "target": target, "version": __version__})
+    )
+
+    monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
+    monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
+    monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
+    monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
+    monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
+    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+        monkeypatch.setenv(key, value)
+
+    assert install(root, new_rev, target) == 0
+    assert (root / "program/release.revision").read_text() == new_rev
+    assert (root / "program/runtime" / interp_name).read_text() == "new-python"
+    assert not (root / ".install-backup").exists()
+    assert not list(root.glob(".install-*/previous-program"))
+
+
+def test_install_converts_a_31c0f1b_zip_layout_and_requires_migrate(tmp_path, monkeypatch):
+    from sau_worker import __version__
+    from sau_worker.desktop import install
+
+    root = tmp_path / "Legacy ZIP Root"
+    program = root / "program"
+    state = root / "state"
+    (program / "runtime").mkdir(parents=True)
+    state.mkdir()
+    old_rev = "1" * 40
+    new_rev = "2" * 40
+    target = "windows-x86_64" if os.name == "nt" else ("macos-arm64" if os.uname().machine == "arm64" else "macos-x86_64")
+    legacy_python = program / "runtime" / ("python.exe" if os.name == "nt" else "bin/python3.11")
+    legacy_python.parent.mkdir(parents=True, exist_ok=True)
+    legacy_python.write_text("legacy-python")
+    (program / "package.sha256").write_text("a" * 64)
+    (program / "release.json").write_text(json.dumps({"schema": 1, "revision": old_rev, "target": target, "version": __version__}))
+    (state / "machine-id").write_text("11111111-1111-4111-8111-111111111111")
+    (state / "session-token").write_text("22222222-2222-4222-8222-222222222222")
+
+    staged_image = tmp_path / "stage/image"
+    interp_name = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    staged_py = staged_image / "runtime" / interp_name
+    staged_py.parent.mkdir(parents=True)
+    staged_py.write_text("new-python")
+    (staged_image / "release.json").write_text(
+        json.dumps({"schema": 1, "revision": new_rev, "target": target, "version": __version__})
+    )
+
+    monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
+    monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
+    monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
+    monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
+    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.delenv("SAU_BOOTSTRAP_MIGRATE", raising=False)
+    with pytest.raises(ValueError, match="Another release occupies this root"):
+        install(root, new_rev, target)
+
+    monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
+    assert install(root, new_rev, target) == 0
+    assert (program / "release.revision").read_text() == new_rev
+    assert not (program / "package.sha256").exists()
+    assert (program / "runtime" / interp_name).read_text() == "new-python"

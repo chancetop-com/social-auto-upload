@@ -120,6 +120,35 @@ fi
 """
 
 
+def installed_python(program):
+    candidates = (
+        program / "runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+        program / "runtime" / ("python.exe" if os.name == "nt" else "bin/python3.11"),
+    )
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def installed_revision(program):
+    marker = program / "release.revision"
+    if marker.is_file():
+        return marker.read_text(encoding="ascii").strip()
+    manifest = read(program / "release.json")
+    revision = manifest.get("revision") if isinstance(manifest, dict) else None
+    return revision if isinstance(revision, str) else None
+
+
+def recover_interrupted_install(root, program, launcher):
+    """Restore a program moved aside by a killed switch, then let the install retry."""
+    if program.exists() or not launcher.exists():
+        return
+    backups = [root / ".install-backup", *sorted(root.glob(".install-*/previous-program"))]
+    for backup in backups:
+        if backup.is_dir() and (backup / "release.json").is_file():
+            backup.rename(program)
+            return
+    raise ValueError("Install root already contains another cli-service")
+
+
 def install(root, revision, target):
     root = Path(root).resolve()
     image = Path(sys.prefix).resolve().parent
@@ -132,41 +161,75 @@ def install(root, revision, target):
         raise ValueError("Release revision, target or paired CLI version mismatch")
     launcher = root / ("cli-service.cmd" if os.name == "nt" else "cli-service")
     program = root / "program"
-    if not program.exists() and launcher.exists():
-        raise ValueError("Install root already contains another cli-service")
+    recover_interrupted_install(root, program, launcher)
     if any(p.is_symlink() for p in (program, root / "state", launcher)):
         raise ValueError("Install paths must be local directories and files")
     state = private_state(root)
-    with lock(state / "install.lock") as acquired:
+    migrating = os.environ.get("SAU_BOOTSTRAP_MIGRATE") == "1"
+    with lock(state / "control.lock") as ctrl_acquired, lock(state / "install.lock") as acquired:
+        if not ctrl_acquired:
+            raise ValueError("Another desktop maintenance operation is active")
         if not acquired:
             raise ValueError("Another installer is active")
         if (state / "uninstalled").exists() and program.exists():
             raise ValueError("Uninstall is still pending; finish cli-service uninstall before reinstalling")
         marker = program / "release.revision"
+        legacy_marker = program / "package.sha256"
+        backup = root / ".install-backup"
+        if program.exists() and backup.exists():
+            shutil.rmtree(backup)
         assignment_path = os.environ.get("SAU_BOOTSTRAP_ASSIGNMENT")
         batch = assignment_for(read(Path(assignment_path)), target) if assignment_path else None
         if batch and batch["revision"] != revision:
             raise ValueError("Installer pin differs from the Gateway assignment")
+        needs_replace = False
         if program.exists():
-            if not marker.is_file() or not interpreter(root).is_file() or not (program / "release.json").is_file():
+            if (
+                (not marker.is_file() and not legacy_marker.is_file())
+                or installed_python(program) is None
+                or not (program / "release.json").is_file()
+            ):
                 raise ValueError("Expected an existing paired desktop installation")
-            if marker.read_text(encoding="ascii").strip() != revision:
-                raise ValueError("Another release occupies this root; use the managed upgrade")
+            if installed_revision(program) != revision:
+                if not migrating:
+                    raise ValueError("Another release occupies this root; use the managed upgrade")
+                needs_replace = True
+            elif not marker.is_file():
+                # Accept a 31c0f1b ZIP install and convert it to the source-pull layout.
+                if not migrating:
+                    raise ValueError("Another release occupies this root; use the managed upgrade")
+                needs_replace = True
         configure(state, os.environ)
+        if needs_replace:
+            drain(root)
+            for name in (".versions", ".retired-release"):
+                if (root / name).is_dir():
+                    shutil.rmtree(root / name)
+            for name in ("upgrade.json", "release-check-result.json"):
+                (state / name).unlink(missing_ok=True)
         if batch and not read(state / "upgrade.json"):
             write(state / "upgrade.json", {**batch, "step": "draining"})
-        if not program.exists():
+        if needs_replace or not program.exists():
             # Copy out of the running staged interpreter on Windows before the atomic rename.
             with TemporaryDirectory(dir=root, prefix=".install-") as scratch:
                 installing = Path(scratch) / "program"
                 shutil.copytree(image, installing, symlinks=True)
                 (installing / "release.revision").write_text(revision, encoding="ascii")
-                installing.rename(program)
+                if needs_replace and program.exists():
+                    program.rename(backup)
+                try:
+                    installing.rename(program)
+                except BaseException:
+                    if not program.exists() and backup.exists():
+                        backup.rename(program)
+                    raise
+                if backup.exists():
+                    shutil.rmtree(backup)
         write_host(root, windows=os.name == "nt")
         atomic_write(launcher, launcher_script(windows=os.name == "nt"), executable=True)
         (state / "uninstalled").unlink(missing_ok=True)
-        # Always start through the installed copy; the bootstrap stage is disposable.
-        return subprocess.call([interpreter(root), "-IB", "-m", "sau_worker.desktop", "start"], cwd=root)
+    # Always start through the installed copy; the bootstrap stage is disposable.
+    return subprocess.call([interpreter(root), "-IB", "-m", "sau_worker.desktop", "start"], cwd=root)
 
 
 def main():

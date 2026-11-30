@@ -1,6 +1,6 @@
 #!/bin/sh
-# Usage: bootstrap.sh REVISION [INSTALL_ROOT]
-#        bootstrap.sh --approved [INSTALL_ROOT]
+# Usage: bootstrap.sh [--migrate] REVISION [INSTALL_ROOT]
+#        bootstrap.sh [--migrate] --approved [INSTALL_ROOT]
 set -eu
 umask 077
 test "$(/usr/bin/uname -s)" = Darwin || { echo "Requires macOS" >&2; exit 1; }
@@ -25,6 +25,18 @@ find_uv() {
     return 1
 }
 
+# uv nests integrity errors under a generic "Failed to download" header. Report
+# an explicit lock/source defect as 65 so the approved bootstrap pauses the release.
+uv_install() {
+    err=$stage/uv.err
+    if "$@" 2>"$err"; then cat "$err" >&2; return 0; fi
+    cat "$err" >&2
+    if grep -Eiq 'hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse|no solution found|no wheels with a matching|no matching distribution|unsatisfiable|pyproject\.toml|build backend returned an error' "$err"; then
+        exit 65
+    fi
+    exit 1
+}
+
 install_pinned() (
     set -e
     test "$#" -ge 1 && test "$#" -le 2 || { echo "Expected REVISION [INSTALL_ROOT]" >&2; exit 2; }
@@ -39,7 +51,13 @@ install_pinned() (
     trap 'exit 1' HUP INT TERM
 
     uv_bin=$(find_uv)
-    repo_url=${SAU_REPO_URL:-git@github.com:chancetop-com/social-auto-upload.git}
+    if [ -n "${SAU_REPO_URL:-}" ]; then
+        repo_url=$SAU_REPO_URL
+    elif [ -n "${SAU_GITHUB_TOKEN:-}" ] && [ -z "${SAU_GIT_SSH_KEY:-}" ]; then
+        repo_url=https://github.com/chancetop-com/social-auto-upload.git
+    else
+        repo_url=git@github.com:chancetop-com/social-auto-upload.git
+    fi
     cache="$root/state/repo.git"
     export GIT_TERMINAL_PROMPT=0
     if [ -n "${SAU_GIT_SSH_KEY:-}" ]; then
@@ -73,11 +91,12 @@ install_pinned() (
     "$uv_bin" venv --no-config --python "${SAU_PYTHON_VERSION:-3.11}" "$stage/image/runtime"
     py="$stage/image/runtime/bin/python"
     if [ -n "${SAU_PIP_INDEX_URL:-}" ]; then
-        "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes --default-index "$SAU_PIP_INDEX_URL" -r "$stage/source/desktop/requirements.lock"
+        uv_install "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes --default-index "$SAU_PIP_INDEX_URL" -r "$stage/source/desktop/requirements.lock"
+        uv_install "$uv_bin" pip install --no-config --python "$py" --no-deps --default-index "$SAU_PIP_INDEX_URL" "$stage/source" "$stage/source/cli-service"
     else
-        "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes -r "$stage/source/desktop/requirements.lock"
+        uv_install "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes -r "$stage/source/desktop/requirements.lock"
+        uv_install "$uv_bin" pip install --no-config --python "$py" --no-deps "$stage/source" "$stage/source/cli-service"
     fi
-    "$uv_bin" pip install --no-config --python "$py" --no-deps "$stage/source" "$stage/source/cli-service"
     "$py" -IB - "$stage/image/release.json" "$revision" "$target" <<'PY'
 import json, sys
 import sau_worker
@@ -90,10 +109,37 @@ PY
     "$py" -IB -m sau_worker.desktop install "$root" "$revision" "$target"
 )
 
-if [ "$#" = 0 ] || [ "${1:-}" = --approved ]; then
-    [ "$#" -le 2 ] || exit 2
-    if [ "$#" -gt 0 ]; then shift; fi
+SAU_BOOTSTRAP_MIGRATE=${SAU_BOOTSTRAP_MIGRATE:-0}
+mode=auto
+arg1=
+arg2=
+count=0
+for arg in "$@"; do
+    case "$arg" in
+        --migrate) SAU_BOOTSTRAP_MIGRATE=1 ;;
+        --approved) mode=approved ;;
+        *)
+            count=$((count + 1))
+            if [ "$count" = 1 ]; then
+                arg1=$arg
+            elif [ "$count" = 2 ]; then
+                arg2=$arg
+            else
+                echo "Expected REVISION [INSTALL_ROOT]" >&2
+                exit 2
+            fi
+            ;;
+    esac
+done
+export SAU_BOOTSTRAP_MIGRATE
+if [ "$mode" = approved ] || [ "$count" = 0 ]; then
+    [ "$count" -le 1 ] || exit 2
+    if [ "$count" = 1 ]; then set -- "$arg1"; else set --; fi
     . "$(dirname "$0")/approved.sh"
     exit $?
 fi
-install_pinned "$@"
+if [ "$count" = 2 ]; then
+    install_pinned "$arg1" "$arg2"
+else
+    install_pinned "$arg1"
+fi

@@ -20,9 +20,13 @@ def bootstrapped_worker(root, build, revision):
             command = [root / "desktop/bootstrap.sh", revision]
             if custom_root:
                 command.append(selected)
+            uv = os.environ.get("SAU_UV_BIN") or shutil.which("uv")
+            path = stub_commands(home / "native")
+            if uv:
+                path = f"{Path(uv).parent}:{path}"
             env = {
                 "HOME": str(home),
-                "PATH": stub_commands(home / "native"),
+                "PATH": path,
                 "SAU_REPO_URL": str(root),
                 "SAU_GATEWAY_URL": "http://127.0.0.1:1",
                 "BITBROWSER_API_BASE": "http://127.0.0.1:1",
@@ -31,6 +35,11 @@ def bootstrapped_worker(root, build, revision):
                 "WORKER_MAX_CONCURRENCY": "3",
                 "SAU_CLI_PATH": "/unrelated/sau",
             }
+            if uv:
+                env["SAU_UV_BIN"] = uv
+            for key in ("SAU_PYTHON_VERSION", "UV_CACHE_DIR"):
+                if os.environ.get(key):
+                    env[key] = os.environ[key]
 
             def bootstrap(environment):
                 completed = subprocess.run(command, env=environment, cwd=build, text=True, capture_output=True, timeout=180)

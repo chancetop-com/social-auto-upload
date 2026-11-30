@@ -5,12 +5,35 @@ scripts=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
 if [ "${0##*/}" = approved.sh ]; then exec /bin/sh "$scripts/bootstrap.sh" --approved "$@"; fi
 root=${1:-"$HOME/Library/Application Support/social-auto-upload"}
 mkdir -p -- "$root/state"
+chmod 700 "$root/state"
 root=$(cd -- "$root" && pwd -P)
+migrating=${SAU_BOOTSTRAP_MIGRATE:-0}
+# A killed switch can leave program/ moved aside. Restore it before validating
+# the existing installation so a retry can finish the migration.
+if [ ! -d "$root/program" ]; then
+    for candidate in "$root/.install-backup" "$root"/.install-*/previous-program; do
+        if [ -d "$candidate" ] && [ -f "$candidate/release.json" ]; then
+            mv -- "$candidate" "$root/program"
+            break
+        fi
+    done
+fi
 if [ -f "$root/cli-service" ]; then
-    if [ ! -f "$root/release-host.sh" ] || [ ! -f "$root/program/release.revision" ]; then
+    if [ ! -f "$root/release-host.sh" ] || \
+       { [ ! -f "$root/program/release.revision" ] && [ ! -f "$root/program/package.sha256" ]; }; then
         echo "This directory requires a fresh signed desktop installation" >&2; exit 1
     fi
-    exec "$root/cli-service" start
+    # 31c0f1b ZIP installs use release.json plus package.sha256; convert them.
+    if [ ! -f "$root/program/release.revision" ]; then migrating=1; fi
+    py=
+    for candidate in "$root/program/runtime/bin/python" "$root/program/runtime/bin/python3.11"; do
+        if [ -x "$candidate" ]; then py=$candidate; break; fi
+    done
+    if [ "$migrating" != 1 ] && [ -n "$py" ] && \
+       "$py" -IB -c "import sau_worker.auth as a, sys; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) else 1)" 2>/dev/null; then
+        exec "$root/cli-service" start
+    fi
+    migrating=1
 fi
 : "${SAU_CLIENT_SECRET:?Set SAU_CLIENT_SECRET}"
 base=${SAU_GATEWAY_URL:-https://publish-task-gateway-web-api.connexup-dev.net}
@@ -47,13 +70,23 @@ req() {
     /usr/bin/curl --disable --silent --show-error --fail --noproxy '*' --proto '=http,https' \
       --connect-timeout 10 --max-time 900 "$@" "$url"
 }
+write_state_atomic() {
+    target_path=$1 value=$2
+    tmp_file=$(/usr/bin/mktemp "$root/state/.${target_path##*/}.XXXXXXXX")
+    printf '%s' "$value" > "$tmp_file"
+    chmod 600 "$tmp_file"
+    mv -f -- "$tmp_file" "$target_path"
+}
 if [ -f "$root/state/machine-id" ]; then
     machine_id=$(tr -d '[:space:]' < "$root/state/machine-id")
+    /usr/bin/perl -e 'die "Invalid machine-id on disk\n" unless $ARGV[0] =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/' "$machine_id"
 else
     machine_id=$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')
+    write_state_atomic "$root/state/machine-id" "$machine_id"
 fi
 if [ -f "$root/state/session-token" ]; then
     session_token=$(tr -d '[:space:]' < "$root/state/session-token")
+    /usr/bin/perl -e 'die "Invalid session-token on disk\n" unless $ARGV[0] =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/' "$session_token"
 else
     /usr/bin/perl -MJSON::PP -e 'print encode_json({deviceId=>$ARGV[0]})' "$machine_id" > "$stage/auth_req"
     req POST /auth/session "$stage/auth_req" "$stage/auth_reply"
@@ -62,10 +95,30 @@ else
       my $r=decode_json(<$f>);
       die "Invalid session token\n" unless ($r->{token} // "") =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/;
       print $r->{token};' "$stage/auth_reply")
+    write_state_atomic "$root/state/session-token" "$session_token"
 fi
-export SAU_BOOTSTRAP_MACHINE_ID="$machine_id" SAU_BOOTSTRAP_SESSION_TOKEN="$session_token"
-/usr/bin/perl -MJSON::PP -e 'print encode_json({machineId=>$ARGV[0],target=>$ARGV[1]})' \
-    "$machine_id" "$target" > "$stage/request"
+export SAU_BOOTSTRAP_MACHINE_ID="$machine_id" SAU_BOOTSTRAP_SESSION_TOKEN="$session_token" SAU_BOOTSTRAP_MIGRATE="$migrating"
+current_rev=
+if [ -f "$root/program/release.revision" ]; then
+    candidate_rev=$(tr -d '[:space:]' < "$root/program/release.revision")
+elif [ -f "$root/program/release.json" ]; then
+    candidate_rev=$(/usr/bin/perl -MJSON::PP -e '
+      local $/; open my $f,"<",$ARGV[0] or die $!;
+      my $r=eval {decode_json(<$f>)}; print($r && $r->{revision} ? $r->{revision} : "");' \
+      "$root/program/release.json" 2>/dev/null || :)
+else
+    candidate_rev=
+fi
+case "$candidate_rev" in
+    *[!0-9a-f]*|"") ;;
+    *) [ "${#candidate_rev}" = 40 ] && current_rev=$candidate_rev ;;
+esac
+/usr/bin/perl -MJSON::PP -e '
+  my ($id, $target, $rev) = @ARGV;
+  my $payload = {machineId => $id, target => $target};
+  $payload->{revision} = $rev if defined($rev) && length($rev);
+  print encode_json($payload);' \
+    "$machine_id" "$target" "$current_rev" > "$stage/request"
 req POST /session/release/discover "$stage/request" "$stage/reply" "$session_token"
 /usr/bin/perl -MJSON::PP -e '
   local $/; ($target,$stage)=@ARGV; open my $f,"<","$stage/reply" or die $!;
