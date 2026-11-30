@@ -8,7 +8,6 @@ import subprocess
 import time
 import zipfile
 from contextlib import ExitStack
-from pathlib import Path
 
 import pytest
 
@@ -18,7 +17,7 @@ from gateway_fixture import MACHINES, credentials, live_gateway
 from test_release_command import ROOT, run
 
 
-def fixture_bundle(directory, source, revision, *, defective=False, worker_tree=None):
+def fixture_bundle(directory, source, revision, *, defective=False):
     """Keep native CPython and HTTP dependencies; replace the account probe with a controlled process."""
     target = "macos-arm64"
     filename = directory / f"sau-desktop-{revision}-{target}.zip"
@@ -52,7 +51,7 @@ def fixture_bundle(directory, source, revision, *, defective=False, worker_tree=
             f.write(
                 json.dumps({"schema": 1, "revision": revision, "target": target, "version": "0.1.0"}).encode()
             )
-        for code in (worker_tree or ROOT / "cli-service/sau_worker").iterdir():
+        for code in (ROOT / "cli-service/sau_worker").iterdir():
             if code.is_file() and code.suffix in {".py", ".sh", ".ps1"}:
                 with member(package, site + "sau_worker/" + code.name, 0o644) as f:
                     f.write(code.read_bytes())
@@ -208,61 +207,3 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
         assert len(status(defective)["batches"]) == 1
         for root in roots:
             assert json.loads((root / "program/release.json").read_text())["revision"] == revisions[1]
-
-
-@pytest.mark.skipif(
-    platform.system() != "Darwin"
-    or platform.machine() != "arm64"
-    or not os.environ.get("SAU_TEST_DESKTOP_ARTIFACT"),
-    reason="requires the native 36 fixture archive",
-)
-def test_existing_supervisor_adopts_first_gateway_batch(tmp_path, gateway_env):
-    # Install the predecessor whose native login target still points inside program.
-    legacy = "5f7c864e7f37adcf20dabd235bb51841eb188cfa"
-    current = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
-    tree = tmp_path / "legacy-worker"
-    tree.mkdir()
-    old_worker = "cli-service/sau_worker/"
-    for path in subprocess.check_output(
-        ["git", "-C", ROOT, "ls-tree", "-r", "--name-only", legacy, old_worker], text=True
-    ).splitlines():
-        if path.endswith(".py"):
-            (tree / Path(path).name).write_bytes(
-                subprocess.check_output(["git", "-C", ROOT, "show", legacy + ":" + path])
-            )
-    source = os.environ["SAU_TEST_DESKTOP_ARTIFACT"]
-    old_digest = fixture_bundle(tmp_path, source, legacy, worker_tree=tree)
-    fixture_bundle(tmp_path, source, current)
-    home = tmp_path / "Old home"
-    home.mkdir()
-    root = tmp_path / "Old install"
-    with live_gateway() as gateway, ExitStack() as cleanup:
-        env = {
-            "HOME": str(home),
-            "PATH": stub_commands(home / "commands-bin"),
-            "SAU_GATEWAY_URL": str(gateway.public.base_url),
-            **credentials(),
-            "SAU_DESKTOP_TOKEN": "legacy-credential",  # Only the historical first installation uses this.
-            "SAU_DEV_CHROME_ALIASES": "old",
-            "SAU_RELEASE_CHECK_PROVIDER": "local-chrome",
-            "SAU_RELEASE_CHECK_PROFILE": "old",
-            "SAU_RELEASE_CHECK_PLATFORM": "tiktok",
-        }
-        (root / "state").mkdir(parents=True)
-        (root / "state/machine-id").write_text(MACHINES[0])
-        bootstrap = ROOT / "desktop/bootstrap.sh"
-        subprocess.run([bootstrap, legacy, old_digest, tmp_path, root], env=env, timeout=40, check=True)
-        cleanup.callback(subprocess.run, [root / "cli-service", "stop"], env=env, timeout=35)
-        assert not (root / "release-host.sh").exists()
-        operator = {
-            "PATH": os.environ["PATH"],
-            "SAU_RELEASE_GATEWAY_URL": str(gateway.internal.base_url),
-        }
-        record = run(operator, "worker", "--env", "dev", "--artifacts", str(tmp_path), "--ref", current)
-        release_id = json.loads(record.stdout)["releaseId"]
-        subprocess.run([bootstrap, "--approved", root], env=env, timeout=65, check=True)
-        until(lambda: (root / "state/fixture-check").exists() and not (root / ".versions").exists())
-        assert json.loads(run(operator, "status", "--env", "dev", "--release-id", release_id).stdout)[
-            "onlineReady"
-        ]
-        assert (root / "release-host.sh").exists()

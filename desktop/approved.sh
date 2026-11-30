@@ -9,7 +9,10 @@ root=$(cd -- "$root" && pwd -P)
 if [ -n "${SAU_CLIENT_ID:-}" ] && [ -f "$root/state/machine-id" ] && [ "$SAU_CLIENT_ID" != "$(cat "$root/state/machine-id")" ]; then
     echo "SAU_CLIENT_ID differs from the enrolled machine-id" >&2; exit 1
 fi
-if [ -f "$root/release-host.sh" ] && [ -f "$root/program/runtime/lib/python3.11/site-packages/sau_worker/auth.py" ]; then
+if [ -f "$root/cli-service" ]; then
+    if [ ! -f "$root/release-host.sh" ] || [ ! -f "$root/program/runtime/lib/python3.11/site-packages/sau_worker/auth.py" ]; then
+        echo "This directory requires a fresh signed desktop installation" >&2; exit 1
+    fi
     exec "$root/cli-service" start
 fi
 : "${SAU_CLIENT_ID:?Set the enrolled SAU_CLIENT_ID}" "${SAU_CLIENT_SECRET:?Set SAU_CLIENT_SECRET}"
@@ -46,24 +49,18 @@ req() {
     /usr/bin/curl --disable --silent --show-error --fail --noproxy '*' --proto '=http,https' \
       --connect-timeout 10 --max-time 900 "$@" "$url"
 }
-/usr/bin/perl -MJSON::PP -e '
-  sub load_file {local $/; open my $f, "<", $_[0] or die $!; return scalar <$f>}
-  ($root,$target)=@ARGV;
-  $r={machineId=>$ENV{SAU_CLIENT_ID},target=>$target};
-  if (-f "$root/program/package.sha256") {
-    $r->{sha256}=load_file("$root/program/package.sha256");
-    $r->{revision}=decode_json(load_file("$root/program/release.json"))->{revision};
-  } print encode_json($r)' "$root" "$target" > "$stage/request"
+/usr/bin/perl -MJSON::PP -e 'print encode_json({machineId=>$ENV{SAU_CLIENT_ID},target=>$ARGV[0]})' \
+    "$target" > "$stage/request"
 req POST /session/release/discover "$stage/request" "$stage/reply"
 /usr/bin/perl -MJSON::PP -e '
-  local $/; ($target,$stage,$existing)=@ARGV; open my $f,"<","$stage/reply" or die $!;
-  my $reply=decode_json(<$f>); my $a=$reply->{assignment} // (!$existing ? $reply->{approved} : undef);
+  local $/; ($target,$stage)=@ARGV; open my $f,"<","$stage/reply" or die $!;
+  my $reply=decode_json(<$f>); my $a=$reply->{assignment} // $reply->{approved};
   die "No eligible release yet; retry after the current batch\n" unless $a;
   die "Invalid package source or pin\n" unless $a->{target} eq $target && $a->{revision}=~/^[a-f0-9]{40}\z/ &&
     $a->{sha256}=~/^[a-f0-9]{64}\z/ && $a->{url} eq "/session/release/packages/".$a->{sha256};
   for my $k (qw(revision sha256)) {open my $out,">","$stage/$k" or die $!; print $out $a->{$k};}
   if ($reply->{assignment}) {open my $out,">","$stage/assignment.json" or die $!; print $out encode_json($a)}' \
-    "$target" "$stage" "$(test -d "$root/program" && echo 1 || echo 0)"
+    "$target" "$stage"
 revision=$(cat "$stage/revision")
 digest=$(cat "$stage/sha256")
 req GET "/session/release/packages/$digest" "" "$stage/sau-desktop-$revision-$target.zip"

@@ -330,8 +330,11 @@ class ReleaseAgent:
         return False
 
 
-def release_agent(root):
+def start_monitor(root):
     from .worker import Settings
+
+    if not (root / "program/package.sha256").is_file():
+        return None
 
     settings = Settings.from_env(os.environ)
     ca = os.environ.get("SAU_GATEWAY_CA_FILE")
@@ -341,13 +344,7 @@ def release_agent(root):
         timeout=20,
         verify=ssl.create_default_context(cafile=ca) if ca else True,
     )
-    return ReleaseAgent(root, client, settings.auth)
-
-
-def start_monitor(root):
-    if not (root / "program/package.sha256").is_file():
-        return None
-    agent = release_agent(root)
+    agent = ReleaseAgent(root, client, settings.auth)
     stop = threading.Event()
 
     def watch():

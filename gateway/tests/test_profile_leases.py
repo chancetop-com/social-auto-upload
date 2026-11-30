@@ -93,14 +93,6 @@ def test_finishing_commands_releases_only_their_own_platform_and_slot(gateway):
     assert following['leaseGrantId'] != first['leaseGrantId']
 
 
-def test_public_and_legacy_lease_routes_require_a_signed_request(gateway):
-    # The older desktop URL still completes an existing grant when signed.
-    a = desktop(gateway)
-    enqueue_video(gateway, "kept-grant")
-    record = claim(gateway, a)
-    body = {key: record[key] for key in ("workflowId", "leaseGrantId", "sessionId")}
+def test_lease_routes_require_a_signed_request(gateway):
     for action in ("renew", "complete", "release"):
-        payload = {**body, "windowClosed": True} if action == "release" else body
-        for base in ("/publish-task/profile-lease/", "/profile-lease/"):
-            assert gateway.public.post(base + action, json=payload, auth=None).status_code == 401
-        assert gateway.public.post("/profile-lease/" + action, json=payload).is_success
+        assert gateway.public.post("/publish-task/profile-lease/" + action, auth=None).status_code == 401

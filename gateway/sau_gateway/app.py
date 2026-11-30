@@ -15,9 +15,7 @@ from .database import Conflict, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
 
 
-def create_apps(stopping=None):
-    if stopping is None:
-        stopping = asyncio.Event()
+def create_apps(stopping: asyncio.Event):
     store = Store(os.environ["GATEWAY_DATABASE_URL"])
     wakeups = Wakeups()
     options = dict(title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None,
@@ -121,7 +119,6 @@ def create_apps(stopping=None):
             await asyncio.gather(disconnect, stop, return_exceptions=True)
 
     @desktop.post("/publish-task/profile-lease/renew")
-    @desktop.post("/profile-lease/renew")
     def renew(body: LeaseCommand, request: Request):
         store.require_owner(body.sessionId, request.state.client_id)
         with store.connect() as db:
@@ -138,7 +135,6 @@ def create_apps(stopping=None):
             return {"idle": idle}
 
     @desktop.post("/publish-task/profile-lease/complete")
-    @desktop.post("/profile-lease/complete")
     async def complete(body: LeaseCommand, request: Request):
         await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
         status = await asyncio.to_thread(complete_transaction, body)
@@ -152,7 +148,6 @@ def create_apps(stopping=None):
             return {"released": True}
 
     @desktop.post("/publish-task/profile-lease/release")
-    @desktop.post("/profile-lease/release")
     async def release(body: LeaseRelease, request: Request):
         await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
         status = await asyncio.to_thread(release_transaction, body)
@@ -201,7 +196,3 @@ def create_apps(stopping=None):
 
     public.include_router(desktop)
     return public, internal
-
-
-def create_app(stopping=None):
-    return create_apps(stopping)[0]

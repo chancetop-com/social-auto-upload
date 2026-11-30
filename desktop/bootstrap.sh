@@ -60,7 +60,6 @@ install_pinned() (
     if [ -n "${SAU_BOOTSTRAP_ASSIGNMENT:-}" ]; then
         "$stage/image/runtime/bin/python3.11" -IB -m sau_worker.desktop _verify "$revision" "$target" || exit 65
     fi
-    export SAU_VERIFIED_ARCHIVE="$stage/package.zip"
     "$stage/image/runtime/bin/python3.11" -I -B -m sau_worker.desktop install "$root" "$revision" "$digest" "$target"
 )
 

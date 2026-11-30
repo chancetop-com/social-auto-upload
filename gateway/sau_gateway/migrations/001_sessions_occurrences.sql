@@ -1,5 +1,6 @@
 CREATE TABLE desktop_session (
     session_id uuid PRIMARY KEY,
+    client_id uuid NOT NULL,
     report jsonb NOT NULL,
     last_contact_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

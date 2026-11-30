@@ -7,7 +7,6 @@ param(
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'social-auto-upload')
 )
 $ErrorActionPreference = 'Stop'
-$oldVerified = $env:SAU_VERIFIED_ARCHIVE
 $nativeCpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($nativeCpu -ne 'AMD64') { throw "Unsupported Windows architecture: $nativeCpu" }
 if ($PSCmdlet.ParameterSetName -eq 'Approved') {
@@ -33,10 +32,8 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Probe failed' }
         } catch { throw 'Verified native package failed the paired worker/CLI check' }
     }
-    $env:SAU_VERIFIED_ARCHIVE = $zip
     & (Join-Path $image 'runtime/python.exe') -I -B -m sau_worker.desktop install $InstallRoot $Revision $Sha256 $target
     if ($LASTEXITCODE -ne 0) { throw "Worker installation failed ($LASTEXITCODE)" }
 } finally {
-    $env:SAU_VERIFIED_ARCHIVE = $oldVerified
     Remove-Item -LiteralPath $stage -Recurse -Force
 }

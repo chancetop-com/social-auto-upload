@@ -67,8 +67,6 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & (Join-Path $InstallRoot 'cli-service.cmd') status
 ```
 
-旧节点升级时，先让负责人用原安装目录 `state\machine-id` 中的 UUID 登记本机签名密钥，再由原浏览器用户执行一次新版的 `-Approved` 引导。取得升级批次后，旧监督进程排空，再切换版本。支持自动更新的版本在登录或重连时自行查询。
-
 引导程序从配置的 Gateway 查询已批准的 Windows x64 包，核验 SHA-256 后安装。全新环境可以由首台参加验证。`state\machine-id` 保存登记的客户端 ID，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
 
 发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例）。把同一提交各目标 ZIP 和配套 `.sha256` 放入 `$ArtifactDir`。

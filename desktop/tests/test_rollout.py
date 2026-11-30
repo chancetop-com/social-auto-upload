@@ -215,8 +215,8 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("windows", [False, True])
-@pytest.mark.parametrize("enrolled_legacy", [False, True], ids=["cross-origin", "upgrade-signed-download"])
-def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows, enrolled_legacy):
+@pytest.mark.parametrize("pinned_url", [False, True], ids=["cross-origin", "signed-download"])
+def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows, pinned_url):
     import os
     import platform
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -238,13 +238,13 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
             target = "windows-x86_64" if windows else "macos-" + platform.machine()
             body = json.dumps(
                 {
-                    ("assignment" if enrolled_legacy else "approved"): {
+                    ("assignment" if pinned_url else "approved"): {
                         "releaseId": str(uuid4()),
                         "batchId": str(uuid4()),
                         "revision": "b" * 40,
                         "sha256": "c" * 64,
                         "target": target,
-                        "url": "/session/release/packages/" + "c" * 64 if enrolled_legacy else "https://untrusted.invalid/package",
+                        "url": "/session/release/packages/" + "c" * 64 if pinned_url else "https://untrusted.invalid/package",
                     },
                 }
             ).encode()
@@ -265,13 +265,6 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
     if not windows and platform.system() != "Darwin":
         pytest.skip("macOS bootstrap required")
     root = tmp_path / "Worker root"
-    if enrolled_legacy:
-        (root / "state").mkdir(parents=True)
-        (root / "program").mkdir()
-        (root / ("release-host.ps1" if windows else "release-host.sh")).touch()
-        (root / "state/machine-id").write_text(CLIENT_ID)
-        (root / "program/package.sha256").write_text("d" * 64)
-        (root / "program/release.json").write_text(json.dumps({"revision": "e" * 40}))
     args = (
         [
             os.environ["SAU_TEST_PWSH"],
@@ -303,17 +296,14 @@ def test_approved_bootstrap_signs_discovery_and_pinned_package(tmp_path, windows
     assert run.returncode, run.stdout
     assert requests[0][0] == "/session/release/discover"
     assert requests[0][1]["machineId"] == CLIENT_ID
-    if enrolled_legacy:
-        assert (root / "state/machine-id").read_text().strip() == CLIENT_ID
-        assert requests[0][1]["revision"] == "e" * 40
+    assert not (root / "state/machine-id").exists()
+    assert not (root / "program").exists()
+    if pinned_url:
         assert requests[1:] == [("/session/release/packages/" + "c" * 64, None)]
         assert "sha-256 mismatch" in run.stderr.lower()
-        assert (root / "program/package.sha256").read_text() == "d" * 64
     else:
         assert "package source" in run.stderr.lower()
         assert len(requests) == 1
-        assert not (root / "state/machine-id").exists()
-        assert not (root / "program").exists()
 
 
 def test_recovery_rejects_incomplete_installed_tree_even_with_its_correct_digest_marker(tmp_path):

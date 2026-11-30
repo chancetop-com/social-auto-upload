@@ -28,25 +28,23 @@ def provision(dsn: str, host: str, port: str) -> None:
                          connect_timeout=8, autocommit=True) as admin:
         admin.execute("SELECT pg_advisory_lock(hashtext('publish-task-gateway-provision'))")
         role = admin.execute("""
-            SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication
-                   OR rolbypassrls OR EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)),
-                   rolpassword IS NULL
+            SELECT rolcanlogin AND rolpassword IS NOT NULL
+                   AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication
+                            OR rolbypassrls OR EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid))
               FROM pg_authid r WHERE rolname = 'gateway_app'
         """).fetchone()
         if role and not role[0]:
-            raise ProvisionError("gateway_app must be a dedicated unprivileged login")
+            raise ProvisionError("gateway_app must be a dedicated unprivileged login with a password")
         owner = admin.execute("""
             SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'gateway'
         """).fetchone()
         if owner and owner[0] != "gateway_app":
             raise ProvisionError("the existing gateway database has another owner")
-        if not role or role[1]:
+        if not role:
             verifier = admin.pgconn.encrypt_password(target["password"].encode(), b"gateway_app",
                                                      b"scram-sha-256").decode("ascii")
-            change = ("ALTER ROLE gateway_app PASSWORD {}" if role else
-                      "CREATE ROLE gateway_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                      "NOREPLICATION NOBYPASSRLS PASSWORD {}")
-            admin.execute(sql.SQL(change).format(sql.Literal(verifier)))
+            admin.execute(sql.SQL("CREATE ROLE gateway_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                  "NOREPLICATION NOBYPASSRLS PASSWORD {}").format(sql.Literal(verifier)))
         if not owner:
             admin.execute("CREATE DATABASE gateway OWNER gateway_app")
         admin.execute("REVOKE CONNECT, TEMPORARY ON DATABASE gateway FROM PUBLIC")

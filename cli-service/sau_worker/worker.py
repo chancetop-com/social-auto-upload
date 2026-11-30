@@ -153,12 +153,12 @@ class Worker:
         return body
 
     def command(self, args, provider=None, timeout=120, on_processing=None):
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GATEWAY_")}
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("GATEWAY_", "SAU_CLIENT_", "SAU_DESKTOP_"))}
         env.pop("SAU_WINDOW_CLOSED_FILE", None)
         if provider == "local-chrome" and (marker := local_close_marker.get()):
             env["SAU_WINDOW_CLOSED_FILE"] = str(marker)
         env["PYTHONIOENCODING"] = "utf-8"
-        for key in ("MLX_API_TOKEN", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET", "SAU_DESKTOP_TOKEN",
+        for key in ("MLX_API_TOKEN",
                     "ADSPOWER_API_KEY", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "BITBROWSER_API_BASE"):
             env.pop(key, None)
         if provider and provider != "local-chrome":

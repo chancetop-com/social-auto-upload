@@ -24,7 +24,7 @@ The command starts a dedicated in-memory session, queues a session-specific chec
 
 ## HTTP contract, version 1
 
-Desktop requests use the Location Hub headers `x-client-id`, `x-timestamp` (epoch milliseconds) and `x-hmac`. Sign the method, hostname, raw path and timestamp on separate lines. If present, append a line of sorted query parameters and a line with the exact UTF-8 request body. Use the first value for each query name, sort decoded names in Java string order, leave names as-is and encode nonblank values with `encodeURIComponent`. Compute HMAC-SHA256 with the decoded client key and send the standard Base64 result. The Gateway accepts timestamps within five minutes and binds each reported session to the authenticated machine. On upgrade, restart standalone workers that lack an installation record after draining their claims.
+Desktop requests use the Location Hub headers `x-client-id`, `x-timestamp` (epoch milliseconds) and `x-hmac`. Sign the method, hostname, raw path and timestamp on separate lines. If present, append a line of sorted query parameters and a line with the exact UTF-8 request body. Use the first value for each query name, sort decoded names in Java string order, leave names as-is and encode nonblank values with `encodeURIComponent`. Compute HMAC-SHA256 with the decoded client key and send the standard Base64 result. The Gateway accepts timestamps within five minutes and binds each reported session to the authenticated machine.
 
 | Scope | Method and path | Request and response |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ The POSIX process fixture builds independent wheels, installs into directories c
 
 ## Linux Gateway image
 
-From the paired SAU source checkout, build the Gateway alone with `docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -t gateway-local:verify gateway`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves one application process on port 8080, and accepts SIGTERM. Idle claims return an empty response during drain. Allow at least 45 seconds of Pod termination grace for the 20-second HTTP shutdown budget and cleanup.
+From the paired SAU source checkout, build the Gateway alone with `docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -t gateway-local:verify gateway`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves both ports (8080 and 8081) from one process, and accepts SIGTERM. Idle claims return an empty response during drain. Allow at least 45 seconds of Pod termination grace for the 20-second HTTP shutdown budget and cleanup.
 
 The built-image test requires Docker Desktop, OpenSSL, the Gateway test dependencies and a disposable PostgreSQL administrator that can create databases and roles. Set `GATEWAY_TEST_DATABASE_URL` to that admin's local URL. `GATEWAY_TEST_PG_HOST` and `GATEWAY_TEST_PG_PORT` can override the PostgreSQL address visible inside Docker (defaults to `host.docker.internal` and the admin URL port). Run `GATEWAY_TEST_IMAGE=gateway-local:verify python -m pytest -q gateway/tests/test_linux_image.py`. The test migrates a fresh database twice as its non-superuser owner, probes readiness, sends desktop requests through a temporary loopback TLS terminator, disconnects and stops active long polls, restarts the container, and checks the durable self-check receipt.
 
@@ -120,7 +120,7 @@ Sign each request and send the original `sessionId`, `workflowId` and `leaseGran
 | `POST /publish-task/profile-lease/complete` | End this command and free its slot and platform. Returns `{"idle":true}` if it was the last member. |
 | `POST /publish-task/profile-lease/release` | Include `"windowClosed":true` after observing closure for the idle grant. A subsequent claim or completion fences old closure messages. |
 
-The dev ingress exposes the `/session` and `/publish-task` prefixes. Direct Gateway callers can still use the legacy `/profile-lease/{renew,complete,release}` paths with the same desktop signature and grant identity.
+The dev ingress exposes the `/session` and `/publish-task` prefixes.
 
 Configure `GATEWAY_PROFILE_RENEW_SECONDS` (default 300) and `GATEWAY_PROFILE_LEASE_SECONDS` (default 900). Both are positive integer seconds, with renewal strictly shorter than validity. If the window state cannot be confirmed, the idle grant expires. After expiry, the next eligible session can claim another pending occurrence. Each original claim keeps its claimant, result history and deadline.
 

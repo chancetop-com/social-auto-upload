@@ -140,11 +140,7 @@ def install(root, revision, sha256, target):
         if program.exists():
             if not marker.is_file() or not interpreter(root).is_file() or not (program / "release.json").is_file():
                 raise ValueError("Expected an existing paired desktop installation")
-            same_image = marker.read_text(encoding="ascii") == sha256
-            host = root / ("release-host.ps1" if os.name == "nt" else "release-host.sh")
-            if batch and (not same_image or not host.exists()):
-                return adopt(root, image, batch)
-            if not same_image:
+            if marker.read_text(encoding="ascii") != sha256:
                 raise ValueError("Another release occupies this root; use the managed upgrade")
         configure(state, os.environ)
         if batch and not read(state / "upgrade.json"):
@@ -161,61 +157,6 @@ def install(root, revision, sha256, target):
         (state / "uninstalled").unlink(missing_ok=True)
         # Always start through the installed copy; the bootstrap stage is disposable.
         return subprocess.call([interpreter(root), "-IB", "-m", "sau_worker.desktop", "start"], cwd=root)
-
-
-def adopt(root, image, batch):
-    """Use a signed grant to upgrade an installation whose supervisor cannot enroll itself."""
-    from .state import held
-    from .supervisor import owner_directory
-    from .rollout import release_agent
-    state = root / "state"
-    if (state / "disabled").exists() or (state / "uninstalled").exists():
-        raise ValueError("This installation is disabled")
-    with lock(state / "control.lock") as acquired:
-        if not acquired:
-            raise ValueError("Another maintenance command is active")
-        configure(state, os.environ)
-        apply_settings(root)
-        write(state / "upgrade.json", {**batch, "step": "draining"})
-        monitor = release_agent(root)
-        try:
-            if not monitor.progress(batch, "draining")["active"]:
-                raise ValueError("Validation batch has expired; run approved install again")
-            drain(root)
-            if held(owner_directory() / "claim.lock"):
-                raise ValueError("Previous worker still running; wait for the old process to exit before upgrading")
-            if not monitor.progress(batch, "staging")["active"]:
-                raise ValueError("Validation batch has expired; run approved install again")
-            verify_image(image, batch)
-            with TemporaryDirectory(dir=root, prefix=".adopt-") as scratch:
-                staged = Path(scratch) / "versions"
-                staged.mkdir(mode=0o700)
-                archive = staged / "download/package.zip"
-                archive.parent.mkdir(mode=0o700)
-                shutil.copyfile(os.environ["SAU_VERIFIED_ARCHIVE"], archive)
-                shutil.copytree(image, staged / "next")
-                atomic_write(staged / "next/package.sha256", batch["sha256"])
-                atomic_write(staged / "switch", batch["sha256"])
-                if not monitor.progress(batch, "staging")["active"]:
-                    raise ValueError("Validation batch expired while staging; run approved install again")
-                # A managed legacy host may have an old rollback marker or previous
-                # image. Activate this complete staging directory as a unit.
-                native_login(root, remove=True)
-                versions = root / ".versions"
-                retired = root / ".retired-release"
-                if versions.exists():
-                    if retired.exists():
-                        shutil.rmtree(retired)
-                    versions.rename(retired)
-                staged.rename(versions)
-            write(state / "upgrade.json", {**batch, "step": "validating"})
-            write_host(root, windows=os.name == "nt")
-            launcher = root / ("cli-service.cmd" if os.name == "nt" else "cli-service")
-            atomic_write(launcher, launcher_script(windows=os.name == "nt"), executable=True)
-            native_login(root, start=True)
-        finally:
-            monitor.client.close()
-    return 0
 
 
 def main():

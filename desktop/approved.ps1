@@ -27,8 +27,11 @@ function Install-Approved([string]$Root) {
     if ($env:SAU_CLIENT_ID -and (Test-Path -LiteralPath $idPath) -and [IO.File]::ReadAllText($idPath).Trim() -cne $env:SAU_CLIENT_ID) {
         throw 'SAU_CLIENT_ID differs from the enrolled machine-id'
     }
-    if ((Test-Path -LiteralPath (Join-Path $Root 'release-host.ps1')) -and
-        (Test-Path -LiteralPath (Join-Path $Root 'program/runtime/Lib/site-packages/sau_worker/auth.py'))) {
+    if (Test-Path -LiteralPath (Join-Path $Root 'cli-service.cmd') -PathType Leaf) {
+        if (!(Test-Path -LiteralPath (Join-Path $Root 'release-host.ps1')) -or
+            !(Test-Path -LiteralPath (Join-Path $Root 'program/runtime/Lib/site-packages/sau_worker/auth.py'))) {
+            throw 'This directory requires a fresh signed desktop installation'
+        }
         & (Join-Path $Root 'cli-service.cmd') start
         if ($LASTEXITCODE -ne 0) { throw "Installed worker could not start" }
         return
@@ -46,11 +49,6 @@ function Install-Approved([string]$Root) {
         throw 'Set SAU_CLIENT_SECRET to the enrolled Base64 secret'
     }
     $body = @{machineId=$env:SAU_CLIENT_ID; target='windows-x86_64'}
-    $existing = Test-Path -LiteralPath (Join-Path $Root 'program/package.sha256')
-    if ($existing) {
-        $body.sha256 = [IO.File]::ReadAllText((Join-Path $Root 'program/package.sha256')).Trim()
-        $body.revision = ([IO.File]::ReadAllText((Join-Path $Root 'program/release.json')) | ConvertFrom-Json).revision
-    }
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
@@ -66,7 +64,7 @@ function Install-Approved([string]$Root) {
             [void]$response.EnsureSuccessStatusCode()
             $reply = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
         } finally { $response.Dispose() }
-        $a = if ($reply.assignment) { $reply.assignment } elseif (!$existing) { $reply.approved }
+        $a = if ($reply.assignment) { $reply.assignment } else { $reply.approved }
         if (!$a) { throw 'No eligible release yet; retry after the current batch' }
         if ($a.target -cne 'windows-x86_64' -or $a.revision -cnotmatch '^[0-9a-f]{40}$' -or
             $a.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $a.url -cne ("/session/release/packages/" + $a.sha256)) {
