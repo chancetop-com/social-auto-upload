@@ -31,6 +31,7 @@ class GatewayAuth(httpx.Auth):
     device_id: str = field(default_factory=lambda: str(uuid4()))
     session_token: str | None = None
     state_dir: Path | None = None
+    _session_synced: bool = field(default=False, init=False, repr=False)
 
     requires_request_body = True
     requires_response_body = True
@@ -100,22 +101,25 @@ class GatewayAuth(httpx.Auth):
         request.headers.update(headers)
 
     def auth_flow(self, request):
-        if self.session_token is None and request.url.path != "/auth/session":
-            auth_url = request.url.copy_with(raw_path=b"/auth/session", query=None)
-            auth_request = httpx.Request(
-                "POST",
-                auth_url,
-                json={"deviceId": self.device_id, "version": __version__},
-            )
+        # Kiosk clients exchange their stored token on startup so the server can
+        # refresh device_id/version (or issue a new token if the old one is unknown).
+        if not self._session_synced and request.url.path != "/session":
+            auth_url = request.url.copy_with(raw_path=b"/session", query=None)
+            body = {"device_id": self.device_id, "version": __version__}
+            if self.session_token is not None:
+                body["token"] = self.session_token
+            auth_request = httpx.Request("POST", auth_url, json=body)
             self._sign(auth_request)
             response = yield auth_request
-            if response.status_code != 200:
+            if response.status_code not in (200, 201):
                 return
             token = _canonical_uuid(response.json()["token"], "token")
-            self.session_token = token
-            if self.state_dir is not None and self.state_dir.is_dir():
-                atomic_write(self.state_dir / "session-token", token)
+            self._session_synced = True
+            if token != self.session_token:
+                self.session_token = token
+                if self.state_dir is not None and self.state_dir.is_dir():
+                    atomic_write(self.state_dir / "session-token", token)
         self._sign(request)
-        if self.session_token is not None and request.url.path != "/auth/session":
+        if self.session_token is not None and request.url.path != "/session":
             request.headers["x-session-token"] = self.session_token
         yield request

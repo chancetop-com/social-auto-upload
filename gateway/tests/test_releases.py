@@ -58,7 +58,7 @@ def session(client, machine, assignment, mode, **changes):
     }
     if mode == "worker":
         report["capabilities"] += [{"platform": "tiktok", "action": action} for action in ("upload-video", "upload-note")]
-    post(client, "/session", {**report, **changes}, machine)
+    post(client, "/session/report", {**report, **changes}, machine)
     return sid
 
 
@@ -200,7 +200,7 @@ def test_pending_drain_withdraws_preparation_as_well_as_publication(gateway):
         "providers": [{"provider": "local-chrome", "available": True, "profiles": [{"name": "fixture", "profileId": "operator-approved"}]}],
         "installation": {"machineId": node, "target": TARGET, **old},
     }
-    post(gateway, "/session", report, node)
+    post(gateway, "/session/report", report, node)
     gateway.internal.post("/internal/releases", json=manifest()).raise_for_status()
     assignment = poll(gateway, node, sessionId=sid, **old)["assignment"]
     assert progress(gateway, node, assignment, "draining")["active"]
@@ -234,7 +234,7 @@ def test_confirmed_defect_fences_restarted_workers_by_revision(gateway):
         "providers": [{"provider": "local-chrome", "available": True, "profiles": [{"name": "fixture", "profileId": "operator-approved"}]}],
         "installation": {"machineId": node, "target": TARGET, "revision": original["revision"]},
     }
-    post(gateway, "/session", report, node)
+    post(gateway, "/session/report", report, node)
     assert post(gateway, "/publish-task/claim", {"sessionId": sid, "waitSeconds": 0}, node)["task"] is None
 
 

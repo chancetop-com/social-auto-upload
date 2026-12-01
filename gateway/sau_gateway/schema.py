@@ -74,28 +74,14 @@ class Base(DeclarativeBase):
     pass
 
 
-class ClientDevice(Base):
-    __tablename__ = "client_device"
+class AuthSession(Base):
+    """Kiosk-style device session: one non-expiring token per exchanged device id."""
 
-    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
-    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
-    )
-
-
-class ClientSession(Base):
-    __tablename__ = "client_session"
+    __tablename__ = "sessions"
 
     token: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
-    device_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("client_device.device_id"), nullable=False
-    )
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     version: Mapped[str | None] = mapped_column(Text)
-    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
@@ -103,7 +89,7 @@ class ClientSession(Base):
         DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
 
-    __table_args__ = (Index("client_session_device_id", "device_id"),)
+    __table_args__ = (Index("sessions_device_id", "device_id"),)
 
 
 class DesktopSession(Base):

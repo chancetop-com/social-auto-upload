@@ -31,7 +31,7 @@ def register(gateway, actions=("upload-video",), prepared=True, machine=MACHINES
         "providers": [{"provider": "local-chrome", "available": True,
                        "profiles": [{"profileId": "operator-approved", "name": "operator-approved"}]}],
     }
-    gateway.public.post("/session", json=report, auth=desktop_auth(machine)).raise_for_status()
+    gateway.public.post("/session/report", json=report, auth=desktop_auth(machine)).raise_for_status()
     return session
 
 
@@ -179,7 +179,7 @@ def test_unavailable_start_never_grants_a_task_or_permits_replay(postiz, gateway
             report["providers"][0].update(available=False, profiles=[])
         else:
             report["cliRelease"] = "incompatible"
-        gateway.public.post("/session", json=report).raise_for_status()
+        gateway.public.post("/session/report", json=report).raise_for_status()
     reply["status"] = {"revoked": 403, "stale": 409, "unavailable": 503}.get(failure, 200)
     reply["task"] = {**task, "profileId": "other"} if failure == "changed-target" else task
     identity = {"workflowId": task["workflowId"], "sessionId": session}

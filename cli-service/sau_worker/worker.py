@@ -215,7 +215,7 @@ class Worker:
                                            "profiles": [{"profileId": alias, "name": alias}
                                                         for alias in self.settings.dev_aliases]})
             capabilities = CAPABILITIES if self.self_check else [*CAPABILITIES, *PUBLISH_CAPABILITIES]
-            reply = await self.post("/session", {
+            reply = await self.post("/session/report", {
                 **({"installation": self.installation} if self.installation else {}),
                 "sessionId": self.session_id, "mode": "self-check" if self.self_check else "worker",
                 "contractVersion": 1, "release": __version__, "cliRelease": self.cli_release,

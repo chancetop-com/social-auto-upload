@@ -71,9 +71,13 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
             assert request.url.path == "/browser/list"
             return httpx.Response(200, json={"success": True, "data": {
                 "list": [{"id": "operator-selected", "name": "test"}]}})
+        if request.url.path == "/session":
+            assert body["device_id"]
+            assert body["version"]
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
         assert_signed_post(request)
         path = request.url.path
-        if path == "/session":
+        if path == "/session/report":
             reports.append(body)
             return httpx.Response(200, json={})
         if path == "/publish-task/claim":
@@ -306,7 +310,9 @@ async def test_incompatible_regional_options_fail_before_cli_invocation(child, i
 @pytest.mark.asyncio
 async def test_optional_preparation_runs_only_media_enqueue(child):
     def gateway(request):
-        assert request.url.path == "/session"
+        if request.url.path == "/session":
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        assert request.url.path == "/session/report"
         return httpx.Response(200, json={})
 
     settings = replace(Settings.from_env({**CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "alias"}),
