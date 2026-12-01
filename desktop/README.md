@@ -49,6 +49,22 @@ Use the stable launcher under the install root (`cli-service.cmd` on Windows). R
 
 For a managed switch, wait for `stop` to exit successfully before replacing the program. An outstanding poll can already own a claim. The worker withdraws advertised slots, finishes that work, attempts its result and waits for any identifiable surviving command. After validating the new program, `start` resumes an enabled install. A normal stop preserves login registration. `disable` persists across login and reboot; `enable` registers and starts immediately. `restart --force` targets this installation's processes and leaves an unconfirmed occurrence with its original Gateway deadline.
 
+## Bind or unbind a browser profile (operator)
+
+`desktop/bindings.py` calls the Postiz admin routes that create and retire browser profile bindings. Only a platform-operator (`isSuperAdmin`) session is accepted, and the organization must be enabled for the merchant first. `--profile` is the provider profile ID the desktop already reports through `POST /session/report`; compare `cli-service status` with the Gateway `GET /internal/sessions/{sessionId}` report, because the admin API accepts an unknown profile and nothing would ever claim it.
+
+```sh
+# session: --session-file, $POSTIZ_SESSION_FILE, or $POSTIZ_SESSION (the JWT)
+python3 desktop/bindings.py bind --org "$ORG" --merchant "$MERCHANT" \
+ --profile "$WINDOW_ID" --name "品牌运营" --enable-org # prompts for platforms
+python3 desktop/bindings.py bind --org "$ORG" --merchant "$MERCHANT" \
+ --profile "$WINDOW_ID" --name "品牌运营" --platforms tiktok,instagram
+python3 desktop/bindings.py unbind --org "$ORG" --binding-id "$BINDING_ID"
+python3 desktop/bindings.py disable --org "$ORG" --merchant "$MERCHANT"
+```
+
+The prompt lists `tiktok`, `instagram`, `rednote` and `xiaohongshu`; indices and names are both accepted. A repeated `bind` only renames the binding, a platform omitted from `--platforms` is retired, and `unbind` retires every channel of the binding at once. Occurrences that have not started fail with a revocation reason; an upload already started runs to completion. Use `--dry-run` to print the requests without sending them.
+
 ## Local verification
 
 Run `PYTHONPATH=cli-service python -m pytest -q desktop/tests cli-service/tests`. Set `SAU_TEST_PWSH` to a portable PowerShell executable if PowerShell is outside PATH. The Windows fixtures run the actual PowerShell Git/uv staging and root selection with synthetic Windows files. A Windows native runtime and interactive user session are required for a field install.
