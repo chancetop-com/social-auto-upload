@@ -28,7 +28,7 @@ package = true
 
 [tool.setuptools]
 package-dir = {"" = "cli"}
-py-modules = ["conf", "sau_cli", "sau_config"]
+py-modules = ["sau_cli", "sau_config"]
 include-package-data = true
 
 [tool.setuptools.packages.find]

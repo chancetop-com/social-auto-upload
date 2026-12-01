@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import conf
+import sau_config
 from tests.fakes import FakePlaywright
 from utils.local_browser_session import local_browser_session
 
@@ -12,7 +12,7 @@ from utils.local_browser_session import local_browser_session
 class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_uses_default_chrome_native_context_and_reuses_profile(self):
         playwright = FakePlaywright()
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''), patch.object(conf, 'LOCAL_CHROME_HEADLESS', False):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''), patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', False):
             async with local_browser_session(playwright, platform='tiktok', account='Creator', create=True, profile_root=root) as session:
                 self.assertFalse(session.managed)
                 self.assertEqual(session.mode, 'local')
@@ -28,7 +28,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_configuration_wins_and_chromium_never_uses_shell(self):
         playwright = FakePlaywright()
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''), patch.object(conf, 'LOCAL_BROWSER', 'bad-unused', create=True), patch.object(conf, 'LOCAL_CHROME_HEADLESS', 'bad-unused'):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''), patch.object(sau_config, 'LOCAL_BROWSER', 'bad-unused', create=True), patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', 'bad-unused'):
             async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=root, headless=False, local_browser='chromium'):
                 pass
         self.assertEqual(playwright.chromium.persistent_calls[0]['channel'], 'chromium')
@@ -43,7 +43,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
             executable.write_text('binary fixture')
             executable.chmod(0o755)
             (executable.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'org.chromium.Chromium', 'CFBundleName': 'Chromium', 'CFBundleExecutable': 'unhelpful-name', 'CFBundleShortVersionString': '123.1'}))
-            with patch.object(conf, 'LOCAL_CHROME_PATH', str(executable)), patch.object(conf, 'LOCAL_BROWSER', 'unused', create=True), patch('utils.local_browser.sys.platform', 'darwin'):
+            with patch.object(sau_config, 'LOCAL_CHROME_PATH', str(executable)), patch.object(sau_config, 'LOCAL_BROWSER', 'unused', create=True), patch('utils.local_browser.sys.platform', 'darwin'):
                 async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=Path(root) / 'profiles', local_browser='unused', headless=False):
                     pass
             call = playwright.chromium.persistent_calls[0]
@@ -58,7 +58,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         context = FakeContext()
         context.close_error = OSError('close failed')
         playwright.chromium.persistent_context = context
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''):
             async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=root):
                 pass
             with self.assertRaisesRegex(ValueError, 'primary'):
@@ -72,7 +72,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         playwright = FakePlaywright()
         async def setup(context):
             raise ValueError('setup failed')
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''):
             with self.assertRaises(LoginRequiredError):
                 async with local_browser_session(playwright, platform='tiktok', account='missing', profile_root=root):
                     self.fail('missing Profile must require login')
@@ -87,7 +87,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         from tests.fakes import FakeContext
         from utils.local_profile import acquire_local_profile
         playwright = FakePlaywright()
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''):
             def assert_occupied():
                 with self.assertRaisesRegex(RuntimeError, '占用'):
                     with acquire_local_profile('tiktok', 'creator', 'chrome', root=root): pass
@@ -116,7 +116,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
                 closing.set()
                 await asyncio.Event().wait()
         playwright.chromium.persistent_context = Context()
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'LOCAL_CHROME_PATH', ''), patch('utils.local_browser_session.CLOSE_TIMEOUT_SECONDS', 0.02):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'LOCAL_CHROME_PATH', ''), patch('utils.local_browser_session.CLOSE_TIMEOUT_SECONDS', 0.02):
             async def operation():
                 async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=root): pass
             task = asyncio.create_task(operation())
@@ -134,7 +134,7 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
             executable.write_text('fixture'); executable.chmod(0o755)
             for product, identifier in [('Unknown browser', 'unknown'), ('Google Chrome', 'org.chromium.Chromium')]:
                 (executable.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleName':product,'CFBundleExecutable':executable.name,'CFBundleIdentifier':identifier}))
-                with patch.object(conf, 'LOCAL_CHROME_PATH', str(executable)), patch('utils.local_browser.sys.platform', 'darwin'):
+                with patch.object(sau_config, 'LOCAL_CHROME_PATH', str(executable)), patch('utils.local_browser.sys.platform', 'darwin'):
                     with self.assertRaises(RuntimeError):
                         async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=Path(root)/'profiles'): pass
                 self.assertFalse((Path(root)/'profiles').exists())
@@ -142,9 +142,9 @@ class LocalBrowserSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_absent_config_defaults_to_headed_chrome(self):
         playwright = FakePlaywright()
-        with tempfile.TemporaryDirectory() as root, patch.dict(conf.__dict__):
+        with tempfile.TemporaryDirectory() as root, patch.dict(sau_config.__dict__):
             for name in ('LOCAL_CHROME_HEADLESS', 'LOCAL_BROWSER', 'LOCAL_CHROME_PATH'):
-                conf.__dict__.pop(name, None)
+                sau_config.__dict__.pop(name, None)
             async with local_browser_session(playwright, platform='tiktok', account='creator', create=True, profile_root=root): pass
         self.assertFalse(playwright.chromium.persistent_calls[0]['headless'])
         self.assertEqual(playwright.chromium.persistent_calls[0]['channel'], 'chrome')

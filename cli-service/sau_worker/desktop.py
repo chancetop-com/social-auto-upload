@@ -1,6 +1,5 @@
 """Control the paired runtime inside a user-level desktop install."""
 import csv
-from getpass import getpass
 from importlib.metadata import version
 import json
 import os
@@ -36,65 +35,60 @@ CONFIG_KEYS = {
 }
 
 
-def update_env_file(path, changes):
-    """Preserve operator comments and unrelated keys; publish all changes together."""
-    with TemporaryDirectory(dir=path.parent) as work:
-        staged = Path(work) / ".env"
-        if path.exists():
-            staged.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
-        for key, value in sorted(changes.items()):
-            set_key(staged, key, value)
-        atomic_write(path, staged.read_text(encoding="utf-8") if changes else "")
+def migrate_settings(state):
+    """Adopt a pre-.env settings.json once; the old file stays for rollback.
 
-
-def desktop_env_file(state):
+    Only install calls this. An existing .env stays authoritative, and a legacy
+    file without a known setting must not leave an empty .env behind.
+    """
     path = state / ".env"
     legacy = state / "settings.json"
-    if not path.exists() and legacy.is_file():
-        # An existing .env is authoritative. Keep the old file intact for rollback.
-        with lock(state / "config-migration.lock") as acquired:
-            if not acquired:
-                raise ValueError("Desktop configuration migration in progress; retry")
-            if not path.exists():
-                values = read(legacy)
-                update_env_file(path, {key: values[key] for key in CONFIG_KEYS if key in values})
+    if path.exists() or not legacy.is_file():
+        return path
+    values = read(legacy)
+    changes = {key: values[key] for key in CONFIG_KEYS if key in values}
+    if not changes:
+        return path
+    with TemporaryDirectory(dir=state) as work:
+        staged = Path(work) / ".env"
+        for key, value in sorted(changes.items()):
+            set_key(staged, key, value)
+        atomic_write(path, staged.read_text(encoding="utf-8"))
     return path
 
 
-def configure(state, env, prompt=getpass):
-    path = desktop_env_file(state)
+def configure(state, env):
+    """Validate the operator's settings without ever writing them.
+
+    Operators own the configuration: they set process environment variables or
+    <install root>/state/.env. A missing setting fails the command instead of
+    prompting, so install/enable/restart never rewrite the operator's file.
+    """
+    path = state / ".env"
     saved = dotenv_values(path, encoding="utf-8-sig", interpolate=False)
     values = {key: value for key, value in (saved | dict(env)).items()
               if key in CONFIG_KEYS and value is not None}
     paired = Settings.from_env(values)
+    if "SAU_PROVIDERS" not in values and not paired.providers and not paired.dev_aliases:
+        raise ValueError("Select a managed provider or an explicit development Chrome alias")
     if "SAU_PROVIDERS" not in values:
-        if paired.providers or paired.dev_aliases:
-            values["SAU_PROVIDERS"] = ",".join(paired.providers)
-        else:
-            values["SAU_PROVIDERS"] = "bitbrowser"
+        values["SAU_PROVIDERS"] = ",".join(paired.providers)
     selected = Settings.from_env(values)
     if not selected.providers and not selected.dev_aliases:
         raise ValueError("Select a managed provider or an explicit development Chrome alias")
-    for provider in selected.providers:
-        key = provider.upper() + "_API_KEY"
-        if not values.get(key, "").strip():
-            if prompt is getpass and not sys.stdin.isatty():
-                raise ValueError(f"Set {key} or run bootstrap from an interactive terminal")
-            values[key] = prompt(f"{key}: ").strip()
-            if not values[key]:
-                raise ValueError(f"Missing {key}")
+    missing = [provider.upper() + "_API_KEY" for provider in selected.providers
+               if not values.get(provider.upper() + "_API_KEY", "").strip()]
+    if missing:
+        raise ValueError(f"Set {', '.join(missing)} in the environment or {path}")
     ensure_machine_id(state, preferred=env.get("SAU_BOOTSTRAP_MACHINE_ID"))
     bootstrap_token = (env.get("SAU_BOOTSTRAP_SESSION_TOKEN") or "").strip()
     if bootstrap_token and not (state / "session-token").exists():
         atomic_write(state / "session-token", bootstrap_token)
-    changes = {key: value for key, value in values.items() if saved.get(key) != value}
-    if changes:
-        update_env_file(path, changes)
     return values
 
 
 def apply_settings(root):
-    load_dotenv(desktop_env_file(root / "state"), encoding="utf-8-sig", interpolate=False)
+    load_dotenv(root / "state/.env", encoding="utf-8-sig", interpolate=False)
     os.environ.pop("SAU_CLI_PATH", None)
     os.environ.update(SAU_CLI_PYTHON=str(interpreter(root)), SAU_INSTALL_ROOT=str(root),
                       SAU_HOME=str(root / "state/cli"))
@@ -247,6 +241,7 @@ def install(root, revision, target):
                 if not migrating:
                     raise ValueError("Another release occupies this root; use the managed upgrade")
                 needs_replace = True
+        migrate_settings(state)
         configure(state, os.environ)
         if needs_replace:
             drain(root)

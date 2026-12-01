@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from sau_cli import build_parser
-from conf import BASE_DIR
+from sau_config import BASE_DIR
 from utils.article_render import ARTICLE_THEMES, load_article, render_article_file
 
 

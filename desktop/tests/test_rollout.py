@@ -746,7 +746,10 @@ def test_install_migration_drains_and_replaces_existing_release_preserving_state
 
     monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
     monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
-    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+    # A pre-.env installation keeps its settings in settings.json.
+    (state / "settings.json").write_text(json.dumps({"BITBROWSER_API_KEY": "kept-bit-key"}),
+        encoding="utf-8")
+    for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
 
     # Without SAU_BOOTSTRAP_MIGRATE=1, replacing another revision is rejected.
@@ -769,8 +772,9 @@ def test_install_migration_drains_and_replaces_existing_release_preserving_state
     assert (state / "session-token").read_text().strip() == "22222222-2222-4222-8222-222222222222"
     assert (state / "cli/profile.txt").read_text() == "keep-me"
     from dotenv import dotenv_values
+    # The legacy file is migrated once and kept untouched for rollback.
     assert dotenv_values(state / ".env")["BITBROWSER_API_KEY"] == "kept-bit-key"
-    assert not (state / "settings.json").exists()
+    assert json.loads((state / "settings.json").read_text()) == {"BITBROWSER_API_KEY": "kept-bit-key"}
     assert not (root / ".versions").exists()
     assert not (state / "upgrade.json").exists()
 
@@ -810,7 +814,8 @@ def test_install_recovers_program_moved_aside_by_an_interrupted_switch(tmp_path,
     monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
     monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
     monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
-    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+    (state / ".env").write_text("BITBROWSER_API_KEY=kept-bit-key\n", encoding="utf-8")
+    for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
 
     assert install(root, new_rev, target) == 0
@@ -863,7 +868,8 @@ def test_install_writes_host_and_launcher_before_an_undelayed_backup_cleanup(tmp
     monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
     monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
     monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
-    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+    (state / ".env").write_text("BITBROWSER_API_KEY=kept-bit-key\n", encoding="utf-8")
+    for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
 
     assert install(root, new_rev, target) == 0
@@ -908,7 +914,8 @@ def test_install_converts_a_31c0f1b_zip_layout_and_requires_migrate(tmp_path, mo
     monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
     monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
     monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
-    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+    (state / ".env").write_text("BITBROWSER_API_KEY=kept-bit-key\n", encoding="utf-8")
+    for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
 
     monkeypatch.delenv("SAU_BOOTSTRAP_MIGRATE", raising=False)

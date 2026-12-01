@@ -7,7 +7,7 @@ from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import xiaohongshu as command
 from uploader.xiaohongshu_uploader import main as xhs
@@ -35,7 +35,7 @@ class XiaohongshuProfileCliTests(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.stack.enter_context(patch.dict(os.environ, {'HOME': str(self.root), 'USERPROFILE': str(self.root)}))
         for name, value in [('BASE_DIR', self.root), ('LOCAL_CHROME_PATH', ''), ('LOCAL_BROWSER', 'chrome'), ('LOCAL_CHROME_HEADLESS', True)]:
-            self.stack.enter_context(patch.object(conf, name, value, create=True))
+            self.stack.enter_context(patch.object(sau_config, name, value, create=True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN': '', 'ADSPOWER_API_KEY': '', 'HUMANIZE': '0'}))
         self.pw = FakePlaywright()
         self.context = ProfileContext()
@@ -374,7 +374,7 @@ class XiaohongshuProfileCliTests(unittest.TestCase):
     def test_reset_is_exact_and_requires_no_browser_installation(self):
         chrome = self.profile()
         chromium = self.profile('chromium')
-        with patch.object(conf, 'LOCAL_CHROME_PATH', '/missing/binary'):
+        with patch.object(sau_config, 'LOCAL_CHROME_PATH', '/missing/binary'):
             code, out, err = self.cli('reset-profile', '--account', 'creator', '--browser-kind', 'chrome')
         self.assertEqual(code, 0, err)
         self.assertFalse(chrome.exists())
@@ -427,7 +427,7 @@ class XiaohongshuProfileCliTests(unittest.TestCase):
             logs = io.StringIO()
             sink = logger.add(logs, format='{message}')
             try:
-                with patch.object(command, 'resolve_managed_provider', return_value=provider), patch.dict(os.environ, env), patch.object(conf, 'LOCAL_CHROME_PATH', []):
+                with patch.object(command, 'resolve_managed_provider', return_value=provider), patch.dict(os.environ, env), patch.object(sau_config, 'LOCAL_CHROME_PATH', []):
                     code, out, err = self.cli('check', '--folder-id', 'folder', '--profile-id', 'profile', '--local-browser', 'invalid')
             finally:
                 logger.remove(sink)
@@ -465,7 +465,7 @@ class XiaohongshuProfileCliTests(unittest.TestCase):
         executable.chmod(0o755)
         with (executable.parent.parent / 'Info.plist').open('wb') as target:
             plistlib.dump({'CFBundleExecutable': 'Chrome', 'CFBundleName': 'Google Chrome', 'CFBundleIdentifier': 'com.google.Chrome', 'CFBundleShortVersionString': '999.1'}, target)
-        with patch.object(sys, 'platform', 'darwin'), patch.object(conf, 'LOCAL_CHROME_PATH', str(executable)), patch.object(conf, 'LOCAL_BROWSER', 'invalid'):
+        with patch.object(sys, 'platform', 'darwin'), patch.object(sau_config, 'LOCAL_CHROME_PATH', str(executable)), patch.object(sau_config, 'LOCAL_BROWSER', 'invalid'):
             code, out, err = self.cli('check', '--account', 'creator', '--local-browser', 'also-invalid', '--headless')
         self.assertEqual(code, 0, err)
         call = self.pw.chromium.persistent_calls[0]
@@ -495,7 +495,7 @@ class XiaohongshuProfileCliTests(unittest.TestCase):
             logs = io.StringIO()
             sink = logger.add(logs, format='{message}')
             try:
-                with patch.object(command, 'resolve_managed_provider', return_value=provider), patch.object(conf, 'LOCAL_CHROME_PATH', []), patch.dict(os.environ, {'MLX_API_TOKEN': 'token'} if mode == 'multilogin' else {'ADSPOWER_API_KEY': 'key'}), FakeClock().patch(xhs, timeout, dom):
+                with patch.object(command, 'resolve_managed_provider', return_value=provider), patch.object(sau_config, 'LOCAL_CHROME_PATH', []), patch.dict(os.environ, {'MLX_API_TOKEN': 'token'} if mode == 'multilogin' else {'ADSPOWER_API_KEY': 'key'}), FakeClock().patch(xhs, timeout, dom):
                     code, out, err = self.cli(action, '--account', 'ignored', '--folder-id', 'folder', '--profile-id', 'profile', '--local-browser', 'ignored', '--headed', '--title', 'Title', '--no-publish', *flags)
             finally:
                 logger.remove(sink)

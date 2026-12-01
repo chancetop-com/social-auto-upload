@@ -418,7 +418,7 @@ def test_explicit_mode_uses_the_shared_record_for_the_same_connection(profile):
 )
 def test_omitted_mode_resolves_config_records_it_and_peer_joins(
         platform_profile, tmp_path, leader, peer, flag, headless, open_request):
-    """Facebook and YouTube resolve the omitted switch through conf exactly once."""
+    """Facebook and YouTube resolve the omitted switch through sau_config exactly once."""
     env = _config_with_headless(tmp_path, headless)
     first = platform_profile.command(0, leader, env=env)
     platform_profile.entered(leader, first)

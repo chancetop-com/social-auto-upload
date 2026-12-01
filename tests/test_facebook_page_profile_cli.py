@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import facebook_page as command
 from tests.fakes import FakeContext, FakePlaywright
@@ -63,9 +63,9 @@ class FacebookPageProfileCliTests(unittest.TestCase):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.stack.enter_context(chdir(self.root))
-        self.stack.enter_context(patch.object(conf, 'BASE_DIR', self.root))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_HEADLESS', True))
+        self.stack.enter_context(patch.object(sau_config, 'BASE_DIR', self.root))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN':'', 'ADSPOWER_API_KEY':'', 'HUMANIZE':'0'}))
         self.pw, self.context = FakePlaywright(), Context()
         self.pw.chromium.persistent_context = self.context
@@ -283,7 +283,7 @@ class FacebookPageProfileCliTests(unittest.TestCase):
         facebook = self.profile(platform='facebook')
         with acquire_local_profile('facebook-page','Creator','chrome'):
             self.assertEqual(self.run_cli('reset-profile','--account','Creator','--browser-kind','chrome')[0],1)
-        with patch.object(conf,'LOCAL_CHROME_PATH','/missing/browser'):
+        with patch.object(sau_config,'LOCAL_CHROME_PATH','/missing/browser'):
             code, _, err = self.run_cli('reset-profile','--account','Creator','--browser-kind','chrome')
         self.assertEqual(code,0,err)
         self.assertFalse(chrome.exists())
@@ -300,7 +300,7 @@ class FacebookPageProfileCliTests(unittest.TestCase):
             logs = []
             sink = logger.add(lambda message: logs.append(str(message)),format='{message}')
             try:
-                with patch.object(command,'resolve_managed_provider',return_value=provider), patch.object(conf,'LOCAL_BROWSER',[],create=True), patch.object(conf,'LOCAL_CHROME_PATH',[]):
+                with patch.object(command,'resolve_managed_provider',return_value=provider), patch.object(sau_config,'LOCAL_BROWSER',[],create=True), patch.object(sau_config,'LOCAL_CHROME_PATH',[]):
                     code, _, err = self.run_cli('check','--account','Creator','--local-browser','ignored')
                 self.assertEqual(code,0,err)
                 self.assertEqual(provider.start_calls,[True])
@@ -362,18 +362,18 @@ class FacebookPageProfileCliTests(unittest.TestCase):
         executable.parent.mkdir(parents=True); executable.write_text('fixture'); executable.chmod(0o755)
         (executable.parent.parent/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.chromium.Chromium',
             'CFBundleName':'Chromium','CFBundleExecutable':'browser','CFBundleShortVersionString':'123'}))
-        with patch.object(conf,'LOCAL_CHROME_PATH',str(executable)), patch('utils.local_browser.sys.platform','darwin'):
+        with patch.object(sau_config,'LOCAL_CHROME_PATH',str(executable)), patch('utils.local_browser.sys.platform','darwin'):
             code, _, err = self.run_cli('check','--account','Creator','--local-browser','irrelevant','--headed')
         self.assertEqual(code,0,err)
         custom = self.pw.chromium.persistent_calls[-1]
         self.assertEqual(custom['executable_path'],str(executable)); self.assertNotIn('channel',custom)
-        with patch.object(conf,'LOCAL_BROWSER','typo',create=True):
+        with patch.object(sau_config,'LOCAL_BROWSER','typo',create=True):
             self.assertEqual(self.run_cli('check','--account','Creator')[0],2)
             self.assertEqual(self.run_cli('check','--account','Creator','--local-browser','chromium')[0],0)
         self.assertEqual(self.pw.chromium.persistent_calls[-1]['user_data_dir'],custom['user_data_dir'])
         self.profile()
-        with patch.dict(conf.__dict__):
-            conf.__dict__.pop('LOCAL_BROWSER', None)
+        with patch.dict(sau_config.__dict__):
+            sau_config.__dict__.pop('LOCAL_BROWSER', None)
             self.assertEqual(self.run_cli('check','--account','Creator')[0],0)
         self.pw.chromium.launch_error = OSError('selected browser unavailable')
         code, _, err = self.run_cli('check','--account','Creator')

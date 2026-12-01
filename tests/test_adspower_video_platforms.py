@@ -10,7 +10,7 @@ import unittest
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import rednote, tiktok, xiaohongshu, youtube
 from tests.fakes import (
@@ -46,7 +46,7 @@ class _AsyncCM:
 def _run(argv):
     with tempfile.TemporaryDirectory() as home, patch.dict(
         os.environ, {"ADSPOWER_API_KEY": KEY, "HOME": home, "USERPROFILE": home}, clear=True
-    ), patch.object(conf, "LOCAL_CHROME_HEADLESS", False):
+    ), patch.object(sau_config, "LOCAL_CHROME_HEADLESS", False):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(
             io.StringIO()
         ) as err:

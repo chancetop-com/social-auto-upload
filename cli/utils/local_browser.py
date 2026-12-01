@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-import sau_config as conf
+import sau_config
 from utils.errors import UsageError
 
 
@@ -26,7 +26,7 @@ class LocalBrowserConfig:
 
 
 def resolve_headless(headless=None):
-    value = getattr(conf, 'LOCAL_CHROME_HEADLESS', False) if headless is None else headless
+    value = getattr(sau_config, 'LOCAL_CHROME_HEADLESS', False) if headless is None else headless
     if type(value) is not bool:
         raise UsageError('LOCAL_CHROME_HEADLESS / headless 必须为布尔值。')
     return value
@@ -34,13 +34,13 @@ def resolve_headless(headless=None):
 
 def resolve_local_browser(*, headless=None, local_browser=None):
     headless = resolve_headless(headless)
-    path = getattr(conf, 'LOCAL_CHROME_PATH', '')
+    path = getattr(sau_config, 'LOCAL_CHROME_PATH', '')
     if not isinstance(path, (str, os.PathLike)):
         raise UsageError('LOCAL_CHROME_PATH 必须为空字符串或可执行文件路径。')
     if path:
         executable, kind, version = identify_executable(path)
         return LocalBrowserConfig(kind, headless, f'executable_path={path} resolved={executable}', executable, version)
-    kind = local_browser if local_browser is not None else getattr(conf, 'LOCAL_BROWSER', 'chrome')
+    kind = local_browser if local_browser is not None else getattr(sau_config, 'LOCAL_BROWSER', 'chrome')
     if kind not in ('chrome', 'chromium'):
         raise UsageError('local-browser / LOCAL_BROWSER 必须为 chrome 或 chromium。')
     return LocalBrowserConfig(kind, headless, f'channel={kind}')

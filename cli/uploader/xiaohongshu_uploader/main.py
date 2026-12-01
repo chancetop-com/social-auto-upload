@@ -19,7 +19,7 @@ from patchright.async_api import Playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
 from patchright.async_api import async_playwright, expect
 
-import sau_config as conf
+import sau_config
 from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
 from utils.local_account import local_account_alias
@@ -1626,7 +1626,7 @@ async def xiaohongshu_cookie_gen(
         ) as session:
             context = session.context
             # Profile ownership has validated the raw alias before path use.
-            profile_path = Path(conf.BASE_DIR) / "browser_profiles" / config.kind / "xiaohongshu" / account
+            profile_path = Path(sau_config.BASE_DIR) / "browser_profiles" / config.kind / "xiaohongshu" / account
             qrcode_path = None
             try:
                 page = await context.new_page()

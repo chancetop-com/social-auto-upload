@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import sau_cli
-import conf
+import sau_config
 from sau_commands import tiktok as tiktok_command
 from tests.fakes import FakeContext, FakeMultiloginClient, FakePage, FakePlaywright
 from tests.fakes_clock import FakeClock
@@ -58,7 +58,7 @@ class _AsyncCM:
 
 
 def _run(argv, token=TOKEN):
-    with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"MLX_API_TOKEN": token, "HOME": home}), patch.object(conf, "LOCAL_CHROME_HEADLESS", True):
+    with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"MLX_API_TOKEN": token, "HOME": home}), patch.object(sau_config, "LOCAL_CHROME_HEADLESS", True):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(
             io.StringIO()
         ) as err:

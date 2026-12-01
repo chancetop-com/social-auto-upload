@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from pathlib import Path
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import tiktok
 from tests.fakes import FakeContext, FakePlaywright
@@ -79,9 +79,9 @@ class TikTokProfileCliTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        self.stack.enter_context(patch.object(conf, 'BASE_DIR', self.root))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_HEADLESS', True))
+        self.stack.enter_context(patch.object(sau_config, 'BASE_DIR', self.root))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN':'', 'ADSPOWER_API_KEY':''}))
         self.pw = FakePlaywright()
         self.context = ProbeContext()
@@ -303,10 +303,10 @@ class TikTokProfileCliTests(unittest.TestCase):
 
     def test_effective_config_validation_and_selected_source_failure_never_fallback(self):
         self.profile()
-        with patch.object(conf, 'LOCAL_BROWSER', 'typo', create=True):
+        with patch.object(sau_config, 'LOCAL_BROWSER', 'typo', create=True):
             self.assertEqual(self.run_cli('check', '--account', 'creator')[0], 2)
             self.assertEqual(self.run_cli('check', '--account', 'creator', '--local-browser', 'chrome')[0], 0)
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', 'false'):
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', 'false'):
             self.assertEqual(self.run_cli('check', '--account', 'creator')[0], 2)
             self.assertEqual(self.run_cli('check', '--account', 'creator', '--headed')[0], 0)
         self.pw.chromium.launch_error = OSError('browser executable missing')
@@ -322,7 +322,7 @@ class TikTokProfileCliTests(unittest.TestCase):
         for mode in ['multilogin', 'adspower']:
             provider = FakeManagedProvider(mode=mode)
             self.pw.chromium.queue_connect_browser(FakeBrowser([ProbeContext()]))
-            with patch.object(tiktok, 'resolve_managed_provider', return_value=provider), patch.object(conf, 'LOCAL_BROWSER', [], create=True), patch.object(conf, 'LOCAL_CHROME_PATH', []):
+            with patch.object(tiktok, 'resolve_managed_provider', return_value=provider), patch.object(sau_config, 'LOCAL_BROWSER', [], create=True), patch.object(sau_config, 'LOCAL_CHROME_PATH', []):
                 code, _, err = self.run_cli('check', '--account', 'creator', '--local-browser', 'ignored')
             self.assertEqual(code, 0, err)
             self.assertEqual(provider.start_calls, [True])
@@ -484,7 +484,7 @@ class TikTokProfileCliTests(unittest.TestCase):
                 logs = io.StringIO()
                 sink = logger.add(logs, format='{message}')
                 try:
-                    with patch.object(tiktok, 'resolve_managed_provider', return_value=provider), patch.object(conf, 'LOCAL_CHROME_PATH', []), patch.dict(os.environ, {'HUMANIZE':'0'}):
+                    with patch.object(tiktok, 'resolve_managed_provider', return_value=provider), patch.object(sau_config, 'LOCAL_CHROME_PATH', []), patch.dict(os.environ, {'HUMANIZE':'0'}):
                         code, out, err = self.run_cli(action, '--account', 'creator', '--title', 'Video caption', '--no-publish', '--local-browser', 'ignored', *flags)
                 finally:
                     logger.remove(sink)

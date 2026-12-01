@@ -760,7 +760,7 @@ class Decision06ReadinessOverlayTests(unittest.IsolatedAsyncioTestCase):
 
 class Decision06ReadinessSharedLayerTests(unittest.TestCase):
     def test_no_platform_imports(self):
-        forbidden = ("uploader", "sau_commands", "sau_cli", "conf")
+        forbidden = ("uploader", "sau_commands", "sau_cli", "sau_config", "conf")
         for module in (dom, controls):
             path = pathlib.Path(module.__file__)
             tree = ast.parse(path.read_text(encoding="utf-8"))

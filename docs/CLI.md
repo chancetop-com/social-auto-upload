@@ -1112,7 +1112,7 @@ CLI 将 `debug` 和 `headless` 拆成了两个独立维度：
 补充：
 
 - `--headless` 只在确实不需要界面时显式传；默认可见窗口更便于人工处理验证码和核对发布结果
-- 正式浏览器平台的 CLI 和直接调用均读取 `conf.LOCAL_CHROME_HEADLESS`；显式参数优先，升级保留已有 True
+- 正式浏览器平台的 CLI 和直接调用均读取 `sau_config.LOCAL_CHROME_HEADLESS`；显式参数优先，升级保留已有 True
 
 ## 视频上传参数
 

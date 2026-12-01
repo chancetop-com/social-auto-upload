@@ -7,7 +7,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import rednote as command
 from uploader.rednote_uploader import main as rednote
@@ -54,9 +54,9 @@ class RednoteProfileCliTests(unittest.TestCase):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.stack.enter_context(patch.dict(os.environ, {'HOME': str(self.root), 'USERPROFILE': str(self.root)}))
-        self.stack.enter_context(patch.object(conf, 'BASE_DIR', self.root))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_HEADLESS', True))
+        self.stack.enter_context(patch.object(sau_config, 'BASE_DIR', self.root))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN': '', 'ADSPOWER_API_KEY': '', 'SAU_REDNOTE_CREATOR_BASE_URL': '', 'HUMANIZE': '0'}))
         self.pw = FakePlaywright()
         self.context = ProfileContext()
@@ -349,16 +349,16 @@ class RednoteProfileCliTests(unittest.TestCase):
     def test_config_selection_explicit_flags_and_launch_failure_do_not_fallback(self):
         chrome = self.profile()
         chromium = self.profile('chromium')
-        with patch.object(conf, 'LOCAL_BROWSER', 'chromium', create=True):
+        with patch.object(sau_config, 'LOCAL_BROWSER', 'chromium', create=True):
             self.assertEqual(self.cli('check', '--account', 'creator', '--headed')[0], 0)
             self.assertEqual(self.pw.chromium.persistent_calls[-1]['user_data_dir'], str(chromium))
             self.assertFalse(self.pw.chromium.persistent_calls[-1]['headless'])
             self.assertEqual(self.cli('check', '--account', 'creator', '--local-browser', 'chrome', '--headless')[0], 0)
             self.assertEqual(self.pw.chromium.persistent_calls[-1]['user_data_dir'], str(chrome))
             self.assertTrue(self.pw.chromium.persistent_calls[-1]['headless'])
-        with patch.object(conf, 'LOCAL_BROWSER', 'invalid', create=True):
+        with patch.object(sau_config, 'LOCAL_BROWSER', 'invalid', create=True):
             self.assertEqual(self.cli('check', '--account', 'creator')[0], 2)
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', 'false'):
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', 'false'):
             self.assertEqual(self.cli('check', '--account', 'creator')[0], 2)
             self.assertEqual(self.cli('check', '--account', 'creator', '--headed')[0], 0)
         self.pw.chromium.launch_error = OSError('selected binary unavailable')
@@ -378,7 +378,7 @@ class RednoteProfileCliTests(unittest.TestCase):
         binary.chmod(0o755)
         with (binary.parent.parent / 'Info.plist').open('wb') as target:
             plistlib.dump({'CFBundleName': 'Google Chrome', 'CFBundleExecutable': 'browser', 'CFBundleIdentifier': 'com.google.Chrome', 'CFBundleShortVersionString': '1.2.3'}, target)
-        with patch('utils.local_browser.sys.platform', 'darwin'), patch.object(conf, 'LOCAL_CHROME_PATH', str(binary)):
+        with patch('utils.local_browser.sys.platform', 'darwin'), patch.object(sau_config, 'LOCAL_CHROME_PATH', str(binary)):
             code, _, err = self.cli('check', '--account', 'creator', '--local-browser', 'irrelevant')
         self.assertEqual(code, 0, err)
         call = self.pw.chromium.persistent_calls[-1]
@@ -391,7 +391,7 @@ class RednoteProfileCliTests(unittest.TestCase):
         chromium = self.profile('chromium')
         (chrome / 'browser data').write_text('chrome state')
         (chromium / 'browser data').write_text('chromium state')
-        with patch.object(conf, 'LOCAL_CHROME_PATH', '/missing/browser'):
+        with patch.object(sau_config, 'LOCAL_CHROME_PATH', '/missing/browser'):
             with acquire_local_profile('rednote', 'creator', 'chrome'):
                 self.assertEqual(self.cli('reset-profile', '--account', 'creator', '--browser-kind', 'chrome')[0], 1)
             self.assertEqual(self.cli('reset-profile', '--account', 'creator', '--browser-kind', 'chrome')[0], 0)
@@ -445,7 +445,7 @@ class RednoteProfileCliTests(unittest.TestCase):
                 context = ProfileContext()
                 connected = FakeBrowser([context])
                 self.pw.chromium.queue_connect_browser(connected)
-                with patch.dict(os.environ, {env_name: 'test'}), patch.object(browser, provider_name, return_value=client), patch.object(conf, 'LOCAL_CHROME_PATH', []), patch.object(conf, 'LOCAL_BROWSER', [], create=True):
+                with patch.dict(os.environ, {env_name: 'test'}), patch.object(browser, provider_name, return_value=client), patch.object(sau_config, 'LOCAL_CHROME_PATH', []), patch.object(sau_config, 'LOCAL_BROWSER', [], create=True):
                     code, _, err = self.cli('check', '--folder-id', 'folder', '--profile-id', 'profile', '--local-browser', 'ignored', *flags)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(client.start_calls[-1][-1], expected)
@@ -538,7 +538,7 @@ class RednoteProfileCliTests(unittest.TestCase):
                 client = client_type()
                 logs = io.StringIO(); sink = logger.add(logs, format='{message}')
                 try:
-                    with patch.dict(os.environ, {env_name: 'test'}), patch.object(browser, client_name, return_value=client), patch.object(conf, 'LOCAL_CHROME_PATH', []):
+                    with patch.dict(os.environ, {env_name: 'test'}), patch.object(browser, client_name, return_value=client), patch.object(sau_config, 'LOCAL_CHROME_PATH', []):
                         code, out, err = self.cli(action, '--folder-id', 'folder', '--profile-id', 'profile', '--account', 'ignored', '--title', 'Title', '--no-publish', '--local-browser', 'ignored', *flags)
                 finally:
                     logger.remove(sink)

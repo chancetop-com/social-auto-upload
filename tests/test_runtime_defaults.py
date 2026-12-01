@@ -6,7 +6,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 
 
@@ -25,7 +25,7 @@ class CliRuntimeDefaultsTests(unittest.TestCase):
         for configured in (True, False):
             with self.subTest(local_chrome_headless=configured):
                 with patch.object(
-                    conf, "LOCAL_CHROME_HEADLESS", configured, create=True
+                    sau_config, "LOCAL_CHROME_HEADLESS", configured, create=True
                 ):
                     args = parser.parse_args(
                         ["xiaohongshu", "check", "--account", "creator"]

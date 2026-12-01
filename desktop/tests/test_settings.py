@@ -2,65 +2,113 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from dotenv import dotenv_values
-from sau_worker.desktop import CONFIG_KEYS, apply_settings, configure
+from sau_worker.desktop import CONFIG_KEYS, apply_settings, configure, migrate_settings
 
 from desktop.tests.signing_fixture import CREDENTIALS
 
 
-def test_reinstall_reuses_settings_and_only_prompts_for_a_new_selected_provider(tmp_path):
-    state = tmp_path / "Worker Data"
+def test_configure_reads_the_operator_env_file_and_never_writes_it(tmp_path):
+    state = tmp_path / "state"
     state.mkdir()
-    initial = dict(SAU_GATEWAY_URL="https://example.test/gateway", **CREDENTIALS,
-                   BITBROWSER_API_KEY="local-bit-key", BITBROWSER_API_BASE="http://127.0.0.1:4444",
-                   WORKER_MAX_CONCURRENCY="3")
-    asked = []
-    def prompt(name):
-        asked.append(name)
-        return "local-ads-key"
-    first = configure(state, initial, prompt)
-    assert first["SAU_PROVIDERS"] == "bitbrowser"
-    assert not asked
-    second = configure(state, {"SAU_PROVIDERS": "bitbrowser,adspower"}, prompt)
-    assert second["ADSPOWER_API_KEY"] == "local-ads-key"
-    assert len(asked) == 1 and "ADSPOWER_API_KEY" in asked[0]
-    assert second["SAU_GATEWAY_URL"] == "https://example.test/gateway"
-    assert second["WORKER_MAX_CONCURRENCY"] == "3"
-    assert second["BITBROWSER_API_BASE"] == "http://127.0.0.1:4444"
+    path = state / ".env"
+    path.write_text("# operator setting\nSAU_GATEWAY_URL=https://example.test/gateway\n"
+     "WORKER_MAX_CONCURRENCY=3\n", encoding="utf-8")
+    before = (path.read_text(encoding="utf-8"), path.stat().st_mtime_ns)
+
+    values = configure(state, {**CREDENTIALS, "BITBROWSER_API_KEY": "local-bit-key"})
+
+    assert values["SAU_GATEWAY_URL"] == "https://example.test/gateway"
+    assert values["WORKER_MAX_CONCURRENCY"] == "3"
+    assert values["SAU_PROVIDERS"] == "bitbrowser"
+    assert (path.read_text(encoding="utf-8"), path.stat().st_mtime_ns) == before
 
 
-def test_explicit_dev_alias_survives_restart_without_a_managed_provider_key(tmp_path):
+def test_configure_asks_an_unconfigured_install_to_select_a_provider(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+
+    with pytest.raises(ValueError) as caught:
+        configure(state, {**CREDENTIALS})
+
+    assert "Select a managed provider" in str(caught.value)
+    assert not (state / ".env").exists()
+
+
+def test_configure_fails_instead_of_prompting_for_a_missing_provider_key(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / ".env"
+    path.write_text("SAU_PROVIDERS=bitbrowser,adspower\nBITBROWSER_API_KEY=local-bit-key\n",
+     encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError) as caught:
+        configure(state, {**CREDENTIALS})
+
+    assert "ADSPOWER_API_KEY" in str(caught.value)
+    assert str(path) in str(caught.value)
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_configure_accepts_an_explicit_dev_alias_without_a_provider_key(tmp_path):
     from sau_worker.worker import Settings
 
-    env = {**CREDENTIALS, "SAU_DEV_CHROME_ALIASES": "field-tiktok"}
-    def unexpected_prompt(name):
-        raise AssertionError(f"An explicit Chrome-only test target asked for {name}")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / ".env").write_text("SAU_DEV_CHROME_ALIASES=field-tiktok\n", encoding="utf-8")
 
-    configure(tmp_path, env, unexpected_prompt)
-    restarted = Settings.from_env(dotenv_values(tmp_path / ".env"))
-    assert list(restarted.dev_aliases) == ["field-tiktok"]
-    assert restarted.providers == {}
+    values = configure(state, {**CREDENTIALS})
+
+    assert values["SAU_PROVIDERS"] == ""
+    assert list(Settings.from_env(values).dev_aliases) == ["field-tiktok"]
 
 
-def test_login_migrates_legacy_once_and_prefers_environment(tmp_path, monkeypatch):
+def test_migration_adopts_legacy_settings_once_and_keeps_the_old_file(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     path = state / ".env"
     legacy = state / "settings.json"
     special = r"c:\path\it's #${literal}"
-    legacy.write_text(json.dumps({"SAU_CLIENT_SECRET": "old", "SAU_GIT_SSH_KEY": special}))
-    with monkeypatch.context() as env:
-        env.setattr(os, "environ", {"SAU_CLIENT_SECRET": "injected"})
-        apply_settings(tmp_path)
-        assert os.environ["SAU_CLIENT_SECRET"] == "injected"
-        assert os.environ["SAU_GIT_SSH_KEY"] == special
-    assert dotenv_values(path, interpolate=False)["SAU_CLIENT_SECRET"] == "old"
-    path.write_text("# operator setting\nSAU_CLIENT_SECRET=from-file\n")
-    with monkeypatch.context() as env:
-        env.setattr(os, "environ", {})
-        apply_settings(tmp_path)
-        assert os.environ["SAU_CLIENT_SECRET"] == "from-file"
-        assert "SAU_GIT_SSH_KEY" not in os.environ
+    legacy.write_text(json.dumps({"SAU_CLIENT_SECRET": "old", "SAU_GIT_SSH_KEY": special,
+     "UNRELATED": "x"}))
+
+    migrate_settings(state)
+
+    assert dotenv_values(path, interpolate=False) == {
+        "SAU_CLIENT_SECRET": "old", "SAU_GIT_SSH_KEY": special}
+    assert legacy.is_file()
+
+    path.write_text("SAU_CLIENT_SECRET=operator\n")
+    migrate_settings(state)
+    assert dotenv_values(path, interpolate=False)["SAU_CLIENT_SECRET"] == "operator"
+
+
+def test_migration_skips_a_legacy_file_without_known_settings(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "settings.json").write_text(json.dumps({"UNRELATED": "x"}))
+
+    migrate_settings(state)
+
+    assert not (state / ".env").exists()
+
+
+def test_apply_settings_prefers_the_process_environment_and_never_writes(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / ".env"
+    path.write_text("SAU_CLIENT_SECRET=from-file\nSAU_GIT_SSH_KEY=only-file\n",
+     encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+    monkeypatch.setattr(os, "environ", {"SAU_CLIENT_SECRET": "injected"})
+
+    apply_settings(tmp_path)
+
+    assert os.environ["SAU_CLIENT_SECRET"] == "injected"
+    assert os.environ["SAU_GIT_SSH_KEY"] == "only-file"
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_env_example_lists_every_desktop_config_key():
@@ -69,7 +117,7 @@ def test_env_example_lists_every_desktop_config_key():
     for line in example.read_text(encoding="utf-8").splitlines():
         line = line.strip().lstrip("#").strip()
         if "=" in line:
-            keys.add(line.split("=", 1)[0].strip())
+            keys.add(line.split("=",1)[0].strip())
 
     assert CONFIG_KEYS <= keys
     assert keys - CONFIG_KEYS == {"SAU_HOME"}

@@ -12,7 +12,7 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import browser as browser_command
 from sau_commands import youtube as youtube_command
@@ -85,7 +85,7 @@ def _check_with_client(client, *, platform="tiktok", extra=(), conf_headless=Non
         patch.object(
             browser_command, "BitBrowserClient", MagicMock(return_value=client)
         ),
-        patch.object(conf, "LOCAL_CHROME_HEADLESS", conf_headless)
+        patch.object(sau_config, "LOCAL_CHROME_HEADLESS", conf_headless)
         if conf_headless is not None else nullcontext(),
     ):
         code, out, err = _run(

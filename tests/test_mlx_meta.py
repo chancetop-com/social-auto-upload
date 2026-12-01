@@ -821,7 +821,7 @@ class FacebookCliTests(_CliBase):
             ), patch.object(
                 facebook_command, "facebook_cookie_auth", new=resolve_account
             ), patch.object(facebook_command, "facebook_setup", new=setup), patch(
-                'conf.LOCAL_CHROME_HEADLESS', False, create=True
+                'sau_config.LOCAL_CHROME_HEADLESS', False, create=True
             ):
                 code, out, _ = self._run(
                     [

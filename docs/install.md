@@ -105,9 +105,9 @@ uv run patchright install --with-deps chromium
 test -f .env || cp .env.example .env
 ```
 
-独立 wheel 安装默认将数据保存在用户主目录下的 `.social-auto-upload`，读取其中的 `.env`；可在进程环境设置 `SAU_HOME` 指定固定的绝对目录，CLI 改为读取该目录的 `.env`。桌面安装读取 `<安装根目录>/state/.env`，引导脚本会在安装前预加载它，因此仓库地址、凭据等安装参数也可以写在 `.env`。旧版 `state/settings.json` 在首次安装或启动时迁移到 `state/.env`，旧文件保留以便回滚。
+程序只读取配置，不会改写 `.env`；安装、启用和重启时缺少必需的提供方密钥会直接报错，请把密钥写进系统环境变量或 `state/.env`。旧版 `state/settings.json`首次安装时迁移到 `state/.env`，旧文件保留以便回滚。
 
-`cli/conf.py` 仅为兼容旧导入保留，不再读取仓库根目录的 `conf.py`；原有 `conf.py` 设置需移入 `.env`。
+`conf`模块已删除，仓库不再读取 `conf.py`；原有 `conf.py`设置需移入 `.env`。
 
 在仓库根目录执行 `uv build --wheel`，用 `uv pip install --python <目标解释器> <wheel路径>` 安装。安装后可在任意目录执行该环境的 `sau`。暂存后整体迁移的私有运行时使用其最终绝对路径调用 `python -I -m sau_cli`，以免引用生成入口时的解释器路径。
 

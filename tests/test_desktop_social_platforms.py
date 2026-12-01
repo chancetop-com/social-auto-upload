@@ -22,7 +22,7 @@ def test_desktop_arguments_reach_platform_upload_boundary(platform, action, orig
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SAU_HOME", str(tmp_path))
     from utils import remote_media
-    monkeypatch.setattr(remote_media.conf, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(remote_media.sau_config, "BASE_DIR", tmp_path)
     note = action == "upload-note"
     fields = {"location": "Town", "noComments": True}
     if platform == "tiktok":

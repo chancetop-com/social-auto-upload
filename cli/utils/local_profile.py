@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 
-import sau_config as conf
+import sau_config
 from utils.base_social_media import get_supported_social_media
 from utils.errors import UsageError
 
@@ -54,7 +54,7 @@ def _acquire_profile(platform, account, browser_kind, *, root=None, create=False
         raise UsageError("当前文件系统不能无损保留此账号别名；请使用其他别名。")
     if browser_kind not in ("chrome", "chromium"):
         raise UsageError("browser-kind 必须为 chrome 或 chromium。")
-    root = Path(root or Path(conf.BASE_DIR) / "browser_profiles")
+    root = Path(root or Path(sau_config.BASE_DIR) / "browser_profiles")
     _check_directory_path(root)
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)

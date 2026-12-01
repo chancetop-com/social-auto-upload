@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
-import conf
+import sau_config
 import sau_cli
 from sau_commands import tiktok
 from tests.fakes import FakePlaywright
@@ -25,9 +25,9 @@ from tests.test_tiktok_profile_cli import ProbeContext
 pw = FakePlaywright()
 context = ProbeContext()
 pw.chromium.persistent_context = context
-with patch.object(conf, "BASE_DIR", Path(sys.argv[1])), \
-     patch.object(conf, "LOCAL_CHROME_PATH", ""), \
-     patch.object(conf, "LOCAL_CHROME_HEADLESS", True), \
+with patch.object(sau_config, "BASE_DIR", Path(sys.argv[1])), \
+     patch.object(sau_config, "LOCAL_CHROME_PATH", ""), \
+     patch.object(sau_config, "LOCAL_CHROME_HEADLESS", True), \
      patch.dict(os.environ, {"MLX_API_TOKEN": "", "ADSPOWER_API_KEY": ""}), \
      patch.object(tiktok, "async_playwright", lambda: _AsyncCM(pw)):
     try:

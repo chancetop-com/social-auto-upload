@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-import sau_config as conf
+import sau_config
 from utils.budgets import seconds
 
 
@@ -22,7 +22,7 @@ TASK_OWNER_FILE = ".sau-task-id"
 
 
 def download_root() -> Path:
-    return Path(conf.BASE_DIR).resolve() / "downloads"
+    return Path(sau_config.BASE_DIR).resolve() / "downloads"
 
 
 def validate_task_id(task_id: str) -> str:
