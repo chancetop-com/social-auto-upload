@@ -2,10 +2,12 @@ import argparse
 import asyncio
 import json
 import os
+from pathlib import Path
 import ssl
 import sys
 
 import httpx
+from dotenv import load_dotenv
 
 from .providers import DEFAULT_BASES
 from .worker import PLATFORMS, Settings, Worker
@@ -52,5 +54,10 @@ def main():
         parser.exit(2, f"{exc}\n")
 
 
+def standalone_main():
+    load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig", interpolate=False)
+    return main()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(standalone_main())

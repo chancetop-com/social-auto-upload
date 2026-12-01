@@ -28,20 +28,19 @@ def test_relocated_runtime_uses_operator_config_for_media(install_cli, tmp_path,
     release = staging.rename(tmp_path / "release with spaces")
     python = release / sau.parent.relative_to(staging) / ("python.exe" if os.name == "nt" else "python")
 
-    config = tmp_path / "config"
+    config = tmp_path / ".social-auto-upload"
     config.mkdir()
     media_store = tmp_path / "operator data"
     media_store.mkdir()
-    (config / "conf.py").write_text(
-        f"from pathlib import Path\nBASE_DIR = Path({str(media_store)!r})\n",
-        encoding="utf-8",
-    )
+    (config / ".env").write_text(f"SAU_HOME='{media_store}'\n", encoding="utf-8")
     base, assets, requests = origin
     assets["/video.mp4"] = (200, b"test video")
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "NO_PROXY": "127.0.0.1"}
+    env.pop("SAU_HOME", None)
     result = subprocess.run(
         [python, "-I", "-m", "sau_cli", "media", "predownload", "--wait",
          "--task-id", "scheduled", "--urls", base + "/video.mp4"],
-        cwd=tmp_path, env={**os.environ, "SAU_HOME": str(config), "NO_PROXY": "127.0.0.1"},
+        cwd=tmp_path, env=env,
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr

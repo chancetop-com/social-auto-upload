@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-import conf
+import sau_config as conf
 from utils.errors import UsageError
 
 

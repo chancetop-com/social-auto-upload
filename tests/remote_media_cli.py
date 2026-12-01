@@ -14,9 +14,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 
 def _launcher(tmp_path):
-    shutil.copyfile(PROJECT / "conf.example.py", tmp_path / "conf.py")
     env = {
         **os.environ,
+        "SAU_HOME": str(tmp_path),
         "PYTHONPATH": os.pathsep.join(map(str, (tmp_path, PROJECT))),
         "MLX_API_TOKEN": "",
         "ADSPOWER_API_KEY": "",

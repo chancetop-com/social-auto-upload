@@ -12,7 +12,7 @@ summary: 发布 Instagram Reels、单图或轮播，并核验作品。
 
 Instagram 从预下载任务取得 Reel 或轮播图片时，在上传命令中添加 `--task-id <原任务ID> --prepared-media-only`，并沿用原素材 URL。
 
-调用现有 CLI，不自行实现浏览器上传。使用 Patchright 与项目专用持久化 Profile，不使用 Business Suite 的绑定入口。默认选择系统 Chrome、有头；已有 `conf.py` 的 `LOCAL_CHROME_HEADLESS` 仍生效，显式 `--headed` / `--headless` 优先。未配置代理时按系统网络直连；需要代理时显式使用 `--proxy` 或设置 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。
+调用现有 CLI，不自行实现浏览器上传。使用 Patchright 与项目专用持久化 Profile，不使用 Business Suite 的绑定入口。默认选择系统 Chrome、有头；已有 `.env` 的 `LOCAL_CHROME_HEADLESS` 仍生效，显式 `--headed` / `--headless` 优先。未配置代理时按系统网络直连；需要代理时显式使用 `--proxy` 或设置 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。
 
 ```powershell
 sau instagram login --account creator
@@ -25,7 +25,7 @@ sau instagram upload-note --account creator --images videos/demo1.png videos/dem
 
 所有本地动作复用 `browser_profiles/<chrome|chromium>/instagram/<原始别名>/`。别名可以重新登录其他真实账号，Chrome 与 Chromium 各自独立；正常命令不读取、导出、迁移或删除旧 Cookie JSON。只有 `login` 创建 Profile 并等待人工登录/验证；其他动作缺少 Profile、明确未登录或需要验证退出 `10`，网络/页面/必需字段故障退出 `1`，结束本次动作。
 
-安装保留项目固定 Patchright。系统 Chrome 由用户按官方方式安装；需要配套 Chromium 时运行 `uv run patchright install --no-shell chromium` 并传 `--local-browser chromium`。`conf.py` 中非空 `LOCAL_CHROME_PATH` 优先于命令行种类与 `LOCAL_BROWSER`；只要求选定来源，失败不回退。浏览器保留原生窗口和语言。重建明确指定一个种类：`sau instagram reset-profile --account creator --browser-kind chrome`；无需 binary，保留另一种类、历史结果与旧文件，之后重新 login。
+安装保留项目固定 Patchright。系统 Chrome 由用户按官方方式安装；需要配套 Chromium 时运行 `uv run patchright install --no-shell chromium` 并传 `--local-browser chromium`。`.env` 中非空 `LOCAL_CHROME_PATH` 优先于命令行种类与 `LOCAL_BROWSER`；只要求选定来源，失败不回退。浏览器保留原生窗口和语言。重建明确指定一个种类：`sau instagram reset-profile --account creator --browser-kind chrome`；无需 binary，保留另一种类、历史结果与旧文件，之后重新 login。
 
 视频/图文验收显式传 `--no-publish`，上传素材、编辑和全部发布选项（含协作者的逐个选中与回读）完成、检查就绪后停在 Share 前，结果为 `prepared`；可能留下草稿，不证明真实发布成功。上传流程会自动跳过首次通知提示、确认 Reels 介绍，没有提示则继续。登录验证仍由用户完成；未知弹窗或提示关闭失败须报告，不能宣称上传成功。
 

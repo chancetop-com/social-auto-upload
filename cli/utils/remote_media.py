@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-import conf
+import sau_config as conf
 from utils.budgets import seconds
 
 

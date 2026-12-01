@@ -48,9 +48,9 @@ CLI 命令按平台维护在 [cli/sau_commands](./cli/sau_commands)，发布流�
 - Postiz 桌面发布节点部署：[Windows](./desktop/windows.zh-CN.md) · [macOS](./desktop/macos.zh-CN.md)
 - [更新说明](./docs/update.md)
 
-独立安装可在仓库根目录执行 `uv build --wheel`，再将 `dist/` 里的 wheel 安装到目标 Python 环境。数据目录和已有配置的查找规则见[安装说明](./docs/install.md#5-配置-confpy)。
+独立安装可在仓库根目录执行 `uv build --wheel`，再将 `dist/` 里的 wheel 安装到目标 Python 环境。数据目录和已有配置的查找规则见[安装说明](./docs/install.md#5-配置-env)。
 
-基础安装 `uv pip install -e .` 只安装项目依赖，不下载或检查浏览器。七个平台默认使用系统 Chrome 和专用持久化 Profile；Chrome 由用户按 [Google 官方指引](https://www.google.com/chrome/)安装，项目不自动安装/更新。可选完整 Chromium 或 `LOCAL_CHROME_PATH` 指定的兼容 binary，只需准备实际来源。托管动作无需本地 Chrome/Chromium。升级保留已有 `conf.py`，包括 `LOCAL_CHROME_HEADLESS=True`；显式 `--headed` / `--headless` 优先。
+基础安装 `uv pip install -e .` 只安装项目依赖，不下载或检查浏览器。七个平台默认使用系统 Chrome 和专用持久化 Profile；Chrome 由用户按 [Google 官方指引](https://www.google.com/chrome/)安装，项目不自动安装/更新。可选完整 Chromium 或 `LOCAL_CHROME_PATH` 指定的兼容 binary，只需准备实际来源。托管动作无需本地 Chrome/Chromium。升级保留已有 `.env` 设置，包括 `LOCAL_CHROME_HEADLESS=true`；显式 `--headed` / `--headless` 优先。
 
 #### 可选的两条 CI 安装路线
 
@@ -210,7 +210,7 @@ sau xiaohongshu upload-video --headed --profile-id "$WINDOW_ID" \
 - 收到 `9`（发布结果未知）时**禁止自动重发**：发布点击已发出但未确认成功，先到平台后台（如 TikTok Studio → Content/Posts）按标题、素材与发布时间核对；已存在不要重发，不存在才可人工重试。
 - 部署前提：MLX 需 CLI 与 Multilogin 桌面应用同机、Launcher 可用、Profile 使用 Mimic 内核；AdsPower 需付费版、桌面应用与 CLI 同机、Local API 已开启、Profile 为 Chromium 内核；比特浏览器需桌面应用与 CLI 同机、Local API 与 Token 鉴权已开启、客户端支持按窗口 ID 查询进程与端口、窗口为 Chromium 内核。三者都要求 Profile 已人工登录且无待处理验证码/2FA，TikTok 的 Profile 界面须为 English (US)。
 - 不支持：Docker / 跨机 / Linux 无桌面、通过 CLI 在托管模式登录；AdsPower 还不支持无 key 安装、V1 API、Firefox Profile；比特浏览器还不支持关闭 Token 鉴权的配置、按 `seq` / 窗口名称查找，以及缺少进程/端口查询能力的旧客户端。
-- TikTok 本地模式已使用 `browser_profiles/<chrome|chromium>/tiktok/<原始别名>` 持久化资料；默认系统 Chrome、有头（已有 `LOCAL_CHROME_HEADLESS=True` 仍生效）。先运行 `sau tiktok login --account <name> --headed`，人工登录后回终端按 Enter；`check` 与视频/图文复用同一 Profile。可显式 `--local-browser chromium` 或配置 `LOCAL_CHROME_PATH`；只要求选定来源，失败不回退。旧 Cookie JSON 不读写、不自动删除，不再修改语言或固定 viewport；明确未登录退出 `10`，故障退出 `1`。重建使用 `reset-profile --account <name> --browser-kind chrome|chromium`。两类浏览器隔离与四平台真实 no-publish 的证据和边界见[最终验收记录](./.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。
+- TikTok 本地模式已使用 `browser_profiles/<chrome|chromium>/tiktok/<原始别名>` 持久化资料；默认系统 Chrome、有头（已有 `LOCAL_CHROME_HEADLESS=true` 仍生效）。先运行 `sau tiktok login --account <name> --headed`，人工登录后回终端按 Enter；`check` 与视频/图文复用同一 Profile。可显式 `--local-browser chromium` 或配置 `LOCAL_CHROME_PATH`；只要求选定来源，失败不回退。旧 Cookie JSON 不读写、不自动删除，不再修改语言或固定 viewport；明确未登录退出 `10`，故障退出 `1`。重建使用 `reset-profile --account <name> --browser-kind chrome|chromium`。两类浏览器隔离与四平台真实 no-publish 的证据和边界见[最终验收记录](./.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。
 - 小红书的 login/check/视频/图文及直接 uploader 也已使用 `browser_profiles/<chrome|chromium>/xiaohongshu/<原始别名>`，采用同一来源/headless 优先级，保留扫码二维码和当前语言；只有 login 引导登录，旧 JSON 不再读写。`--no-publish` 会上传素材、编辑并等到 ARM 就绪再停止，可能留下草稿；实际证据见[最终验收记录](./.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。
 - 与旧版 CLI 或其他工具混用时，调用方需串行使用同一托管 Profile；收到 `10` 安排人工登录；收到 `11` 退避重试；Stop 失败但上传返回 `0` 时清理残留 Profile；跨机调度应远程执行 CLI，而不是把 CLI 指向远程 Local API / Launcher。
 - Instagram 全部本地动作已接入持久化 Profile：`browser_profiles/<chrome|chromium>/instagram/<原始别名>`，配置优先级与 TikTok 相同，保留本地代理及当前语言。仅 login 引导登录；check、视频/图文和 verify/delete 不读写旧 Cookie，也不绑定历史账号 ID。作品操作继续核对原作者，设置托管环境变量时仍使用本地账号和配置。视频/图文回归显式使用 `--no-publish`，结果 `prepared` 只证明到达 Share 前；实际证据见[最终验收记录](./.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。
@@ -267,7 +267,7 @@ Facebook、Facebook Page 和 Instagram 默认使用系统网络直连。网络�
 > 浏览器自动化使用项目专用的持久化 Profile；login/check/上传复用同一账号别名和浏览器种类的资料。
 > `--playlist` 适合连载/系列追更；`--visibility` 可选 `public`/`unlisted`/`private`。
 > 上传会**等进度到 100% 再点发布**（浏览器上传靠窗口开着传，传一半就发布会被掐断卡在中途）。
-> youtube.com 被墙的地区：在 `conf.py` 设 `YT_PROXY = "http://127.0.0.1:7890"`（chromium 不吃系统代理，需显式指定）。
+> youtube.com 被墙的地区：在 `.env` 设 `YT_PROXY=http://127.0.0.1:7890`（chromium 不吃系统代理，需显式指定）。
 
 #### 本地文章预览
 

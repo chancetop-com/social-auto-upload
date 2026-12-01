@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 
-import conf
+import sau_config as conf
 from utils.base_social_media import get_supported_social_media
 from utils.errors import UsageError
 

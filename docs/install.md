@@ -52,7 +52,7 @@ uv pip install -e .
 
 - **Chrome 路线**：用户从 [Google Chrome 官方下载页](https://www.google.com/chrome/) 安装适合系统的 Chrome；项目使用 `channel="chrome"`，不会自动安装或更新它。macOS 选择相应 Apple 芯片或 Intel 版本。
 - **Chromium 路线**：在项目 Python 环境执行 `uv run patchright install --no-shell chromium`，并使用 `--local-browser chromium`。有头和无头均使用完整 `channel="chromium"`；`--only-shell` 不能满足这一模式。普通 `uv run patchright install chromium` 同样可用，会额外安装 shell；`--no-shell` 是节省下载的可选方式。
-- **已有自定义浏览器**：在 `conf.py` 设置 `LOCAL_CHROME_PATH`。只检查该来源；启动前根据可靠产品信息识别 Chrome / Chromium，无法识别则停止。仅改文件名或传浏览器选择不能强行指定其种类。
+- **已有自定义浏览器**：在 `.env` 设置 `LOCAL_CHROME_PATH`（见第 5 节）。只检查该来源；启动前根据可靠产品信息识别 Chrome / Chromium，无法识别则停止。仅改文件名或传浏览器选择不能强行指定其种类。
 
 只需准备实际选择的来源；失败不会自动换 binary 或 headless。Linux / CI 需为所选有头浏览器提供显示服务，并按其官方要求安装系统库；可为配套 Chromium 使用 `uv run patchright install --with-deps --no-shell chromium`。仅支持无头的运行环境显式传 `--headless`。若设置 `PLAYWRIGHT_BROWSERS_PATH`，安装和运行保持同一值；不新增 CI workflow。
 
@@ -95,17 +95,19 @@ uv run patchright install --with-deps chromium
 
 已有兼容的 Chrome/Chromium binary 可通过 `LOCAL_CHROME_PATH` 复用，省去相应浏览器下载；Linux 系统库和有头显示服务仍需准备。记录产品、路径和版本，不承诺任意版本或降级兼容，不复制其他浏览器种类的账号资料。
 
-### 5. 配置 conf.py
+### 5. 配置 .env
 
-仓库根目录的可编辑安装沿用该目录中的 `conf.py`、浏览器资料和素材。需要自定义设置时，首次安装可复制示例；升级保留已有配置（包括 `LOCAL_CHROME_HEADLESS=True`）：
+用户配置统一放在 `.env`：进程环境变量优先，`.env` 只补充缺失值。`.env` 已被 gitignore，不要提交。
+
+仓库根目录的可编辑安装读取该目录的 `.env`；首次安装从完整样例复制，升级保留已有设置：
 
 ```bash
-test -f conf.py || cp conf.example.py conf.py
+test -f .env || cp .env.example .env
 ```
 
-Windows 也可以直接手动复制并重命名。
+独立 wheel 安装默认将数据保存在用户主目录下的 `.social-auto-upload`，读取其中的 `.env`；可在进程环境设置 `SAU_HOME` 指定固定的绝对目录，CLI 改为读取该目录的 `.env`。桌面安装读取 `<安装根目录>/state/.env`，引导脚本会在安装前预加载它，因此仓库地址、凭据等安装参数也可以写在 `.env`。旧版 `state/settings.json` 在首次安装或启动时迁移到 `state/.env`，旧文件保留以便回滚。
 
-独立 wheel 安装默认将数据保存在用户主目录下的 `.social-auto-upload`。可通过 `SAU_HOME` 指定固定的绝对目录，CLI 会读取该目录中的 `conf.py`。示例中的 `BASE_DIR` 以配置文件所在目录为准。不同版本的桌面程序可指向同一个可写目录。
+`cli/conf.py` 仅为兼容旧导入保留，不再读取仓库根目录的 `conf.py`；原有 `conf.py` 设置需移入 `.env`。
 
 在仓库根目录执行 `uv build --wheel`，用 `uv pip install --python <目标解释器> <wheel路径>` 安装。安装后可在任意目录执行该环境的 `sau`。暂存后整体迁移的私有运行时使用其最终绝对路径调用 `python -I -m sau_cli`，以免引用生成入口时的解释器路径。
 
@@ -113,7 +115,8 @@ Windows 也可以直接手动复制并重命名。
 
 - `LOCAL_CHROME_PATH`：非空时优先作为实际可执行文件。
 - `LOCAL_BROWSER`：无路径覆盖时，显式 `--local-browser` > 此配置 > `chrome`。
-- `LOCAL_CHROME_HEADLESS`：CLI 和直接调用采用显式 `--headed`/`--headless` 或布尔值 > 配置 > `False`。托管模式同样解析 headless，但完全忽略本地来源配置。
+- `LOCAL_CHROME_HEADLESS`：CLI 和直接调用采用显式 `--headed`/`--headless` 或布尔值 > 配置 > `False`。接受 `true`/`false`、`1`/`0`、`yes`/`no`、`on`/`off`；其他值保留为字符串，实际使用时报告用法错误。托管模式同样解析 headless，但完全忽略本地来源配置。
+- `YT_PROXY`：YouTube 本地登录、检查和上传使用的代理地址。
 
 ### 6. 验证 CLI 是否可用
 
@@ -158,7 +161,7 @@ sau xiaohongshu upload-note --account creator --images videos/demo1.png videos/d
 uv pip install -e .
 ```
 
-4. 根据任务的实际来源准备浏览器：默认系统 Chrome 由用户按 Google 官方指引安装；选择完整 Chromium 时执行 `uv run patchright install chromium`（可加 `--no-shell`）。已有兼容 binary 可配置 `LOCAL_CHROME_PATH`。托管动作跳过本地浏览器准备；Linux/CI 按上文两条独立路线处理系统依赖和 Xvfb。保留已有 `conf.py`，不覆盖 `LOCAL_CHROME_HEADLESS=True`。
+4. 根据任务的实际来源准备浏览器：默认系统 Chrome 由用户按 Google 官方指引安装；选择完整 Chromium 时执行 `uv run patchright install chromium`（可加 `--no-shell`）。已有兼容 binary 可配置 `LOCAL_CHROME_PATH`。托管动作跳过本地浏览器准备；Linux/CI 按上文两条独立路线处理系统依赖和 Xvfb。保留已有 `.env` 设置（包括 `LOCAL_CHROME_HEADLESS=true`）；旧 `conf.py` 的设置需移入 `.env`。
 
 5. 安装完成后，优先检查：
 

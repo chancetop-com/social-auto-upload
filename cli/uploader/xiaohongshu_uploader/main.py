@@ -19,7 +19,7 @@ from patchright.async_api import Playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
 from patchright.async_api import async_playwright, expect
 
-import conf
+import sau_config as conf
 from uploader.base_video import BaseVideoUploader
 from uploader.publish_timeout import PublishTimeoutBudget
 from utils.local_account import local_account_alias

@@ -608,7 +608,7 @@ sau xiaohongshu upload-note --account creator --images videos/demo1.png videos/d
 
 Rednote 使用独立命令 `sau rednote`，持久化 Profile 与小红书隔离，详见 [Rednote 使用说明](./rednote.md)。旧的 `SAU_XHS_CREATOR_BASE_URL` 仍仅覆盖小红书命令的创作中心地址；Rednote 的配置名为 `SAU_REDNOTE_CREATOR_BASE_URL`。
 
-小红书 login/check/视频/图文统一使用 `browser_profiles/<chrome|chromium>/xiaohongshu/<原始别名>/`。默认系统 Chrome、有头；已有 `LOCAL_CHROME_HEADLESS=True` 仍生效。显式 `--headed` / `--headless` 优先于配置；自定义 `LOCAL_CHROME_PATH` 优先于 `--local-browser` / `LOCAL_BROWSER`，无配置默认 Chrome。只要求选定来源，失败不切换。
+小红书 login/check/视频/图文统一使用 `browser_profiles/<chrome|chromium>/xiaohongshu/<原始别名>/`。默认系统 Chrome、有头；已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 仍生效。显式 `--headed` / `--headless` 优先于配置；自定义 `LOCAL_CHROME_PATH` 优先于 `--local-browser` / `LOCAL_BROWSER`，无配置默认 Chrome。只要求选定来源，失败不切换。
 
 仅 login 创建资料并引导扫码；check 与发布缺少 Profile 或明确未登录退出 `10`，网络/页面结构故障退出 `1`，验证保留 `reason=verification`。可在同别名重新登录另一真实账号，两种浏览器各自独立。旧 Cookie JSON 不再读取、写回或自动清理。重建使用 `sau xiaohongshu reset-profile --account creator --browser-kind chrome|chromium`。
 
@@ -756,7 +756,7 @@ YouTube 登录需要在浏览器中完成 Google 账号登录，不使用二维�
 - 终端逐处输出形如 `YouTube 简介话题 1/2：#咖啡 保留文字（简介全文逐字回读一致）` 的结果。YouTube 只以简介全文回读为证据，不声称话题已关联。
 - 以上为受控/离线 Studio（本地 Chromium）验证，**真实 YouTube 账号未实测**。旧 `--tags` 已移除；传入时在参数解析阶段退出 `2`。
 
-YouTube 本地模式默认系统 Chrome、有头，已有 `LOCAL_CHROME_HEADLESS=True` 保留；显式 `--headed`/`--headless` 优先。`LOCAL_CHROME_PATH` 非空时优先使用并识别实际种类；否则 `--local-browser chrome|chromium` > `LOCAL_BROWSER` > `chrome`。只要求所选浏览器可用，失败不回退；完整 Chromium 可用 `uv run patchright install --no-shell chromium` 准备。
+YouTube 本地模式默认系统 Chrome、有头，已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 保留；显式 `--headed`/`--headless` 优先。`LOCAL_CHROME_PATH` 非空时优先使用并识别实际种类；否则 `--local-browser chrome|chromium` > `LOCAL_BROWSER` > `chrome`。只要求所选浏览器可用，失败不回退；完整 Chromium 可用 `uv run patchright install --no-shell chromium` 准备。
 
 登录、检查和上传只使用 `browser_profiles/<chrome|chromium>/youtube/<原始别名>/`；别名可换号，两种浏览器可分别登录不同账号，上传使用当前频道。旧 JSON 不读取、导出或删除；`YT_PROXY` 对本地三项动作一致生效。保留当前界面语言和自然窗口，不注入 stealth/UA。只有 login 等待人工登录；其他动作缺 Profile、明确未登录/验证退出 `10`，网络、权限和页面故障退出 `1`。
 
@@ -823,7 +823,7 @@ Facebook Page 的 login/check/视频/图文/verify/delete 和直接 uploader 已
 
 ## Instagram 独立网页发布
 
-Instagram 使用 Patchright 与项目专用持久化 Profile，不依赖 Facebook Page 或 Business Suite 绑定。默认系统 Chrome、有头（已有 `LOCAL_CHROME_HEADLESS=True` 保留，显式 headed/headless 优先），未配置代理时按系统网络直连；需要代理时可使用 `--proxy` 或 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。首次使用按安装指南准备所选来源：系统 Chrome、显式 `--local-browser chromium` 或 `LOCAL_CHROME_PATH` 自定义路径；只检查所选来源，失败不回退。
+Instagram 使用 Patchright 与项目专用持久化 Profile，不依赖 Facebook Page 或 Business Suite 绑定。默认系统 Chrome、有头（已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 保留，显式 headed/headless 优先），未配置代理时按系统网络直连；需要代理时可使用 `--proxy` 或 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。首次使用按安装指南准备所选来源：系统 Chrome、显式 `--local-browser chromium` 或 `LOCAL_CHROME_PATH` 自定义路径；只检查所选来源，失败不回退。
 
 ```powershell
 sau instagram login --account creator

@@ -54,6 +54,21 @@ function Assert-UvInstall([int]$Code, [string]$ErrPath, [string]$Kind, [string]$
 
 $nativeCpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($nativeCpu -ne 'AMD64') { throw "Unsupported Windows architecture: $nativeCpu" }
+$uvBin = if ($env:SAU_UV_BIN) { $env:SAU_UV_BIN } else {
+    $cmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($cmd) { $cmd.Source } else {
+        @((Join-Path $env:USERPROFILE '.local/bin/uv.exe'), (Join-Path $env:LOCALAPPDATA 'uv/uv.exe')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+}
+$envFile = Join-Path $InstallRoot 'state/.env'
+if ((Test-Path -LiteralPath $envFile -PathType Leaf) -and $env:SAU_BOOTSTRAP_ENV_LOADED -ne '1') {
+    if (!$uvBin) { throw 'uv not found; install uv or set SAU_UV_BIN' }
+    $params = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-InstallRoot', $InstallRoot)
+    if ($Revision) { $params += @('-Revision', $Revision) } else { $params += '-Approved' }
+    if ($Migrate) { $params += '-Migrate' }
+    & $uvBin run --no-project --script (Join-Path $PSScriptRoot 'bootstrap_env.py') $envFile (Get-Process -Id $PID).Path @params
+    exit $LASTEXITCODE
+}
 if ($PSCmdlet.ParameterSetName -eq 'Approved') {
     $oldMigrate = $env:SAU_BOOTSTRAP_MIGRATE
     try {
@@ -75,14 +90,7 @@ $image = Join-Path $stage 'image'
 [void][IO.Directory]::CreateDirectory($source)
 [void][IO.Directory]::CreateDirectory($image)
 
-$uvBin = if ($env:SAU_UV_BIN) { $env:SAU_UV_BIN } else {
-    $cmd = Get-Command uv -ErrorAction SilentlyContinue
-    if ($cmd) { $cmd.Source } else {
-        $cand = @((Join-Path $env:USERPROFILE '.local/bin/uv.exe'), (Join-Path $env:LOCALAPPDATA 'uv/uv.exe')) | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if (!$cand) { throw 'uv not found; install uv or set SAU_UV_BIN' }
-        $cand
-    }
-}
+if (!$uvBin) { throw 'uv not found; install uv or set SAU_UV_BIN' }
 
 $repoUrl = if ($env:SAU_REPO_URL) {
     $env:SAU_REPO_URL

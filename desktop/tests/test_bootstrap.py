@@ -1,7 +1,9 @@
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -46,8 +48,6 @@ def test_bootstrap_sh_cleans_stage_when_git_fetch_fails(tmp_path):
 
 
 def test_windows_bootstrap_rejects_invalid_revision(tmp_path):
-    import shutil
-
     pwsh = os.environ.get("SAU_TEST_PWSH") or shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is required for the Windows bootstrap fixture")
@@ -381,3 +381,143 @@ def test_approved_sh_migrates_legacy_pre_session_token_install_and_preserves_sta
     assert seen_requests[1][1]["revision"] == old_rev
     assert (state / "cli/cookies.db").read_text() == "preserved"
     assert (state / "session-token").is_file()
+
+
+def test_bootstrap_env_loads_state_file_for_the_child_and_process_env_wins(tmp_path):
+    env_file = tmp_path / "state/.env"
+    env_file.parent.mkdir()
+    env_file.write_text("SAU_TEST_FROM_FILE=file\nSAU_TEST_BOTH=file\n")
+    code = (
+        "import os\n"
+        "print(os.environ.get('SAU_TEST_FROM_FILE', ''))\n"
+        "print(os.environ.get('SAU_TEST_BOTH', ''))\n"
+        "print(os.environ.get('SAU_BOOTSTRAP_ENV_LOADED', ''))\n"
+        "raise SystemExit(7)\n"
+    )
+    env = {**os.environ, "SAU_TEST_BOTH": "process"}
+    env.pop("SAU_TEST_FROM_FILE", None)
+    env.pop("SAU_BOOTSTRAP_ENV_LOADED", None)
+    env.pop("PYTHON_DOTENV_DISABLED", None)
+    res = subprocess.run(
+        [sys.executable, "-I", str(DESKTOP / "bootstrap_env.py"), str(env_file),
+         sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 7, res.stderr
+    assert res.stdout.splitlines() == ["file", "process", "1"]
+
+
+def _preload_uv_stub(tmp_path, exit_code):
+    log = tmp_path / "uv-args"
+    uv = tmp_path / "fake-bin/uv"
+    uv.parent.mkdir()
+    uv.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" > {str(log)!r}\n"
+        f"exit {exit_code}\n"
+    )
+    uv.chmod(0o755)
+    return uv, log
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native bootstrap")
+def test_bootstrap_sh_preloads_state_env_before_installing(tmp_path):
+    root = tmp_path / "Install Root"
+    (root / "state").mkdir(parents=True)
+    (root / "state/.env").write_text("SAU_TEST_PRELOAD=1\n")
+    installer = tmp_path / "bootstrap.sh"
+    installer.write_bytes((DESKTOP / "bootstrap.sh").read_bytes())
+    uv, log = _preload_uv_stub(tmp_path, 42)
+    res = subprocess.run(
+        ["/bin/sh", str(installer), SHA, str(root)],
+        capture_output=True,
+        text=True,
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "SAU_UV_BIN": str(uv)},
+    )
+    assert res.returncode == 42, (res.stdout, res.stderr)
+    args = log.read_text().splitlines()
+    assert args[:3] == ["run", "--no-project", "--script"]
+    assert Path(args[3]).name == "bootstrap_env.py"
+    assert args[4] == str(root / "state/.env")
+    assert args[5:] == ["/bin/sh", str(installer), SHA, str(root)]
+    assert not (root / "program").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native bootstrap")
+def test_bootstrap_sh_skips_preload_without_state_env(tmp_path):
+    installer = tmp_path / "bootstrap.sh"
+    installer.write_bytes((DESKTOP / "bootstrap.sh").read_bytes())
+    uv, log = _preload_uv_stub(tmp_path, 42)
+    res = subprocess.run(
+        ["/bin/sh", str(installer), "bad", str(tmp_path / "Install Root")],
+        capture_output=True,
+        text=True,
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "SAU_UV_BIN": str(uv)},
+    )
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert not log.exists()
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="POSIX uv stub for the PowerShell fixture")
+def test_windows_bootstrap_preloads_state_env_before_installing(tmp_path):
+    pwsh = os.environ.get("SAU_TEST_PWSH") or shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is required for the Windows bootstrap fixture")
+    root = tmp_path / "User's chosen root"
+    (root / "state").mkdir(parents=True)
+    (root / "state/.env").write_text("SAU_TEST_PRELOAD=1\n")
+    uv, log = _preload_uv_stub(tmp_path, 42)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "LOCALAPPDATA": str(tmp_path / "Local App Data"),
+        "PROCESSOR_ARCHITECTURE": "AMD64",
+        "PROCESSOR_ARCHITEW6432": "",
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        "SAU_UV_BIN": str(uv),
+    }
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(DESKTOP / "bootstrap.ps1"),
+         "-Revision", SHA, "-InstallRoot", str(root)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 42, (res.stdout, res.stderr)
+    args = log.read_text().splitlines()
+    assert args[:3] == ["run", "--no-project", "--script"]
+    assert Path(args[3]).name == "bootstrap_env.py"
+    assert args[4] == str(root / "state/.env")
+    assert "-File" in args and str(DESKTOP / "bootstrap.ps1") in args
+    assert "-Revision" in args and SHA in args
+    assert not (root / "program").exists()
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="POSIX uv stub for the PowerShell fixture")
+def test_windows_bootstrap_skips_preload_without_state_env(tmp_path):
+    pwsh = os.environ.get("SAU_TEST_PWSH") or shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is required for the Windows bootstrap fixture")
+    root = tmp_path / "User's chosen root"
+    uv, log = _preload_uv_stub(tmp_path, 42)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "LOCALAPPDATA": str(tmp_path / "Local App Data"),
+        "PROCESSOR_ARCHITECTURE": "AMD64",
+        "PROCESSOR_ARCHITEW6432": "",
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        "SAU_UV_BIN": str(uv),
+    }
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(DESKTOP / "bootstrap.ps1"),
+         "-Revision", SHA, "-InstallRoot", str(root)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    if log.exists():
+        assert "bootstrap_env.py" not in log.read_text()

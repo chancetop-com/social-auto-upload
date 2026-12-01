@@ -8,7 +8,7 @@
 
 ## 安装与浏览器选择
 
-在项目根目录安装依赖：`uv pip install -e .`。保留用户现有 `conf.py`。
+在项目根目录安装依赖：`uv pip install -e .`。保留用户现有 `.env` 设置。
 
 默认使用系统 Google Chrome，由用户按 [Chrome 官方安装说明](https://support.google.com/chrome/answer/95346) 准备；项目不自动安装或更新 Chrome。显式 Chromium 使用项目版本配套的完整浏览器：
 

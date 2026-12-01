@@ -166,6 +166,8 @@ class Worker:
         if provider == "local-chrome" and (marker := local_close_marker.get()):
             env["SAU_WINDOW_CLOSED_FILE"] = str(marker)
         env["PYTHONIOENCODING"] = "utf-8"
+        # The paired CLI must not reload credentials filtered out above.
+        env["PYTHON_DOTENV_DISABLED"] = "1"
         for key in ("MLX_API_TOKEN",
                     "ADSPOWER_API_KEY", "BITBROWSER_API_KEY", "ADSPOWER_API_BASE", "BITBROWSER_API_BASE"):
             env.pop(key, None)

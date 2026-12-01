@@ -22,8 +22,8 @@ TikTok 支持本地与两种托管子模式，使用同一个 `sau tiktok` CLI�
 
 **本地模式**
 - 默认系统 Chrome，由用户从 [Google Chrome 官网](https://www.google.com/chrome/) 安装；显式 `--local-browser chromium` 使用项目固定 Patchright 的完整浏览器，安装命令 `uv run patchright install --no-shell chromium`。只需准备选定来源，启动失败不自动切换。
-- `conf.py` 的非空 `LOCAL_CHROME_PATH` 优先；否则显式 --local-browser > LOCAL_BROWSER > chrome。自定义产品不能可靠识别时退出 1，不能靠改文件名强行指定种类。
-- 显式 --headed/--headless > LOCAL_CHROME_HEADLESS > False；升级保留用户已有 True，只有首次配置才复制示例。托管同样采用此 headless 优先级，并完全忽略本地来源。
+- `.env` 中的非空 `LOCAL_CHROME_PATH` 优先；否则显式 --local-browser > LOCAL_BROWSER > chrome。自定义产品不能可靠识别时退出 1，不能靠改文件名强行指定种类。
+- 显式 --headed/--headless > LOCAL_CHROME_HEADLESS > False；升级保留用户已有 true，只有首次配置才复制 `.env.example`。托管同样采用此 headless 优先级，并完全忽略本地来源。
 - Profile 按平台、原始别名、浏览器种类隔离；同种类修改路径/版本/有头模式继续复用。别名允许换登录账号，另一个浏览器种类须单独登录。
 - 窗口、UA、语言均沿用当前浏览器；现有选择器仍需要支持的页面布局。
 - 首次使用在交互终端运行 `sau tiktok login --account <name> --headed`：人工完成登录后回到终端按 Enter，取得正向登录证据；随后同一来源运行 check。只有 login 引导登录，业务失效会停止。

@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 from loguru import logger
 
-from conf import BASE_DIR
+from sau_config import BASE_DIR
 
 #: 默认只输出到控制台；需要落盘文件时设置 ``SAU_LOG_TO_FILES=1``。
 _LOG_TO_FILES = os.environ.get("SAU_LOG_TO_FILES", "").strip().lower() in {

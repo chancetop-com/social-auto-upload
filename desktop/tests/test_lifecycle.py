@@ -116,8 +116,9 @@ def installation(tmp_path):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         url = "http://127.0.0.1:" + str(http.server_port)
-        (root / "state/settings.json").write_text(json.dumps({"SAU_GATEWAY_URL": url, **CREDENTIALS,
-                     "BITBROWSER_API_KEY": "test", "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser"}))
+        config = {"SAU_GATEWAY_URL": url, **CREDENTIALS, "BITBROWSER_API_KEY": "test",
+                  "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser"}
+        (root / "state/.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
         def control(*args, wait=True):
             p = subprocess.Popen([py, "-IB", "-m", "sau_worker.desktop", *args], env=env, cwd=root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -263,7 +264,7 @@ def test_uninstall_waits_for_report_then_removes_owned_program_only(installation
     assert uninstall.wait(6) == 0
     assert not launcher.exists() and not (root / "program").exists()
     assert not (root.parent / "home/registered").exists()
-    assert (root / "state/settings.json").is_file() and (root / "finish").exists()
+    assert (root / "state/.env").is_file() and (root / "finish").exists()
 
 
 def test_stop_withdraws_slots_while_existing_long_poll_is_still_open(installation):
@@ -309,7 +310,7 @@ def test_second_install_root_cannot_claim_in_same_login_session(installation):
     other = root.parent / "Other install"
     venv.EnvBuilder(symlinks=True).create(other / "program/runtime")
     (other / "state").mkdir()
-    (other / "state/settings.json").write_bytes((root / "state/settings.json").read_bytes())
+    (other / "state/.env").write_bytes((root / "state/.env").read_bytes())
     (other / "program/release.json").write_bytes((root / "program/release.json").read_bytes())
     old_site = next((root / "program/runtime/lib").glob("python*/site-packages"))
     new_site = next((other / "program/runtime/lib").glob("python*/site-packages"))

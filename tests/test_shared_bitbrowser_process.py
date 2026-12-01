@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -48,18 +47,7 @@ def _target_page(profile, marker):
 
 
 def _config_with_headless(root, headless):
-    """Put one ``conf.py`` ahead of the installed copy for child processes."""
-    overlay = root / ("conf-headless" if headless else "conf-headed")
-    overlay.mkdir()
-    source = (Path(__file__).resolve().parents[1] / "conf.example.py").read_text(
-        encoding="utf-8"
-    )
-    source = source.replace(
-        "LOCAL_CHROME_HEADLESS = False",
-        f"LOCAL_CHROME_HEADLESS = {headless!r}",
-    )
-    (overlay / "conf.py").write_text(source, encoding="utf-8")
-    return {"PYTHONPATH": str(overlay)}
+    return {"SAU_HOME": str(root), "LOCAL_CHROME_HEADLESS": str(headless)}
 
 
 class BitBrowserProfile(OfflineProfile):

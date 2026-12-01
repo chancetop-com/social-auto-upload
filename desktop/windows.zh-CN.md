@@ -53,7 +53,7 @@ $Ctl = Join-Path $InstallRoot 'cli-service.cmd'
 
 空闲 worker 崩溃第一次立即重启，连续故障依次退避 10、20、40、80、160 秒，之后每次 300 秒。稳定运行满 10 分钟后重置。忙时崩溃仍在执行的可识别 CLI 继续占用一个名额。新 worker 创建新会话，既不重跑旧发布，也不重发旧回执。云端未确认时，请先到目标平台核对账号和内容。浏览器或网络暂时不可用时，worker 保持运行，恢复后重新上报。
 
-根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\settings.json` 存放该用户的私有设置，`state\cli` 存放工作资料。相同提交可重复安装。跨版本升级由发布负责人分批安排，排空后切换安装目录，执行不发布自检并等待 Gateway 确认。非迁移安装会拒绝在已占用的目录覆盖其他提交；从旧 ZIP 版本升级时使用 `-Migrate`。单独安装的 CLI 使用自己的路径。
+根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\.env` 存放该用户的私有设置（旧版 `state\settings.json` 首次启动时自动迁移，旧文件保留），`state\cli` 存放工作资料。相同提交可重复安装。跨版本升级由发布负责人分批安排，排空后切换安装目录，执行不发布自检并等待 Gateway 确认。非迁移安装会拒绝在已占用的目录覆盖其他提交；从旧 ZIP 版本升级时使用 `-Migrate`。单独安装的 CLI 使用自己的路径。
 
 ### 从 Gateway 安装、升级和处理断电
 

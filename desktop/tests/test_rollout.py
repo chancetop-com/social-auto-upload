@@ -768,7 +768,9 @@ def test_install_migration_drains_and_replaces_existing_release_preserving_state
     assert (state / "machine-id").read_text().strip() == "11111111-1111-4111-8111-111111111111"
     assert (state / "session-token").read_text().strip() == "22222222-2222-4222-8222-222222222222"
     assert (state / "cli/profile.txt").read_text() == "keep-me"
-    assert json.loads((state / "settings.json").read_text())["BITBROWSER_API_KEY"] == "kept-bit-key"
+    from dotenv import dotenv_values
+    assert dotenv_values(state / ".env")["BITBROWSER_API_KEY"] == "kept-bit-key"
+    assert not (state / "settings.json").exists()
     assert not (root / ".versions").exists()
     assert not (state / "upgrade.json").exists()
 

@@ -146,6 +146,12 @@ for arg in "$@"; do
     esac
 done
 export SAU_BOOTSTRAP_MIGRATE
+if [ "$mode" = approved ]; then env_root=$arg1; else env_root=$arg2; fi
+env_file="${env_root:-$HOME/Library/Application Support/social-auto-upload}/state/.env"
+if [ -f "$env_file" ] && [ "${SAU_BOOTSTRAP_ENV_LOADED:-}" != 1 ]; then
+    exec "$(find_uv)" run --no-project --script "$(dirname "$0")/bootstrap_env.py" \
+        "$env_file" /bin/sh "$0" "$@"
+fi
 if [ "$mode" = approved ] || [ "$count" = 0 ]; then
     [ "$count" -le 1 ] || exit 2
     if [ "$count" = 1 ]; then set -- "$arg1"; else set --; fi

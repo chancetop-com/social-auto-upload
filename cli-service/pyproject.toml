@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "social-media-worker"
 dynamic = ["version"]
 requires-python = ">=3.10,<3.13"
-dependencies = ["httpx>=0.27,<1"]
+dependencies = ["httpx>=0.27,<1", "python-dotenv>=1.2.4,<2"]
 
 [project.scripts]
-cli-service = "sau_worker.__main__:main"
-social-media-worker = "sau_worker.__main__:main"
+cli-service = "sau_worker.__main__:standalone_main"
+social-media-worker = "sau_worker.__main__:standalone_main"
 
 [tool.setuptools.dynamic]
 version = {attr = "sau_worker.__version__"}

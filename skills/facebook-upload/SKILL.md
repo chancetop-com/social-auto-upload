@@ -12,11 +12,11 @@ summary: 管理 Facebook 个人主页登录、视频图文发布和作品核验�
 
 Facebook 个人主页发布已预下载的视频或图片时，在上传命令中添加 `--task-id <原任务ID> --prepared-media-only`，并沿用原素材 URL。
 
-本 Skill 需要已安装的 `sau` CLI；独立安装 Skill 不会安装 Python 项目。若 `sau --help` 不可用，在项目根目录使用 Python 3.10–3.12 创建环境：`uv venv --python 3.11`，激活后 `uv pip install -e .`。首次没有 conf.py 时从 conf.example.py 复制，已有配置保留。
+本 Skill 需要已安装的 `sau` CLI；独立安装 Skill 不会安装 Python 项目。若 `sau --help` 不可用，在项目根目录使用 Python 3.10–3.12 创建环境：`uv venv --python 3.11`，激活后 `uv pip install -e .`。首次没有 `.env` 时从 `.env.example` 复制，已有 `.env` 保留。
 
-本地默认使用系统 Chrome、有头。Chrome 由用户正常安装；显式 Chromium 先在同一项目环境运行 `uv run patchright install --no-shell chromium`，再给动作传 `--local-browser chromium`。自定义可执行文件配置 `LOCAL_CHROME_PATH`，实际产品种类决定 Profile；路径优先于 `--local-browser`/`LOCAL_BROWSER`，无路径时显式选择 > `LOCAL_BROWSER` > chrome。只要求选定来源，失败不切换浏览器或模式。有头运行需可用桌面/显示服务；无头环境显式传 `--headless`。保留项目固定 Patchright，安装与运行使用相同 `PLAYWRIGHT_BROWSERS_PATH`（如设置）。
+本地默认使用系统 Chrome、有头。Chrome 由用户正常安装；显式 Chromium 先在同一项目环境运行 `uv run patchright install --no-shell chromium`，再给动作传 `--local-browser chromium`。自定义可执行文件在 `.env` 配置 `LOCAL_CHROME_PATH`，实际产品种类决定 Profile；路径优先于 `--local-browser`/`LOCAL_BROWSER`，无路径时显式选择 > `LOCAL_BROWSER` > chrome。只要求选定来源，失败不切换浏览器或模式。有头运行需可用桌面/显示服务；无头环境显式传 `--headless`。保留项目固定 Patchright，安装与运行使用相同 `PLAYWRIGHT_BROWSERS_PATH`（如设置）。
 
-所有本地动作与直接调用采用显式 `--headed`/`--headless` 或布尔值 > `LOCAL_CHROME_HEADLESS` > False，已有 True 不覆盖。浏览器自然窗口、不固定 viewport、不修改界面语言。只有 login 引导登录；登录正常关闭后，用同一来源和别名 check。缺少 Profile/明确未登录/验证码退出 10；网络、权限、页面结构及启动故障退出 1，不能当作需要反复登录。浏览器来源或参数错误退出 2。
+所有本地动作与直接调用采用显式 `--headed`/`--headless` 或布尔值 > `.env` 的 `LOCAL_CHROME_HEADLESS` > False，已有 true 不覆盖。浏览器自然窗口、不固定 viewport、不修改界面语言。只有 login 引导登录；登录正常关闭后，用同一来源和别名 check。缺少 Profile/明确未登录/验证码退出 10；网络、权限、页面结构及启动故障退出 1，不能当作需要反复登录。浏览器来源或参数错误退出 2。
 
 需要重建时运行 `sau facebook reset-profile --account creator --browser-kind chrome`（或 chromium）。它无需安装 binary，只删除指定平台/别名/种类，拒绝占用或归属不明资料。重建后先 login；不要因此重发旧任务。
 

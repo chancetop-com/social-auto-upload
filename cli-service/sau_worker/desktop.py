@@ -11,6 +11,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from dotenv import dotenv_values, load_dotenv, set_key
+
 from . import __version__
 from .state import atomic_write, lock, read, write
 from .host import write_host
@@ -30,17 +32,40 @@ CONFIG_KEYS = {
     "ADSPOWER_API_BASE", "ADSPOWER_API_KEY",
     "SAU_REPO_URL", "SAU_GIT_SSH_KEY", "SAU_GITHUB_TOKEN", "SAU_PIP_INDEX_URL",
     "SAU_UV_BIN", "SAU_PYTHON_VERSION",
+    "LOCAL_BROWSER", "LOCAL_CHROME_PATH", "LOCAL_CHROME_HEADLESS", "YT_PROXY",
 }
 
 
-def settings(state, env):
-    path = state / "settings.json"
-    saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    return {key: env[key] if key in env else saved[key] for key in CONFIG_KEYS if key in env or key in saved}
+def update_env_file(path, changes):
+    """Preserve operator comments and unrelated keys; publish all changes together."""
+    with TemporaryDirectory(dir=path.parent) as work:
+        staged = Path(work) / ".env"
+        if path.exists():
+            staged.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        for key, value in sorted(changes.items()):
+            set_key(staged, key, value)
+        atomic_write(path, staged.read_text(encoding="utf-8") if changes else "")
+
+
+def desktop_env_file(state):
+    path = state / ".env"
+    legacy = state / "settings.json"
+    if not path.exists() and legacy.is_file():
+        # An existing .env is authoritative. Keep the old file intact for rollback.
+        with lock(state / "config-migration.lock") as acquired:
+            if not acquired:
+                raise ValueError("Desktop configuration migration in progress; retry")
+            if not path.exists():
+                values = read(legacy)
+                update_env_file(path, {key: values[key] for key in CONFIG_KEYS if key in values})
+    return path
 
 
 def configure(state, env, prompt=getpass):
-    values = settings(state, env)
+    path = desktop_env_file(state)
+    saved = dotenv_values(path, encoding="utf-8-sig", interpolate=False)
+    values = {key: value for key, value in (saved | dict(env)).items()
+              if key in CONFIG_KEYS and value is not None}
     paired = Settings.from_env(values)
     if "SAU_PROVIDERS" not in values:
         if paired.providers or paired.dev_aliases:
@@ -62,12 +87,14 @@ def configure(state, env, prompt=getpass):
     bootstrap_token = (env.get("SAU_BOOTSTRAP_SESSION_TOKEN") or "").strip()
     if bootstrap_token and not (state / "session-token").exists():
         atomic_write(state / "session-token", bootstrap_token)
-    atomic_write(state / "settings.json", json.dumps(values))
+    changes = {key: value for key, value in values.items() if saved.get(key) != value}
+    if changes:
+        update_env_file(path, changes)
     return values
 
 
 def apply_settings(root):
-    os.environ.update(settings(root / "state", os.environ))
+    load_dotenv(desktop_env_file(root / "state"), encoding="utf-8-sig", interpolate=False)
     os.environ.pop("SAU_CLI_PATH", None)
     os.environ.update(SAU_CLI_PYTHON=str(interpreter(root)), SAU_INSTALL_ROOT=str(root),
                       SAU_HOME=str(root / "state/cli"))

@@ -33,12 +33,7 @@ from utils.humanize import (
 )
 from utils.log import youtube_logger
 
-try:
-    # 国内直连 youtube.com 会超时，且 patchright 启的 chromium 不吃系统代理。
-    # 在 conf.py 设 YT_PROXY = "http://127.0.0.1:7890"（本地代理端口）即可；不设则不走代理。
-    from conf import YT_PROXY
-except Exception:
-    YT_PROXY = None
+from sau_config import YT_PROXY
 
 STUDIO_URL = "https://studio.youtube.com"
 UPLOAD_URL = "https://www.youtube.com/upload"
