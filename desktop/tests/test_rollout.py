@@ -647,6 +647,55 @@ def test_uv_hash_mismatch_is_a_release_defect_not_a_transient_retry(tmp_path, mo
     assert "Hash mismatch" in (root / "state/release-defect.log").read_text(encoding="utf-8")
 
 
+def test_uv_offline_cache_miss_is_transient_but_an_online_solver_failure_is_a_defect(tmp_path, monkeypatch):
+    from sau_worker.rollout import ReleaseDefect, StageError, build_runtime
+
+    offline_stderr = (
+        "  × No solution found when resolving dependencies for split (python_full_version >= '3.11')\n"
+        "  ╰─▶ Because there is no version of idna==3.11 and your project depends on idna==3.11,\n"
+        "      we can conclude that your project's requirements are unsatisfiable.\n"
+        "      The network was disabled; idna==3.11 was not found in the cache.\n"
+    )
+    solver_only_stderr = (
+        "  × No solution found when resolving dependencies for split (python_full_version >= '3.11')\n"
+        "  ╰─▶ Because there is no version of idna==3.11 and your project depends on idna==3.11,\n"
+        "      we can conclude that your project's requirements are unsatisfiable.\n"
+    )
+
+    def build(root, stderr):
+        (root / "state").mkdir(parents=True)
+        image = root / ".versions/staging/image"
+        image.mkdir(parents=True)
+
+        def fake_fetch(_root, _rev, dest, *, env=None):
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "desktop").mkdir()
+            (dest / "cli-service").mkdir()
+            (dest / "desktop/requirements.lock").write_text("idna==3.11\n")
+            (dest / "pyproject.toml").write_text("[project]\nname='social-auto-upload'\n")
+            (dest / "cli-service/pyproject.toml").write_text("[project]\nname='social-media-worker'\n")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "venv":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+
+        monkeypatch.setattr("sau_worker.rollout.fetch_source", fake_fetch)
+        monkeypatch.setattr("sau_worker.rollout._uv_bin", lambda env=None: "/usr/bin/uv")
+        monkeypatch.setattr("sau_worker.rollout.subprocess.run", fake_run)
+        build_runtime(root, "a" * 40, "macos-arm64", image, env={})
+
+    (tmp_path / "offline").mkdir()
+    with pytest.raises(StageError):
+        build(tmp_path / "offline", offline_stderr)
+
+    (tmp_path / "solver").mkdir()
+    with pytest.raises(ReleaseDefect) as exc:
+        build(tmp_path / "solver", solver_only_stderr)
+    assert "Locked dependency install failed" in str(exc.value)
+    assert "unsatisfiable" in (tmp_path / "solver/state/release-defect.log").read_text(encoding="utf-8")
+
+
 def test_install_migration_drains_and_replaces_existing_release_preserving_state(tmp_path, monkeypatch):
     from sau_worker import __version__
     from sau_worker.desktop import install
@@ -750,6 +799,61 @@ def test_install_recovers_program_moved_aside_by_an_interrupted_switch(tmp_path,
     assert (root / "program/runtime" / interp_name).read_text() == "new-python"
     assert not (root / ".install-backup").exists()
     assert not list(root.glob(".install-*/previous-program"))
+
+
+def test_install_writes_host_and_launcher_before_an_undelayed_backup_cleanup(tmp_path, monkeypatch, capsys):
+    import shutil
+    from pathlib import Path
+
+    from sau_worker import __version__
+    from sau_worker.desktop import install
+
+    root = tmp_path / "Cleanup Root"
+    program = root / "program"
+    state = root / "state"
+    old_rev = "1" * 40
+    new_rev = "2" * 40
+    target = "windows-x86_64" if os.name == "nt" else ("macos-arm64" if os.uname().machine == "arm64" else "macos-x86_64")
+    interp_name = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    (program / "runtime" / interp_name).parent.mkdir(parents=True)
+    (program / "runtime" / interp_name).write_text("old-python")
+    (program / "release.json").write_text(json.dumps({"schema": 1, "revision": old_rev, "target": target, "version": __version__}))
+    (program / "release.revision").write_text(old_rev)
+    state.mkdir()
+    (state / "machine-id").write_text("11111111-1111-4111-8111-111111111111")
+    (state / "session-token").write_text("22222222-2222-4222-8222-222222222222")
+
+    staged_image = tmp_path / "stage/image"
+    staged_py = staged_image / "runtime" / interp_name
+    staged_py.parent.mkdir(parents=True)
+    staged_py.write_text("new-python")
+    (staged_image / "release.json").write_text(
+        json.dumps({"schema": 1, "revision": new_rev, "target": target, "version": __version__})
+    )
+
+    real_rmtree = shutil.rmtree
+
+    def rmtree_with_held_backup(path, *args, **kwargs):
+        if Path(path).name == ".install-backup":
+            raise PermissionError("held by antivirus")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
+    monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
+    monkeypatch.setattr("sau_worker.desktop.shutil.rmtree", rmtree_with_held_backup)
+    monkeypatch.setattr("sau_worker.desktop.drain", lambda r, force=False: None)
+    monkeypatch.setattr("sau_worker.desktop.subprocess.call", lambda cmd, cwd=None: 0)
+    monkeypatch.setenv("SAU_BOOTSTRAP_MIGRATE", "1")
+    for key, value in {**CREDENTIALS, "BITBROWSER_API_KEY": "kept-bit-key"}.items():
+        monkeypatch.setenv(key, value)
+
+    assert install(root, new_rev, target) == 0
+    assert (program / "release.revision").read_text() == new_rev
+    assert (program / "runtime" / interp_name).read_text() == "new-python"
+    assert (root / "cli-service").is_file()
+    assert "program" in (root / "cli-service").read_text()
+    assert (root / ".install-backup/runtime" / interp_name).read_text() == "old-python"
+    assert "could not be removed yet" in capsys.readouterr().err
 
 
 def test_install_converts_a_31c0f1b_zip_layout_and_requires_migrate(tmp_path, monkeypatch):

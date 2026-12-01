@@ -8,11 +8,27 @@ mkdir -p -- "$root/state"
 chmod 700 "$root/state"
 root=$(cd -- "$root" && pwd -P)
 migrating=${SAU_BOOTSTRAP_MIGRATE:-0}
+
+# True while no installer holds state/install.lock. desktop.py keeps that lock
+# across the program switch, so a free lock means .install-backup is either
+# absent or left behind by a killed installer, never mid-switch.
+installer_idle() {
+    lock_file=$root/state/install.lock
+    [ -f "$lock_file" ] || return 0
+    /usr/bin/perl -MFcntl=:flock -e '
+        open my $fh, "+<", $ARGV[0] or exit 1;
+        exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);' "$lock_file"
+}
+
 # A killed switch can leave program/ moved aside. Restore it before validating
 # the existing installation so a retry can finish the migration.
-if [ ! -d "$root/program" ]; then
+if [ ! -d "$root/program" ] && [ -f "$root/cli-service" ]; then
+    if ! installer_idle; then
+        echo "Another installer is active; retry after it finishes" >&2
+        exit 1
+    fi
     for candidate in "$root/.install-backup" "$root"/.install-*/previous-program; do
-        if [ -d "$candidate" ] && [ -f "$candidate/release.json" ]; then
+        if [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -f "$candidate/release.json" ]; then
             mv -- "$candidate" "$root/program"
             break
         fi

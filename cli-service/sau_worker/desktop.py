@@ -138,15 +138,30 @@ def installed_revision(program):
 
 
 def recover_interrupted_install(root, program, launcher):
-    """Restore a program moved aside by a killed switch, then let the install retry."""
+    """Restore a program moved aside by a killed switch, then let the install retry.
+
+    Callers must hold state/install.lock: while an installer is live the backup
+    is mid-switch and must not be moved back.
+    """
     if program.exists() or not launcher.exists():
         return
     backups = [root / ".install-backup", *sorted(root.glob(".install-*/previous-program"))]
     for backup in backups:
-        if backup.is_dir() and (backup / "release.json").is_file():
+        if backup.is_dir() and not backup.is_symlink() and (backup / "release.json").is_file():
             backup.rename(program)
             return
     raise ValueError("Install root already contains another cli-service")
+
+
+def remove_backup(backup):
+    """Best-effort removal of the superseded program; a live child may hold it."""
+    try:
+        shutil.rmtree(backup)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def install(root, revision, target):
@@ -161,7 +176,6 @@ def install(root, revision, target):
         raise ValueError("Release revision, target or paired CLI version mismatch")
     launcher = root / ("cli-service.cmd" if os.name == "nt" else "cli-service")
     program = root / "program"
-    recover_interrupted_install(root, program, launcher)
     if any(p.is_symlink() for p in (program, root / "state", launcher)):
         raise ValueError("Install paths must be local directories and files")
     state = private_state(root)
@@ -171,13 +185,20 @@ def install(root, revision, target):
             raise ValueError("Another desktop maintenance operation is active")
         if not acquired:
             raise ValueError("Another installer is active")
+        # Only the lock holder may be mid-switch, so restore a killed switch's
+        # backup here rather than before the locks.
+        recover_interrupted_install(root, program, launcher)
+        if any(p.is_symlink() for p in (program, root / "state", launcher)):
+            raise ValueError("Install paths must be local directories and files")
         if (state / "uninstalled").exists() and program.exists():
             raise ValueError("Uninstall is still pending; finish cli-service uninstall before reinstalling")
         marker = program / "release.revision"
         legacy_marker = program / "package.sha256"
         backup = root / ".install-backup"
         if program.exists() and backup.exists():
-            shutil.rmtree(backup)
+            # A previous switch could not clean up (a live child or antivirus
+            # held the old runtime); retry here, before deciding to switch.
+            remove_backup(backup)
         assignment_path = os.environ.get("SAU_BOOTSTRAP_ASSIGNMENT")
         batch = assignment_for(read(Path(assignment_path)), target) if assignment_path else None
         if batch and batch["revision"] != revision:
@@ -216,6 +237,10 @@ def install(root, revision, target):
                 shutil.copytree(image, installing, symlinks=True)
                 (installing / "release.revision").write_text(revision, encoding="ascii")
                 if needs_replace and program.exists():
+                    if backup.exists():
+                        raise ValueError(
+                            "A previous program backup is still in use; close programs using it and retry"
+                        )
                     program.rename(backup)
                 try:
                     installing.rename(program)
@@ -223,10 +248,13 @@ def install(root, revision, target):
                     if not program.exists() and backup.exists():
                         backup.rename(program)
                     raise
-                if backup.exists():
-                    shutil.rmtree(backup)
         write_host(root, windows=os.name == "nt")
         atomic_write(launcher, launcher_script(windows=os.name == "nt"), executable=True)
+        if backup.exists():
+            # The new program, host and launcher are already in place; a delayed
+            # cleanup must not leave the host pointing at the old runtime.
+            if not remove_backup(backup):
+                print(f"Previous program backup could not be removed yet: {backup}", file=sys.stderr, flush=True)
         (state / "uninstalled").unlink(missing_ok=True)
     # Always start through the installed copy; the bootstrap stage is disposable.
     return subprocess.call([interpreter(root), "-IB", "-m", "sau_worker.desktop", "start"], cwd=root)

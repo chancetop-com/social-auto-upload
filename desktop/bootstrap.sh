@@ -26,12 +26,26 @@ find_uv() {
 }
 
 # uv nests integrity errors under a generic "Failed to download" header. Report
-# an explicit lock/source defect as 65 so the approved bootstrap pauses the release.
+# a deterministic lock/source defect as 65 so the approved bootstrap pauses the
+# release. A solver failure only counts as a defect when no transient marker
+# shows the index was unreachable, the cache was cold or the network disabled.
+uv_lock_defect='hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse'
+uv_source_defect='failed to parse|pyproject\.toml|build backend returned an error|syntaxerror|importerror|modulenotfounderror|attributeerror|does not appear to be a python project|invalid metadata'
+uv_solver_defect='no solution found|no wheels with a matching|no matching distribution|unsatisfiable'
+uv_transient='failed to fetch|failed to download|error sending request|request failed|client error|timed out|timeout|temporary failure|name or service not known|nodename nor servname|network is unreachable|network was disabled|connection refused|connection reset|broken pipe|could not connect|proxy|ssl|tls|certificate|no cached|not found in the cache|offline|failed to resolve requirements from `build-system\.requires`|failed to resolve requirements from build-system\.requires|failed to install build dependencies|http status 429|http status 500|http status 502|http status 503|http status 504|502 bad gateway|503 service unavailable|504 gateway timeout'
+
 uv_install() {
+    kind=$1
+    shift
     err=$stage/uv.err
     if "$@" 2>"$err"; then cat "$err" >&2; return 0; fi
     cat "$err" >&2
-    if grep -Eiq 'hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse|no solution found|no wheels with a matching|no matching distribution|unsatisfiable|pyproject\.toml|build backend returned an error' "$err"; then
+    if [ "$kind" = source ]; then
+        if grep -Eiq "$uv_source_defect" "$err"; then exit 65; fi
+    elif grep -Eiq "$uv_lock_defect" "$err"; then
+        exit 65
+    fi
+    if [ "$kind" = lock ] && ! grep -Eiq "$uv_transient" "$err" && grep -Eiq "$uv_solver_defect" "$err"; then
         exit 65
     fi
     exit 1
@@ -91,11 +105,11 @@ install_pinned() (
     "$uv_bin" venv --no-config --python "${SAU_PYTHON_VERSION:-3.11}" "$stage/image/runtime"
     py="$stage/image/runtime/bin/python"
     if [ -n "${SAU_PIP_INDEX_URL:-}" ]; then
-        uv_install "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes --default-index "$SAU_PIP_INDEX_URL" -r "$stage/source/desktop/requirements.lock"
-        uv_install "$uv_bin" pip install --no-config --python "$py" --no-deps --default-index "$SAU_PIP_INDEX_URL" "$stage/source" "$stage/source/cli-service"
+        uv_install lock "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes --default-index "$SAU_PIP_INDEX_URL" -r "$stage/source/desktop/requirements.lock"
+        uv_install source "$uv_bin" pip install --no-config --python "$py" --no-deps --default-index "$SAU_PIP_INDEX_URL" "$stage/source" "$stage/source/cli-service"
     else
-        uv_install "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes -r "$stage/source/desktop/requirements.lock"
-        uv_install "$uv_bin" pip install --no-config --python "$py" --no-deps "$stage/source" "$stage/source/cli-service"
+        uv_install lock "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes -r "$stage/source/desktop/requirements.lock"
+        uv_install source "$uv_bin" pip install --no-config --python "$py" --no-deps "$stage/source" "$stage/source/cli-service"
     fi
     "$py" -IB - "$stage/image/release.json" "$revision" "$target" <<'PY'
 import json, sys

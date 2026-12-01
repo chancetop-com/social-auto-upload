@@ -7,11 +7,46 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-function Assert-UvInstall([int]$Code, [string]$ErrPath, [string]$Fallback) {
+# Windows PowerShell 5.1 turns redirected native stderr into terminating
+# NativeCommandError records while $ErrorActionPreference is Stop. External
+# commands whose stderr is expected (progress output, probe failures, a missing
+# Git object) must run under Continue; $LASTEXITCODE stays authoritative.
+function Invoke-External {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$StandardErrorPath = '',
+        [switch]$DiscardStandardError
+    )
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($StandardErrorPath) {
+            & $FilePath @ArgumentList 2> $StandardErrorPath
+        } elseif ($DiscardStandardError) {
+            & $FilePath @ArgumentList 2> $null
+        } else {
+            & $FilePath @ArgumentList
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+$uvLockDefect = 'hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse'
+$uvSourceDefect = 'failed to parse|pyproject\.toml|build backend returned an error|syntaxerror|importerror|modulenotfounderror|attributeerror|does not appear to be a python project|invalid metadata'
+$uvSolverDefect = 'no solution found|no wheels with a matching|no matching distribution|unsatisfiable'
+$uvTransient = 'failed to fetch|failed to download|error sending request|request failed|client error|timed out|timeout|temporary failure|name or service not known|nodename nor servname|network is unreachable|network was disabled|connection refused|connection reset|broken pipe|could not connect|proxy|ssl|tls|certificate|no cached|not found in the cache|offline|failed to resolve requirements from `build-system.requires`|failed to resolve requirements from build-system.requires|failed to install build dependencies|http status 429|http status 500|http status 502|http status 503|http status 504|502 bad gateway|503 service unavailable|504 gateway timeout'
+
+function Assert-UvInstall([int]$Code, [string]$ErrPath, [string]$Kind, [string]$Fallback) {
     $detail = if (Test-Path -LiteralPath $ErrPath -PathType Leaf) { Get-Content -LiteralPath $ErrPath -Raw } else { '' }
     if ($detail) { [Console]::Error.Write($detail) }
     if ($Code -eq 0) { return }
-    if ($detail -match '(?i)hash mismatch|hashes are required|missing a hash|does not match the hashes|does not match the expected hash|invalid requirement|failed to parse|no solution found|no wheels with a matching|no matching distribution|unsatisfiable|pyproject\.toml|build backend returned an error') {
+    $defect = if ($Kind -eq 'source') { $uvSourceDefect } else { $uvLockDefect }
+    if ($detail -match "(?i)$defect") {
+        throw 'Verified native release failed the paired worker/CLI check'
+    }
+    if ($Kind -eq 'lock' -and $detail -notmatch "(?i)$uvTransient" -and $detail -match "(?i)$uvSolverDefect") {
         throw 'Verified native release failed the paired worker/CLI check'
     }
     throw $Fallback
@@ -79,21 +114,21 @@ try {
         $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $b64"
     }
     if (!(Test-Path -LiteralPath (Join-Path $cache 'HEAD'))) {
-        & git init --bare $cache | Out-Null
+        $null = Invoke-External git @('init', '--bare', $cache) -DiscardStandardError
         if ($LASTEXITCODE -ne 0) { throw 'git init --bare failed' }
     }
-    & git --git-dir $cache cat-file -e "$Revision^{commit}" 2>$null
+    $null = Invoke-External git @('--git-dir', $cache, 'cat-file', '-e', "$Revision^{commit}") -DiscardStandardError
     if ($LASTEXITCODE -ne 0) {
-        & git --git-dir $cache fetch --depth=1 $repoUrl $Revision 2>$null
+        $null = Invoke-External git @('--git-dir', $cache, 'fetch', '--depth=1', $repoUrl, $Revision) -DiscardStandardError
         if ($LASTEXITCODE -ne 0) {
-            & git --git-dir $cache fetch $repoUrl '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+            Invoke-External git @('--git-dir', $cache, 'fetch', $repoUrl, '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*')
             if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed for release revision' }
         }
-        & git --git-dir $cache cat-file -e "$Revision^{commit}"
+        Invoke-External git @('--git-dir', $cache, 'cat-file', '-e', "$Revision^{commit}")
         if ($LASTEXITCODE -ne 0) { throw 'Release commit not found in repository' }
     }
     $zip = Join-Path $stage 'source.zip'
-    & git --git-dir $cache archive --format=zip --output $zip $Revision
+    Invoke-External git @('--git-dir', $cache, 'archive', '--format=zip', '--output', $zip, $Revision)
     if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $source)
@@ -104,30 +139,31 @@ try {
     }
     $pyVer = if ($env:SAU_PYTHON_VERSION) { $env:SAU_PYTHON_VERSION } else { '3.11' }
     $runtime = Join-Path $image 'runtime'
-    & $uvBin venv --no-config --python $pyVer $runtime
+    Invoke-External $uvBin @('venv', '--no-config', '--python', $pyVer, $runtime)
     if ($LASTEXITCODE -ne 0) { throw 'uv venv failed' }
     $py = Join-Path $runtime 'Scripts/python.exe'
     $pipArgs = @('pip', 'install', '--no-config', '--python', $py, '--only-binary', ':all:', '--require-hashes', '-r', $lock)
     if ($env:SAU_PIP_INDEX_URL) { $pipArgs += @('--default-index', $env:SAU_PIP_INDEX_URL) }
     $uvErr = Join-Path $stage 'uv.err'
-    & $uvBin @pipArgs 2>$uvErr
-    Assert-UvInstall $LASTEXITCODE $uvErr 'uv pip install dependencies failed'
+    Invoke-External $uvBin $pipArgs $uvErr
+    Assert-UvInstall $LASTEXITCODE $uvErr 'lock' 'uv pip install dependencies failed'
     $localArgs = @('pip', 'install', '--no-config', '--python', $py, '--no-deps')
     if ($env:SAU_PIP_INDEX_URL) { $localArgs += @('--default-index', $env:SAU_PIP_INDEX_URL) }
     $localArgs += @($source, (Join-Path $source 'cli-service'))
-    & $uvBin @localArgs 2>$uvErr
-    Assert-UvInstall $LASTEXITCODE $uvErr 'uv pip install local packages failed'
-    $ver = (& $py -IB -c 'import sau_worker; print(sau_worker.__version__)').Trim()
+    Invoke-External $uvBin $localArgs $uvErr
+    Assert-UvInstall $LASTEXITCODE $uvErr 'source' 'uv pip install local packages failed'
+    $ver = [string](Invoke-External $py @('-IB', '-c', 'import sau_worker; print(sau_worker.__version__)'))
+    $ver = $ver.Trim()
     if ($LASTEXITCODE -ne 0 -or !$ver) { throw 'Verified native release failed the paired worker/CLI check' }
     $manifest = @{schema=1; revision=$Revision; target=$target; version=$ver} | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $image 'release.json'), $manifest)
     if ($env:SAU_BOOTSTRAP_ASSIGNMENT) {
         try {
-            & $py -IB -m sau_worker.desktop _verify $Revision $target
+            Invoke-External $py @('-IB', '-m', 'sau_worker.desktop', '_verify', $Revision, $target)
             if ($LASTEXITCODE -ne 0) { throw 'Probe failed' }
         } catch { throw 'Verified native release failed the paired worker/CLI check' }
     }
-    & $py -IB -m sau_worker.desktop install $InstallRoot $Revision $target
+    Invoke-External $py @('-IB', '-m', 'sau_worker.desktop', 'install', $InstallRoot, $Revision, $target)
     if ($LASTEXITCODE -ne 0) { throw "Worker installation failed ($LASTEXITCODE)" }
 } finally {
     $env:GIT_TERMINAL_PROMPT = $oldPrompt

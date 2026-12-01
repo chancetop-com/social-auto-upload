@@ -151,6 +151,114 @@ def test_approved_sh_restores_program_left_by_an_interrupted_switch(tmp_path):
 
 
 @pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native bootstrap")
+def test_approved_sh_leaves_backup_alone_while_another_installer_holds_the_lock(tmp_path):
+    import fcntl
+    import json
+
+    root = tmp_path / "Interrupted Root"
+    state = root / "state"
+    state.mkdir(parents=True)
+    (root / "cli-service").write_text("#!/bin/sh\nexit 0\n")
+    (root / "release-host.sh").write_text("#!/bin/sh\nexit 0\n")
+    backup = root / ".install-backup"
+    (backup / "runtime/bin").mkdir(parents=True)
+    (backup / "release.revision").write_text("a" * 40)
+    (backup / "release.json").write_text(
+        json.dumps({"schema": 1, "revision": "a" * 40, "target": "macos-arm64", "version": "0.1.0"})
+    )
+    lock_path = state / "install.lock"
+    lock_path.touch()
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+    env.pop("SAU_CLIENT_SECRET", None)
+    with lock_path.open("r+") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res = subprocess.run(
+                ["/bin/sh", DESKTOP / "bootstrap.sh", "--approved", str(root)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+    assert res.returncode != 0
+    assert "Another installer is active" in res.stderr
+    assert backup.exists()
+    assert not (root / "program").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native bootstrap")
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        (
+            "  × No solution found when resolving dependencies\n"
+            "  ╰─▶ Because there is no version of idna==3.11, your project's\n"
+            "      requirements are unsatisfiable. The network was disabled and\n"
+            "      idna==3.11 was not found in the cache.\n",
+            1,
+        ),
+        (
+            "  × No solution found when resolving dependencies\n"
+            "  ╰─▶ Because there is no version of idna==3.11, your project's\n"
+            "      requirements are unsatisfiable.\n",
+            65,
+        ),
+    ],
+)
+def test_bootstrap_sh_retries_offline_solver_failures_but_reports_stale_locks_as_defects(tmp_path, stderr, expected):
+    repo = tmp_path / "fixture-repo"
+    (repo / "desktop").mkdir(parents=True)
+    (repo / "cli-service").mkdir()
+    (repo / "desktop/requirements.lock").write_text("idna==3.11 --hash=sha256:" + "0" * 64 + "\n")
+    (repo / "pyproject.toml").write_text("[project]\nname='fixture'\nversion='0.1.0'\n")
+    (repo / "cli-service/pyproject.toml").write_text("[project]\nname='fixture-worker'\nversion='0.1.0'\n")
+    subprocess.run(["git", "-C", repo, "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", repo, "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+         "commit", "-m", "fixture"],
+        check=True,
+        capture_output=True,
+    )
+    revision = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    uv_stub = fake_bin / "uv"
+    uv_stub.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = venv ]; then\n"
+        "  for last do :; done\n"
+        "  mkdir -p \"$last/bin\"\n"
+        "  printf '#!/bin/sh\\nexit 1\\n' > \"$last/bin/python\"\n"
+        "  chmod +x \"$last/bin/python\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "cat >&2 <<'EOF'\n"
+        f"{stderr}"
+        "EOF\n"
+        "exit 1\n"
+    )
+    uv_stub.chmod(0o755)
+    root = tmp_path / "Install Root"
+    res = subprocess.run(
+        ["/bin/sh", DESKTOP / "bootstrap.sh", revision, str(root)],
+        capture_output=True,
+        text=True,
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "SAU_REPO_URL": str(repo),
+            "SAU_UV_BIN": str(uv_stub),
+        },
+    )
+    assert res.returncode == expected, (res.stdout, res.stderr)
+    assert "No solution found" in res.stderr
+    assert not (root / "program").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native bootstrap")
 def test_bootstrap_sh_defaults_to_https_when_only_github_token_is_set(tmp_path):
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()

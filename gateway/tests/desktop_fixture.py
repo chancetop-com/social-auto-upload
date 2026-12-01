@@ -10,6 +10,20 @@ from gateway_fixture import credentials
 from desktop.tests.native_login_fixture import stub_commands
 
 
+def uv_cache_dir(uv):
+    """Reuse the host uv cache even though the bootstrap runs under a fake HOME."""
+    if os.environ.get("UV_CACHE_DIR"):
+        return os.environ["UV_CACHE_DIR"]
+    if not uv:
+        return None
+    try:
+        return subprocess.run(
+            [uv, "cache", "dir"], check=True, capture_output=True, text=True, timeout=30
+        ).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 @contextmanager
 def bootstrapped_worker(root, build, revision):
     with ExitStack() as cleanup:
@@ -37,9 +51,11 @@ def bootstrapped_worker(root, build, revision):
             }
             if uv:
                 env["SAU_UV_BIN"] = uv
-            for key in ("SAU_PYTHON_VERSION", "UV_CACHE_DIR"):
-                if os.environ.get(key):
-                    env[key] = os.environ[key]
+            if os.environ.get("SAU_PYTHON_VERSION"):
+                env["SAU_PYTHON_VERSION"] = os.environ["SAU_PYTHON_VERSION"]
+            cache_dir = uv_cache_dir(uv)
+            if cache_dir:
+                env["UV_CACHE_DIR"] = cache_dir
 
             def bootstrap(environment):
                 completed = subprocess.run(command, env=environment, cwd=build, text=True, capture_output=True, timeout=180)
@@ -49,7 +65,11 @@ def bootstrapped_worker(root, build, revision):
             first = bootstrap(env)
             cleanup.callback(subprocess.run, [selected / "cli-service", "stop"], env=env, check=True, timeout=60, stdout=subprocess.DEVNULL)
             assert Path(first["root"]).samefile(selected)
-            assert bootstrap({"HOME": str(home), "PATH": env["PATH"]}) == first
+            retry = {"HOME": str(home), "PATH": env["PATH"]}
+            for key in ("SAU_UV_BIN", "SAU_PYTHON_VERSION", "UV_CACHE_DIR"):
+                if env.get(key):
+                    retry[key] = env[key]
+            assert bootstrap(retry) == first
             assert not list(selected.glob(".bootstrap.*"))
             assert json.loads((selected / "program/release.json").read_text())["revision"] == revision
             assert (selected / "program/release.revision").read_text() == revision

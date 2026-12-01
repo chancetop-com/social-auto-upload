@@ -26,6 +26,39 @@ DEFAULT_REPO_URL = "git@github.com:chancetop-com/social-auto-upload.git"
 DEFAULT_HTTPS_REPO_URL = "https://github.com/chancetop-com/social-auto-upload.git"
 MAX_DEFECT_REASON_LEN = 512
 
+# Deterministic integrity defects in the pinned lockfile.
+_LOCK_DEFECT_MARKERS = (
+    "hash mismatch",
+    "hashes are required",
+    "missing a hash",
+    "does not match the hashes",
+    "does not match the expected hash",
+    "invalid requirement",
+    "failed to parse",
+)
+
+# Deterministic defects in the checked-out repository itself.
+_SOURCE_DEFECT_MARKERS = (
+    "failed to parse",
+    "pyproject.toml",
+    "build backend returned an error",
+    "syntaxerror",
+    "importerror",
+    "modulenotfounderror",
+    "attributeerror",
+    "does not appear to be a python project",
+    "invalid metadata",
+)
+
+# A genuine resolution failure is a defect, but an unreachable index or a cold
+# cache also surfaces as "No solution found"; _TRANSIENT_UV_MARKERS wins.
+_SOLVER_DEFECT_MARKERS = (
+    "no solution found",
+    "no wheels with a matching",
+    "no matching distribution",
+    "unsatisfiable",
+)
+
 _TRANSIENT_UV_MARKERS = (
     "failed to fetch",
     "failed to download",
@@ -38,6 +71,7 @@ _TRANSIENT_UV_MARKERS = (
     "name or service not known",
     "nodename nor servname",
     "network is unreachable",
+    "network was disabled",
     "connection refused",
     "connection reset",
     "broken pipe",
@@ -47,6 +81,7 @@ _TRANSIENT_UV_MARKERS = (
     "tls",
     "certificate",
     "no cached",
+    "not found in the cache",
     "offline",
     "failed to resolve requirements from `build-system.requires`",
     "failed to resolve requirements from build-system.requires",
@@ -59,32 +94,6 @@ _TRANSIENT_UV_MARKERS = (
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
-)
-
-_LOCK_DEFECT_MARKERS = (
-    "hash mismatch",
-    "hashes are required",
-    "missing a hash",
-    "does not match the hashes",
-    "does not match the expected hash",
-    "invalid requirement",
-    "failed to parse",
-    "no solution found",
-    "no wheels with a matching",
-    "no matching distribution",
-    "unsatisfiable",
-)
-
-_SOURCE_DEFECT_MARKERS = (
-    "failed to parse",
-    "pyproject.toml",
-    "build backend returned an error",
-    "syntaxerror",
-    "importerror",
-    "modulenotfounderror",
-    "attributeerror",
-    "does not appear to be a python project",
-    "invalid metadata",
 )
 
 
@@ -107,12 +116,16 @@ def _uv_failure_kind(stderr: str, defect_markers) -> str:
 
     uv nests an integrity error under a generic ``Failed to download`` header, so
     explicit lock/source defect markers must win over transient-network markers.
+    A solver failure only counts as a defect when no transient marker shows the
+    index was unreachable, the cache was cold or the network was disabled.
     """
     lowered = stderr.lower()
     if any(marker in lowered for marker in defect_markers):
         return "defect"
     if any(marker in lowered for marker in _TRANSIENT_UV_MARKERS):
         return "transient"
+    if any(marker in lowered for marker in _SOLVER_DEFECT_MARKERS):
+        return "defect"
     return "transient"
 
 

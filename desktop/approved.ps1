@@ -20,6 +20,28 @@ function Send-GatewayRequest($Client, [string]$Method, [Uri]$Url, $Body, [string
     } finally { $request.Dispose() }
 }
 
+function Test-InstallLockFree([string]$StateDir) {
+    # desktop.py takes state/install.lock around the program switch; never rob
+    # a live installer of its .install-backup.
+    $lockPath = Join-Path $StateDir 'install.lock'
+    if (!(Test-Path -LiteralPath $lockPath -PathType Leaf)) { return $true }
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+        try {
+            $stream.Lock(0, 1)
+            $stream.Unlock(0, 1)
+            return $true
+        } catch [IO.IOException] {
+            return $false
+        }
+    } catch [IO.IOException] {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
 function Write-AtomicText([string]$Path, [string]$Value) {
     $dir = Split-Path -Parent $Path
     $tmp = Join-Path $dir ('.' + (Split-Path -Leaf $Path) + '.' + [Guid]::NewGuid().ToString('N'))
@@ -46,11 +68,15 @@ function Install-Approved([string]$Root) {
     $program = Join-Path $Root 'program'
     if (!(Test-Path -LiteralPath $program -PathType Container) -and
         (Test-Path -LiteralPath (Join-Path $Root 'cli-service.cmd') -PathType Leaf)) {
+        if (!(Test-InstallLockFree $state)) {
+            throw 'Another installer is active; retry after it finishes'
+        }
         $backups = @((Join-Path $Root '.install-backup'))
         $backups += @(Get-ChildItem -LiteralPath $Root -Directory -Filter '.install-*' -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName 'previous-program' })
         foreach ($backup in $backups) {
-            if (Test-Path -LiteralPath (Join-Path $backup 'release.json') -PathType Leaf) {
+            if ((Test-Path -LiteralPath (Join-Path $backup 'release.json') -PathType Leaf) -and
+                !((Get-Item -LiteralPath $backup -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 Move-Item -LiteralPath $backup -Destination $program
                 break
             }
@@ -69,12 +95,25 @@ function Install-Approved([string]$Root) {
         ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
         $supportsSessionToken = $false
         if (!$migrating -and $pyExe) {
-            & $pyExe -IB -c "import sau_worker.auth as a, sys; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) else 1)" 2>$null
-            $supportsSessionToken = ($LASTEXITCODE -eq 0)
+            $previous = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $pyExe -IB -c "import sau_worker.auth as a, sys; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) else 1)" 2>$null
+                $supportsSessionToken = ($LASTEXITCODE -eq 0)
+            } finally {
+                $ErrorActionPreference = $previous
+            }
         }
         if (!$migrating -and $supportsSessionToken) {
-            & (Join-Path $Root 'cli-service.cmd') start
-            if ($LASTEXITCODE -ne 0) { throw "Installed worker could not start" }
+            $previous = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & (Join-Path $Root 'cli-service.cmd') start
+                $startCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previous
+            }
+            if ($startCode -ne 0) { throw "Installed worker could not start" }
             return
         }
         $migrating = $true
