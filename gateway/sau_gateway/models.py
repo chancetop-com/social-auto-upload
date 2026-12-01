@@ -50,12 +50,12 @@ class CreateAuthSession(WireModel):
 
 
 class Session(WireModel):
+    model_config = ConfigDict(extra="ignore")  # tolerate workers that still report retired fields
     installation: Installation | None = None
     mode: Literal["worker", "self-check"] = "worker"
     sessionId: UUID
     cliRelease: Identifier | None = None
     release: Identifier
-    contractVersion: Literal[1]
     preparedStarts: StrictBool = False
     capabilities: list[Capability]
     capacity: Annotated[int, Field(ge=1)]
@@ -82,10 +82,9 @@ class CheckTarget(WireModel):
 
 
 class Task(CheckTarget):
+    model_config = ConfigDict(extra="ignore")  # tolerate Postiz versions that still send retired fields
     workflowId: Identifier
-    contractVersion: Literal[1]
     requiredCapability: Identifier
-    release: Identifier
     action: Action
 
     @model_validator(mode="after")

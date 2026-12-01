@@ -405,6 +405,15 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
             assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_client_sessions"
+            release_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = 'desktop_release'",
+                    (schema,),
+                )
+            }
+            assert "contract_version" not in release_columns
             occ = conn.execute(
                 "SELECT state, receipt, receipt_history, lease_grant_id::text FROM occurrence WHERE workflow_id = 'wf-legacy'"
             ).fetchone()
@@ -427,8 +436,8 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
         new_machine_id = uuid4()
         with psycopg.connect(dsn) as conn:
             conn.execute(
-                "INSERT INTO desktop_release (release_id, environment, revision, version, contract_version) "
-                "VALUES (%s, 'dev', %s, '0.1.0', 1)",
+                "INSERT INTO desktop_release (release_id, environment, revision, version) "
+                "VALUES (%s, 'dev', %s, '0.1.0')",
                 (new_release_id, "b" * 40),
             )
             conn.execute(

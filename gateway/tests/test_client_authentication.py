@@ -107,7 +107,7 @@ def test_auth_session_token_lifecycle_and_revocation(gateway, gateway_env):
 
 def test_clients_cannot_reuse_another_installations_session_or_rollout(gateway):
     session_id = str(uuid4())
-    report = {"sessionId": session_id, "release": "0.1.0", "mode": "self-check", "contractVersion": 1,
+    report = {"sessionId": session_id, "release": "0.1.0", "mode": "self-check",
               "capacity": 1, "freeSlots": 1, "capabilities": [], "providers": []}
     owner, other = (desktop_auth(machine) for machine in MACHINES[:2])
     public = gateway.public

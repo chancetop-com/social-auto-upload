@@ -78,7 +78,7 @@ def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
     docker, name = image_fixture
     desktop = desktop_auth()
     session = str(uuid4())
-    report = {'sessionId': session, 'mode': 'self-check', 'release': '0.1.0', 'contractVersion': 1,
+    report = {'sessionId': session, 'mode': 'self-check', 'release': '0.1.0',
               'capacity': 1, 'freeSlots': 1, 'capabilities': [], 'providers': []}
     target = {'provider': 'bitbrowser', 'profileId': 'test-window', 'platform': 'tiktok'}
     claim = {'sessionId': session, 'waitSeconds': 1}

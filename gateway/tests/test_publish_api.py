@@ -13,7 +13,7 @@ from gateway_fixture import MACHINES, desktop_auth, live_gateway
 
 def video(workflow):
     return {
-        "workflowId": workflow, "contractVersion": 1, "release": "0.1.0",
+        "workflowId": workflow,
         "requiredCapability": "tiktok.upload-video", "platform": "tiktok", "action": "upload-video",
         "organizationId": "org", "bindingId": "binding", "postId": "post", "channelId": "channel",
         "provider": "local-chrome", "profileId": "operator-approved", "caption": "Old caption", "settings": {},
@@ -26,7 +26,7 @@ def register(gateway, actions=("upload-video",), prepared=True, machine=MACHINES
     session = str(uuid4())
     report = {
         "sessionId": session, "mode": "worker", "release": "0.1.0", "cliRelease": "0.1.0",
-        "contractVersion": 1, "preparedStarts": prepared, "capacity": 1, "freeSlots": 1,
+        "preparedStarts": prepared, "capacity": 1, "freeSlots": 1,
         "capabilities": [{"platform": "tiktok", "action": action} for action in actions],
         "providers": [{"provider": "local-chrome", "available": True,
                        "profiles": [{"profileId": "operator-approved", "name": "operator-approved"}]}],
@@ -165,20 +165,20 @@ def test_competing_desktops_serialize_a_profile_platform_until_settlement(postiz
     assert following["task"]["postId"] == original["postId"]
 
 
-@pytest.mark.parametrize("failure", ["inventory", "wrong-cli-release", "revoked", "stale", "unavailable", "changed-target"])
+@pytest.mark.parametrize("failure", ["inventory", "unprepared", "revoked", "stale", "unavailable", "changed-target"])
 def test_unavailable_start_never_grants_a_task_or_permits_replay(postiz, gateway, failure):
     requests, reply = postiz
     task = video("no-start")
     session = register(gateway)
     gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
     assert claim(gateway, session)["task"] == task
-    if failure in ("inventory", "wrong-cli-release"):
+    if failure in ("inventory", "unprepared"):
         report = gateway.internal.get("/internal/sessions/" + session).json()
         del report["lastContactAt"]
         if failure == "inventory":
             report["providers"][0].update(available=False, profiles=[])
         else:
-            report["cliRelease"] = "incompatible"
+            report["preparedStarts"] = False
         gateway.public.post("/session", json=report).raise_for_status()
     reply["status"] = {"revoked": 403, "stale": 409, "unavailable": 503}.get(failure, 200)
     reply["task"] = {**task, "profileId": "other"} if failure == "changed-target" else task
@@ -186,7 +186,7 @@ def test_unavailable_start_never_grants_a_task_or_permits_replay(postiz, gateway
     result = start_upload(gateway, identity, task)
     assert result.status_code in (403, 409, 503) and "task" not in result.json()
     assert start_upload(gateway, identity, task).status_code == 409
-    assert len(requests) == (0 if failure in ("inventory", "wrong-cli-release") else 1)
+    assert len(requests) == (0 if failure in ("inventory", "unprepared") else 1)
     record = gateway.internal.get("/internal/occurrences/no-start").json()
     if failure == "unavailable":
         assert record["state"] == "claimed" and record["receipt"] is None

@@ -36,8 +36,6 @@ def take_preparation(store, session_id):
                 ON s.session_id = :session_id
                 WHERE p.offered_at IS NULL AND p.expires_at > clock_timestamp()
                   AND s.report->>'mode' = 'worker' AND (s.report->>'freeSlots')::integer > 0
-                  AND s.report->'release' = p.task->'release' AND s.report->'cliRelease' = p.task->'release'
-                  AND s.report->'contractVersion' = p.task->'contractVersion'
                   AND (s.report->'capabilities') @> jsonb_build_array(jsonb_build_object(
                        'platform', p.task->'platform', 'action', p.task->'action'))
                   AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.report->'providers') provider

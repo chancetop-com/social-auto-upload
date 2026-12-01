@@ -11,7 +11,7 @@ from test_publish_api import claim, video
 def desktop(api, capacity=3, machine=MACHINES[0]):
     session = str(uuid4())
     report = dict(sessionId=session, mode='worker', release='0.1.0', cliRelease='0.1.0',
-                  contractVersion=1, preparedStarts=True, capacity=capacity, freeSlots=capacity,
+                  preparedStarts=True, capacity=capacity, freeSlots=capacity,
                   capabilities=[{'platform': 'tiktok', 'action': 'upload-video'},
                                 {'platform': 'instagram', 'action': 'check'}],
                   providers=[{'provider': 'bitbrowser', 'available': True,
@@ -28,7 +28,7 @@ def enqueue_video(api, merchant, *, earliest=None):
 
 
 def enqueue_check(api, workflow):
-    task = dict(workflowId=workflow, contractVersion=1, release='0.1.0', platform='instagram',
+    task = dict(workflowId=workflow, platform='instagram',
                 requiredCapability='instagram.check', action='check', provider='bitbrowser', profileId='shared')
     api.internal.post('/internal/occurrences', json=task).raise_for_status()
 

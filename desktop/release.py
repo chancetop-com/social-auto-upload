@@ -113,7 +113,6 @@ def main():
                 "environment": args.env,
                 "revision": revision,
                 "version": version,
-                "contractVersion": 1,
             }
             info = gateway.request("POST", "/internal/releases", body=json.dumps(manifest).encode())
             release_id = info["releaseId"]

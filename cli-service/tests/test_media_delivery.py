@@ -84,8 +84,8 @@ if sys.argv[0].endswith("sau_cli.py"):
     media = [{"id": "one", "url": base + "/movie.mp4#one", "role": "video"},
              {"id": "cover", "url": base + "/cover.jpg#cover", "role": "cover"}]
     task = {"provider": "local-chrome", "profileId": "alias", "workflowId": workflow, "postId": "p",
-            "channelId": "channel", "organizationId": "org", "bindingId": "binding", "release": "0.1.0",
-            "contractVersion": 1, "requiredCapability": "tiktok.upload-video", "platform": "tiktok",
+            "channelId": "channel", "organizationId": "org", "bindingId": "binding",
+            "requiredCapability": "tiktok.upload-video", "platform": "tiktok",
             "action": "upload-video", "noPublish": False, "settings": {}, "caption": "fixture", "media": media,
             "earliestPublishAt": "2025-11-27T10:00:00Z"}
     latest = {**task, "media": [{**media[0], "id": "two", "url": base + "/movie.mp4#two"}, media[1]]}

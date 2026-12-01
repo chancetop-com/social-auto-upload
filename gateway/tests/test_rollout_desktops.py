@@ -211,8 +211,6 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
                 "profileId": name,
                 "platform": "tiktok",
                 "action": "check",
-                "release": "0.1.0",
-                "contractVersion": 1,
                 "requiredCapability": "tiktok.check",
             }
             response = gateway.internal.post("/internal/occurrences", json=record)

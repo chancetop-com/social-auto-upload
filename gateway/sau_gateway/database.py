@@ -94,6 +94,7 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
         conn.execute(text("DROP TABLE IF EXISTS desktop_package_chunk"))
         conn.execute(text("DROP TABLE IF EXISTS desktop_package"))
         conn.execute(text("ALTER TABLE desktop_release DROP COLUMN IF EXISTS packages"))
+        conn.execute(text("ALTER TABLE desktop_release DROP COLUMN IF EXISTS contract_version"))
         conn.execute(text("ALTER TABLE desktop_installation DROP COLUMN IF EXISTS sha256"))
         conn.execute(text("DROP TABLE gateway_migration"))
         command.stamp(cfg, "0001_initial_schema")
@@ -446,9 +447,7 @@ class Store:
                         SELECT workflow_id, task FROM occurrence AS pending
                         WHERE state = 'pending'
                           AND (claim_deadline IS NULL OR claim_deadline > clock_timestamp())
-                          AND task->>'release' = :release
-                          AND (task->>'contractVersion')::integer = :contract_version
-                          AND (task->>'action' = 'check' OR (:prepared_starts AND task->>'release' = :cli_release))
+                          AND (task->>'action' = 'check' OR :prepared_starts)
                           AND ((target_session = :session_id) OR
                               (target_session IS NULL AND :mode = 'worker'
                                AND :visible @> jsonb_build_array(jsonb_build_object(
@@ -464,10 +463,7 @@ class Store:
                         bindparam("capabilities", type_=JSONB),
                     ),
                     {
-                        "release": report["release"],
-                        "contract_version": report["contractVersion"],
                         "prepared_starts": report.get("preparedStarts", False),
-                        "cli_release": report.get("cliRelease"),
                         "session_id": session_id,
                         "mode": report["mode"],
                         "visible": visible,
@@ -529,8 +525,6 @@ class Store:
         capability = {"platform": task["platform"], "action": task["action"]}
         return (
             report["mode"] == "worker"
-            and report["contractVersion"] == task["contractVersion"]
-            and report["release"] == report["cliRelease"] == task["release"]
             and report.get("preparedStarts", False)
             and (not check_action or capability in report["capabilities"])
             and any(
@@ -605,8 +599,6 @@ class Store:
                 "provider",
                 "profileId",
                 "platform",
-                "release",
-                "contractVersion",
             )
             if (
                 any(task[key] != previous[key] for key in identity)

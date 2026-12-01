@@ -98,7 +98,7 @@ def create_apps(stopping: asyncio.Event):
         if session["mode"] != "self-check":
             raise HTTPException(409, "Use a dedicated self-check session")
         task = CheckTask(**target.model_dump(), action="check", workflowId=f"check-{uuid4()}",
-                    requiredCapability=f"{target.platform}.check", contractVersion=1, release=session["release"])
+                    requiredCapability=f"{target.platform}.check")
         record = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
         await wakeups.publish()
         return record

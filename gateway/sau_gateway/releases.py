@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import Field
+from pydantic import ConfigDict, Field
 from sqlalchemy import bindparam, case, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 
@@ -20,10 +20,10 @@ RELEASE_LOCK = 138904038
 
 
 class NewRelease(WireModel):
+    model_config = ConfigDict(extra="ignore")  # tolerate release CLIs that still send retired fields
     environment: Literal["dev"]
     revision: Sha
     version: Identifier
-    contractVersion: Literal[1]
 
 
 def current_lock(db):
@@ -232,8 +232,6 @@ def evidence(db, batch, release, body):
               AND worker.report->'installation' = :expected AND probe.report->'installation' = :expected
               AND worker.report->>'release' = :version AND worker.report->>'cliRelease' = :version
               AND probe.report->>'release' = :version AND probe.report->>'cliRelease' = :version
-              AND (worker.report->>'contractVersion')::int = :contract_version
-              AND (probe.report->>'contractVersion')::int = :contract_version
               AND EXISTS (SELECT 1 FROM desktop_installation m
                           WHERE m.machine_id = :machine_id AND m.worker_session = worker.session_id)
               AND worker.report @> jsonb_build_object('preparedStarts', true)
@@ -260,7 +258,6 @@ def evidence(db, batch, release, body):
             "machine_id": body.machineId,
             "expected": expected,
             "version": release["version"],
-            "contract_version": release["contract_version"],
         },
     ).first()
 
@@ -388,7 +385,6 @@ def register(desktop, internal, store):
                     select(
                         DesktopRelease.release_id,
                         DesktopRelease.version,
-                        DesktopRelease.contract_version,
                     ).where(
                         DesktopRelease.environment == release.environment,
                         DesktopRelease.revision == release.revision,
@@ -396,10 +392,7 @@ def register(desktop, internal, store):
                 )
             )
             if installed:
-                if (
-                    installed["version"] != release.version
-                    or installed["contract_version"] != release.contractVersion
-                ):
+                if installed["version"] != release.version:
                     raise HTTPException(409, "Revision already pinned to another manifest")
                 return details(db, installed["release_id"])
             db.execute(
@@ -419,7 +412,6 @@ def register(desktop, internal, store):
                     environment=release.environment,
                     revision=release.revision,
                     version=release.version,
-                    contract_version=release.contractVersion,
                 )
             )
             expire(db)

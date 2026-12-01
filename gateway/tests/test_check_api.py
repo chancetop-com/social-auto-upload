@@ -7,12 +7,12 @@ from gateway_fixture import live_gateway
 
 def test_operator_sees_the_receipt_for_the_original_claim_after_restart(gateway):
     session = str(uuid4())
-    task = {"workflowId": str(uuid4()), "contractVersion": 1, "requiredCapability": "tiktok.check",
-            "release": "0.1.0", "provider": "bitbrowser", "profileId": "window", "platform": "tiktok", "action": "check"}
+    task = {"workflowId": str(uuid4()), "requiredCapability": "tiktok.check",
+            "provider": "bitbrowser", "profileId": "window", "platform": "tiktok", "action": "check"}
     path = "/internal/occurrences/" + task["workflowId"]
     assert gateway.public.post("/internal/occurrences", json=task).status_code == 404
     assert gateway.internal.post("/internal/occurrences", json=task).json()["state"] == "pending"
-    report = {"sessionId": session, "release": "0.1.0", "contractVersion": 1, "capacity": 1, "freeSlots": 1,
+    report = {"sessionId": session, "release": "0.1.0", "capacity": 1, "freeSlots": 1,
               "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
                   {"provider": "bitbrowser", "available": True, "profiles": [{"profileId": "window", "name": "Shop"}]}]}
     assert gateway.internal.post("/session", json=report).status_code == 404
@@ -31,15 +31,29 @@ def test_operator_sees_the_receipt_for_the_original_claim_after_restart(gateway)
         assert restarted.internal.get(path).json()["receipt"] == receipt
 
 
+def test_retired_version_fields_are_ignored_for_wire_compatibility(gateway):
+    session = str(uuid4())
+    report = {"sessionId": session, "release": "0.1.0", "contractVersion": 1, "capacity": 1, "freeSlots": 1,
+              "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
+                  {"provider": "bitbrowser", "available": True, "profiles": [{"profileId": "window", "name": "Shop"}]}]}
+    gateway.public.post("/session", json=report).raise_for_status()
+    task = {"workflowId": "retired-fields", "release": "0.1.0", "contractVersion": 1,
+            "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "window",
+            "platform": "tiktok", "action": "check"}
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    claimed = gateway.public.post("/publish-task/claim", json={"sessionId": session, "waitSeconds": 0}).json()
+    assert claimed["task"]["workflowId"] == "retired-fields"
+
+
 def test_one_reported_free_slot_bounds_concurrent_claims(gateway):
     session = str(uuid4())
-    report = {"sessionId": session, "release": "0.1.0", "contractVersion": 1, "capacity": 3, "freeSlots": 1,
+    report = {"sessionId": session, "release": "0.1.0", "capacity": 3, "freeSlots": 1,
               "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
                   {"provider": "adspower", "available": True, "profiles": [{"profileId": "a", "name": "Prep"}]}]}
     gateway.public.post("/session", json=report).raise_for_status()
-    base = {"contractVersion": 1, "release": "0.1.0", "requiredCapability": "tiktok.check",
+    base = {"requiredCapability": "tiktok.check",
             "platform": "tiktok", "action": "check", "provider": "adspower", "profileId": "a"}
-    for workflow, change in [("wrong-release", {"release": "other"}), ("wrong-profile", {"profileId": "b"}),
+    for workflow, change in [("wrong-profile", {"profileId": "b"}),
                              ("wrong-platform", {"requiredCapability": "instagram.check", "platform": "instagram"}),
                              ("first", {}), ("second", {})]:
         gateway.internal.post("/internal/occurrences", json={**base, "workflowId": workflow, **change}).raise_for_status()

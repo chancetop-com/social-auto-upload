@@ -103,7 +103,7 @@ def installation(tmp_path):
 
     task = dict(workflowId="occ", postId="p", channelId="c", organizationId="o", bindingId="b",
                 provider="bitbrowser", profileId="win", platform="tiktok", action="upload-video", noPublish=False,
-                release="0.1.0", contractVersion=1, requiredCapability="tiktok.upload-video", settings={}, earliestPublishAt=None,
+                requiredCapability="tiktok.upload-video", settings={}, earliestPublishAt=None,
                 media=[{"url": "https://media.test/demo.mp4", "role": "video"}], caption="fixture")
     from types import SimpleNamespace
     local = SimpleNamespace(ready=False, online=True, pending=False, reports=[], claims=[], starts=[],

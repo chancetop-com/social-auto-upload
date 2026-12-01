@@ -218,7 +218,7 @@ class Worker:
             reply = await self.post("/session", {
                 **({"installation": self.installation} if self.installation else {}),
                 "sessionId": self.session_id, "mode": "self-check" if self.self_check else "worker",
-                "contractVersion": 1, "release": __version__, "cliRelease": self.cli_release,
+                "release": __version__, "cliRelease": self.cli_release,
                 "preparedStarts": self.paired and not self.self_check,
                 "capacity": self.settings.capacity,
                 "freeSlots": self.free_slots,
@@ -252,8 +252,7 @@ class Worker:
         evidence = {"cloudConnected": True, "cliInvoked": False, "profileVisible": visible,
                     "platformLogin": "unknown", "exitCode": None}
         if (not self.paired or not visible or platform not in PLATFORMS or task["action"] != "check"
-                or task["contractVersion"] != 1 or task["requiredCapability"] != platform + ".check"
-                or task["release"] != __version__):
+                or task["requiredCapability"] != platform + ".check"):
             return evidence
         try:
             proc = await asyncio.to_thread(self.command, [platform, "check", *target], provider)
@@ -273,7 +272,7 @@ class Worker:
     async def publish(self, task):
         failed = {"outcome": "failed", "cliInvoked": False, "exitCode": None}
         target = self.target(task)
-        if (not self.paired or not target or task["contractVersion"] != 1 or task["release"] != __version__
+        if (not self.paired or not target
                 or {"platform": task["platform"], "action": task["action"]} not in PUBLISH_CAPABILITIES
                 or task["requiredCapability"] != task["platform"] + "." + task["action"]):
             return failed
@@ -300,7 +299,7 @@ class Worker:
 
     async def prepare_start(self, claimed):
         identity = ("workflowId", "postId", "channelId", "organizationId", "bindingId",
-                    "provider", "profileId", "platform", "contractVersion", "release")
+                    "provider", "profileId", "platform")
         task = claimed
         while True:
             try:
@@ -326,8 +325,7 @@ class Worker:
         if record.get("operation") == "prepare":
             task = record["task"]
             if (self.paired and not self.self_check and self.target(task)
-                    and task.get("workflowId") == workflow_id and task.get("release") == __version__
-                    and task.get("contractVersion") == 1):
+                    and task.get("workflowId") == workflow_id):
                 try:
                     # This command returns on enqueue. The paired CLI owns its acknowledgement budget.
                     await asyncio.to_thread(self.command, predownload_args(task), timeout=None)

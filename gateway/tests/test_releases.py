@@ -6,7 +6,7 @@ TARGET = "macos-arm64"
 
 
 def manifest(revision="1" * 40):
-    return {"environment": "dev", "revision": revision, "version": "0.1.0", "contractVersion": 1}
+    return {"environment": "dev", "revision": revision, "version": "0.1.0"}
 
 
 def test_operator_registers_pinned_revision_and_finds_same_release_after_restart(gateway):
@@ -20,6 +20,12 @@ def test_operator_registers_pinned_revision_and_finds_same_release_after_restart
     with live_gateway() as restarted:
         status = restarted.internal.get("/internal/releases/" + release["releaseId"]).json()
         assert status["revision"] == body["revision"]
+
+
+def test_registration_ignores_retired_contract_version(gateway):
+    body = {**manifest(), "contractVersion": 1}
+    release = gateway.internal.post("/internal/releases", json=body)
+    assert release.status_code == 200
 
 
 def post(client, path, body, machine):
@@ -49,7 +55,6 @@ def session(client, machine, assignment, mode, **changes):
         "release": "0.1.0",
         "cliRelease": "0.1.0",
         "preparedStarts": True,
-        "contractVersion": 1,
         "capacity": 1,
         "freeSlots": 1,
         "capabilities": [{"platform": "tiktok", "action": "check"}],
@@ -193,7 +198,6 @@ def test_pending_drain_withdraws_preparation_as_well_as_publication(gateway):
         "release": "0.1.0",
         "cliRelease": "0.1.0",
         "preparedStarts": True,
-        "contractVersion": 1,
         "capacity": 1,
         "freeSlots": 1,
         "capabilities": [{"platform": "tiktok", "action": "upload-video"}],
@@ -227,7 +231,6 @@ def test_confirmed_defect_fences_restarted_workers_by_revision(gateway):
         "release": "0.1.0",
         "cliRelease": "0.1.0",
         "preparedStarts": True,
-        "contractVersion": 1,
         "capacity": 1,
         "freeSlots": 1,
         "capabilities": [{"platform": "tiktok", "action": "upload-video"}],

@@ -22,7 +22,7 @@ cli-service check --provider bitbrowser --profile-id WINDOW_ID --platform tiktok
 
 The command starts a dedicated in-memory session, queues a session-specific check, claims it and prints the acknowledged Gateway record. Its process exit code is zero for a valid login. A missing profile produces `profileVisible=false`, `cliInvoked=false` and `platformLogin="unknown"`. A sign-in or verification challenge can produce `profileVisible=true`, `cliInvoked=true`, `exitCode=10` and `platformLogin="login-or-verification-required"`. An explicitly identified verification challenge yields `platformLogin="verification-required"`. A failed Gateway request prints connectivity and acknowledgement evidence. Self-checks only invoke the paired CLI’s version and platform check actions.
 
-## HTTP contract, version 1
+## HTTP contract
 
 Desktop requests use the Kiosk / Location Hub headers `x-timestamp` (epoch milliseconds), `x-hmac`, optional `x-client-id`, and (except `/auth/session`) `x-session-token`. Sign the method, hostname, raw path and timestamp on separate lines. If present, append a line of sorted query parameters and a line with the exact UTF-8 request body. Use the first value for each query name, sort decoded names in Java string order, leave names as-is and encode nonblank values with `encodeURIComponent`. Compute HMAC-SHA256 with `GATEWAY_AUTH_SECRET_KEY` and send the standard Base64 result. The Gateway accepts timestamps within five minutes and binds each reported session to the `deviceId` associated with `x-session-token`.
 
@@ -39,16 +39,14 @@ Desktop requests use the Kiosk / Location Hub headers `x-timestamp` (epoch milli
 | Internal | `POST /internal/occurrences/revoke` | Send `workflowId`, `organizationId` and `postId` after revoking an unstarted occurrence. Repeated delivery returns the stored record. An upload already in progress keeps its actual result. |
 | Internal | `GET /internal/sessions/{sessionId}` | Return the latest full report, including the observed CLI version, provider availability and last contact. |
 
-A normal session uses `mode="worker"`. The operator command uses `mode="self-check"`. Reconnection preserves the process’s UUID. A new process creates a different one. A report contains `sessionId`, `mode`, `contractVersion`, `release`, `cliRelease`, `preparedStarts`, `capacity`, `freeSlots`, `capabilities` and `providers`. Each capability is a `{platform,action}` pair. Each provider is `{provider,available,profiles:[{profileId,name}]}`. An unavailable provider has an empty list. The four check platforms are `rednote`, `xiaohongshu`, `tiktok` and `instagram`.
+A normal session uses `mode="worker"`. The operator command uses `mode="self-check"`. Reconnection preserves the process’s UUID. A new process creates a different one. A report contains `sessionId`, `mode`, `release`, `cliRelease`, `preparedStarts`, `capacity`, `freeSlots`, `capabilities` and `providers`. Each capability is a `{platform,action}` pair. Each provider is `{provider,available,profiles:[{profileId,name}]}`. An unavailable provider has an empty list. The four check platforms are `rednote`, `xiaohongshu`, `tiktok` and `instagram`.
 
-A desktop that omits `preparedStarts` or reports `false` is eligible for matching checks. Publishing on a mixed-release fleet requires `preparedStarts=true` on the claiming worker.
+A desktop that omits `preparedStarts` or reports `false` is eligible for matching checks. Publishing requires `preparedStarts=true` on the claiming worker.
 
 ```json
 {
   "workflowId": "operator-check-314",
-  "contractVersion": 1,
   "requiredCapability": "tiktok.check",
-  "release": "0.1.0",
   "provider": "bitbrowser",
   "profileId": "prepared-window-id",
   "platform": "tiktok",
@@ -60,7 +58,7 @@ The occurrence response wraps that task in `{workflowId,state,sessionId,task,rec
 
 ## Scheduled TikTok video
 
-For a publish occurrence, use the same contract, release, target and workflow ID fields as the check example. Set `platform="tiktok"`, `action="upload-video"` and `requiredCapability="tiktok.upload-video"`. Include these fields in the same object.
+For a publish occurrence, use the same target and workflow ID fields as the check example. Set `platform="tiktok"`, `action="upload-video"` and `requiredCapability="tiktok.upload-video"`. Include these fields in the same object.
 
 ```json
 {

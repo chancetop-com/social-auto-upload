@@ -50,8 +50,8 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
     (root / "controlled-result").write_text(json.dumps({"code": code, "stdout": output, "stderr": error}))
     workflow = "scheduled/shop|first"
     task = {"workflowId": workflow, "postId": "post", "organizationId": "org", "bindingId": "binding",
-            "channelId": "channel", "caption": "before edit", "settings": {}, "contractVersion": 1,
-            "release": "0.1.0", "platform": "tiktok", "action": "upload-video",
+            "channelId": "channel", "caption": "before edit", "settings": {},
+            "platform": "tiktok", "action": "upload-video",
             "provider": provider, "profileId": "operator-selected", "requiredCapability": "tiktok.upload-video",
             "media": [{"id": "v", "url": "https://media.example/old.mp4", "role": "video"}],
             "earliestPublishAt": None, "noPublish": prepared}
@@ -314,8 +314,8 @@ async def test_optional_preparation_runs_only_media_enqueue(child):
     root = child.parent
     (root / "controlled-result").write_text(json.dumps({"code": 0, "stdout": "accepted", "stderr": ""}))
     workflow = "../scheduled/shop|42"
-    task = {"workflowId": workflow, "provider": "local-chrome", "profileId": "alias", "release": "0.1.0",
-            "contractVersion": 1, "platform": "tiktok", "action": "upload-video", "requiredCapability": "tiktok.upload-video",
+    task = {"workflowId": workflow, "provider": "local-chrome", "profileId": "alias",
+            "platform": "tiktok", "action": "upload-video", "requiredCapability": "tiktok.upload-video",
             "media": [{"id": "v", "role": "video", "url": "https://example.test/a.mp4"},
                       {"id": "c", "role": "cover", "url": "https://example.test/c.jpg"}]}
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
