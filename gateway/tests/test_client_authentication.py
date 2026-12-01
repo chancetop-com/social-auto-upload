@@ -1,6 +1,6 @@
 """Conformance with Kiosk/Location Hub HMAC + non-expiring session token authentication."""
 import base64
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -97,6 +97,38 @@ def test_auth_session_token_lifecycle_follows_kiosk(gateway):
         assert r2.status_code == 401 and r2.json()["error_code"] == "INVALID_SESSION_TOKEN"
     finally:
         raw.close()
+
+
+def test_unchanged_refresh_does_not_rewrite_cache(gateway_env):
+    from sau_gateway.database import Store
+
+    class Recorder:
+        def __init__(self):
+            self.puts = []
+
+        def get(self, token):
+            return None
+
+        def put(self, session):
+            self.puts.append(session)
+
+        def close(self):
+            pass
+
+    store = Store(gateway_env)
+    recorder = Recorder()
+    store.session_cache = recorder
+    try:
+        first = store.create_auth_session(UUID(MACHINES[0]), version="0.1.0")
+        assert len(recorder.puts) == 1
+        same = store.create_auth_session(UUID(MACHINES[0]), token=first["token"], version="0.1.0")
+        assert same["token"] == first["token"]
+        assert len(recorder.puts) == 1
+        moved = store.create_auth_session(UUID(MACHINES[1]), token=first["token"], version="0.1.0")
+        assert moved["deviceId"] == UUID(MACHINES[1])
+        assert len(recorder.puts) == 2
+    finally:
+        store.close()
 
 
 def test_clients_cannot_reuse_another_installations_session_or_rollout(gateway):

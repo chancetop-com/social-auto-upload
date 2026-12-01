@@ -165,6 +165,7 @@ class Store:
         """
         with self.connect() as db:
             session = None
+            changed = False
             if token is not None:
                 existing = one(
                     db.execute(
@@ -184,6 +185,7 @@ class Store:
                         db.execute(
                             update(AuthSession).where(AuthSession.token == token).values(**values)
                         )
+                        changed = True
                     session = {"token": existing["token"], "deviceId": device_id}
             if session is None:
                 new_token = uuid4()
@@ -195,7 +197,9 @@ class Store:
                     )
                 )
                 session = {"token": new_token, "deviceId": device_id}
-        self.session_cache.put(session)
+                changed = True
+        if changed:
+            self.session_cache.put(session)
         return session
 
     def auth_session(self, token):
