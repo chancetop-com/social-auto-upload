@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from dotenv import dotenv_values, load_dotenv, set_key
+from dotenv import dotenv_values, load_dotenv
 
 from . import __version__
 from .state import atomic_write, lock, read, write
@@ -33,28 +33,6 @@ CONFIG_KEYS = {
     "SAU_UV_BIN", "SAU_PYTHON_VERSION",
     "LOCAL_BROWSER", "LOCAL_CHROME_PATH", "LOCAL_CHROME_HEADLESS", "YT_PROXY",
 }
-
-
-def migrate_settings(state):
-    """Adopt a pre-.env settings.json once; the old file stays for rollback.
-
-    Only install calls this. An existing .env stays authoritative, and a legacy
-    file without a known setting must not leave an empty .env behind.
-    """
-    path = state / ".env"
-    legacy = state / "settings.json"
-    if path.exists() or not legacy.is_file():
-        return path
-    values = read(legacy)
-    changes = {key: values[key] for key in CONFIG_KEYS if key in values}
-    if not changes:
-        return path
-    with TemporaryDirectory(dir=state) as work:
-        staged = Path(work) / ".env"
-        for key, value in sorted(changes.items()):
-            set_key(staged, key, value)
-        atomic_write(path, staged.read_text(encoding="utf-8"))
-    return path
 
 
 def configure(state, env):
@@ -241,7 +219,6 @@ def install(root, revision, target):
                 if not migrating:
                     raise ValueError("Another release occupies this root; use the managed upgrade")
                 needs_replace = True
-        migrate_settings(state)
         configure(state, os.environ)
         if needs_replace:
             drain(root)

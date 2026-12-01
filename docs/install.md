@@ -105,7 +105,7 @@ uv run patchright install --with-deps chromium
 test -f .env || cp .env.example .env
 ```
 
-程序只读取配置，不会改写 `.env`；安装、启用和重启时缺少必需的提供方密钥会直接报错，请把密钥写进系统环境变量或 `state/.env`。旧版 `state/settings.json`首次安装时迁移到 `state/.env`，旧文件保留以便回滚。
+程序只读取配置，不会改写 `.env`；安装、启用和重启时缺少必需的提供方密钥会直接报错，请把密钥写进系统环境变量或 `state/.env`。旧版 `state/settings.json`不会自动迁移，请手工把其中的设置写入 `state/.env`。
 
 `conf`模块已删除，仓库不再读取 `conf.py`；原有 `conf.py`设置需移入 `.env`。
 

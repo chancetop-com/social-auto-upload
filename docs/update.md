@@ -25,7 +25,7 @@ uv pip install -e .
 
 ### 3. 如有需要，更新浏览器依赖
 
-旧版 `conf.py`的用户配置需移入 `.env`（`conf`模块已删除），桌面安装的 `state/settings.json`会在首次安装时迁移到 `state/.env`。
+旧版 `conf.py`的用户配置需移入 `.env`（`conf`模块已删除），桌面安装的 `state/settings.json`也需手工移入 `state/.env`，不再自动迁移。
 
 ### 4. 更新后自检
 

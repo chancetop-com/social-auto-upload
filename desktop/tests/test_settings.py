@@ -1,10 +1,8 @@
-import json
 import os
 from pathlib import Path
 
 import pytest
-from dotenv import dotenv_values
-from sau_worker.desktop import CONFIG_KEYS, apply_settings, configure, migrate_settings
+from sau_worker.desktop import CONFIG_KEYS, apply_settings, configure
 
 from desktop.tests.signing_fixture import CREDENTIALS
 
@@ -63,36 +61,6 @@ def test_configure_accepts_an_explicit_dev_alias_without_a_provider_key(tmp_path
 
     assert values["SAU_PROVIDERS"] == ""
     assert list(Settings.from_env(values).dev_aliases) == ["field-tiktok"]
-
-
-def test_migration_adopts_legacy_settings_once_and_keeps_the_old_file(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir()
-    path = state / ".env"
-    legacy = state / "settings.json"
-    special = r"c:\path\it's #${literal}"
-    legacy.write_text(json.dumps({"SAU_CLIENT_SECRET": "old", "SAU_GIT_SSH_KEY": special,
-     "UNRELATED": "x"}))
-
-    migrate_settings(state)
-
-    assert dotenv_values(path, interpolate=False) == {
-        "SAU_CLIENT_SECRET": "old", "SAU_GIT_SSH_KEY": special}
-    assert legacy.is_file()
-
-    path.write_text("SAU_CLIENT_SECRET=operator\n")
-    migrate_settings(state)
-    assert dotenv_values(path, interpolate=False)["SAU_CLIENT_SECRET"] == "operator"
-
-
-def test_migration_skips_a_legacy_file_without_known_settings(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "settings.json").write_text(json.dumps({"UNRELATED": "x"}))
-
-    migrate_settings(state)
-
-    assert not (state / ".env").exists()
 
 
 def test_apply_settings_prefers_the_process_environment_and_never_writes(tmp_path, monkeypatch):

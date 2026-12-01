@@ -746,9 +746,7 @@ def test_install_migration_drains_and_replaces_existing_release_preserving_state
 
     monkeypatch.setattr("sau_worker.desktop.sys.prefix", str(staged_image / "runtime"))
     monkeypatch.setattr("sau_worker.desktop.version", lambda pkg: __version__)
-    # A pre-.env installation keeps its settings in settings.json.
-    (state / "settings.json").write_text(json.dumps({"BITBROWSER_API_KEY": "kept-bit-key"}),
-        encoding="utf-8")
+    (state / ".env").write_text("BITBROWSER_API_KEY=kept-bit-key\n", encoding="utf-8")
     for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
 
@@ -771,10 +769,7 @@ def test_install_migration_drains_and_replaces_existing_release_preserving_state
     assert (state / "machine-id").read_text().strip() == "11111111-1111-4111-8111-111111111111"
     assert (state / "session-token").read_text().strip() == "22222222-2222-4222-8222-222222222222"
     assert (state / "cli/profile.txt").read_text() == "keep-me"
-    from dotenv import dotenv_values
-    # The legacy file is migrated once and kept untouched for rollback.
-    assert dotenv_values(state / ".env")["BITBROWSER_API_KEY"] == "kept-bit-key"
-    assert json.loads((state / "settings.json").read_text()) == {"BITBROWSER_API_KEY": "kept-bit-key"}
+    assert (state / ".env").read_text() == "BITBROWSER_API_KEY=kept-bit-key\n"
     assert not (root / ".versions").exists()
     assert not (state / "upgrade.json").exists()
 
