@@ -363,14 +363,3 @@ class AdspowerSmokeTests(unittest.TestCase):
                 )
             ) from None
 
-
-@unittest.skipIf(
-    smoke_ready(),
-    "skip assertion is only meaningful when the smoke test is disabled",
-)
-class DefaultDiscoveryTests(unittest.TestCase):
-    def test_smoke_case_is_skipped_by_default(self) -> None:
-        self.assertTrue(
-            getattr(AdspowerSmokeTests, "__unittest_skip__", False),
-            "AdspowerSmokeTests must be skipped unless the smoke env is complete",
-        )

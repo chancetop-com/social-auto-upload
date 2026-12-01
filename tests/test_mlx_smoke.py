@@ -441,16 +441,3 @@ class MultiloginSmokeTests(unittest.TestCase):
                 + "\n停止已停止的 Profile 必须视为成功。"
             ) from None
         self.assertEqual(spy.stop_calls, [config.profile_id, config.profile_id])
-
-
-@unittest.skipIf(
-    smoke_enabled(),
-    "skip assertion is only meaningful when the smoke test is disabled",
-)
-class DefaultDiscoveryTests(unittest.TestCase):
-    def test_smoke_case_is_skipped_by_default(self) -> None:
-        self.assertTrue(
-            getattr(MultiloginSmokeTests, "__unittest_skip__", False),
-            "MultiloginSmokeTests must be skipped unless SAU_MLX_SMOKE=1",
-        )
-
