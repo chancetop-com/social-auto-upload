@@ -1,13 +1,10 @@
 """Verify Alembic migrations, schema parity, DSN parsing, and startup migration guard."""
-from importlib.resources import files
 import json
 import os
 import sys
 from uuid import uuid4
 
-from alembic import command
 from alembic.autogenerate import compare_metadata
-from alembic.config import Config
 from alembic.migration import MigrationContext
 import psycopg
 from psycopg import sql
@@ -75,7 +72,7 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert len(Base.metadata.tables) == 9
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0003_kiosk_sessions"
+            assert version == "0001_initial_schema"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -112,49 +109,38 @@ def _assert_schema_parity(dsn: str) -> None:
         engine.dispose()
 
 
-def test_upgrade_from_3b089e5_initial_schema_adds_client_tables_without_drift():
+def test_migrate_preserves_rows_when_already_at_initial_schema():
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:
         pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
-    schema = "alembic_3b089e5_" + uuid4().hex
+    schema = "alembic_initial_" + uuid4().hex
     with psycopg.connect(root, autocommit=True) as conn:
         conn.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
     try:
         dsn = make_conninfo(root, options="-c search_path=" + schema)
-        engine = build_engine(dsn, null_pool=True)
-        try:
-            with engine.begin() as conn:
-                cfg = Config()
-                cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
-                cfg.attributes["connection"] = conn
-                command.upgrade(cfg, "0001_initial_schema")
-                session_id = str(uuid4())
-                client_id = str(uuid4())
-                conn.execute(
-                    text(
-                        "INSERT INTO desktop_session (session_id, client_id, report) "
-                        "VALUES (:sid, :cid, CAST(:report AS jsonb))"
-                    ),
-                    {"sid": session_id, "cid": client_id, "report": json.dumps({"mode": "worker"})},
-                )
-                conn.execute(
-                    text(
-                        "INSERT INTO occurrence (workflow_id, task, state, session_id) "
-                        "VALUES ('wf-3b089e5', CAST(:task AS jsonb), 'claimed', :sid)"
-                    ),
-                    {"task": json.dumps({"platform": "tiktok", "action": "check"}), "sid": session_id},
-                )
-        finally:
-            engine.dispose()
+        migrate(dsn)
+        session_id = str(uuid4())
+        client_id = str(uuid4())
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "INSERT INTO desktop_session (session_id, client_id, report) "
+                "VALUES (%s, %s, %s::jsonb)",
+                (session_id, client_id, json.dumps({"mode": "worker"})),
+            )
+            conn.execute(
+                "INSERT INTO occurrence (workflow_id, task, state, session_id) "
+                "VALUES ('wf-initial', %s::jsonb, 'claimed', %s)",
+                (json.dumps({"platform": "tiktok", "action": "check"}), session_id),
+            )
 
         migrate(dsn)
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0003_kiosk_sessions"
+            assert version == "0001_initial_schema"
             occ = conn.execute(
-                "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-3b089e5'"
+                "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
             assert occ == ("claimed", session_id)
         _assert_schema_parity(dsn)
@@ -406,7 +392,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_kiosk_sessions"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_initial_schema"
             release_columns = {
                 row[0]
                 for row in conn.execute(

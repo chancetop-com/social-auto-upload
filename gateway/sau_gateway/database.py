@@ -46,6 +46,27 @@ def all_rows(result) -> list[dict]:
     return [dict(row) for row in result.mappings()]
 
 
+def _ensure_auth_sessions(conn) -> None:
+    """Add the kiosk session table when adopting a pre-Alembic SQL schema.
+
+    Keep this DDL in sync with the single initial Alembic revision: a legacy
+    database is stamped at that revision, so its schema must already match.
+    """
+    conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "token uuid PRIMARY KEY, "
+            "device_id uuid NOT NULL, "
+            "version text, "
+            "created_at timestamptz NOT NULL DEFAULT clock_timestamp(), "
+            "updated_at timestamptz NOT NULL DEFAULT clock_timestamp())"
+        )
+    )
+    conn.execute(
+        text("CREATE INDEX IF NOT EXISTS sessions_device_id ON sessions (device_id)")
+    )
+
+
 def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
     existing = {
         row[0]
@@ -86,6 +107,7 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
         conn.execute(text("ALTER TABLE desktop_release DROP COLUMN IF EXISTS contract_version"))
         conn.execute(text("ALTER TABLE desktop_installation DROP COLUMN IF EXISTS sha256"))
         conn.execute(text("DROP TABLE gateway_migration"))
+        _ensure_auth_sessions(conn)
         command.stamp(cfg, "0001_initial_schema")
         return
     overlap = sorted(existing & set(Base.metadata.tables.keys()))

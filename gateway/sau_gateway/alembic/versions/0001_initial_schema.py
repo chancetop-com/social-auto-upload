@@ -1,4 +1,4 @@
-"""Initial publish gateway schema.
+"""Initial gateway schema, including kiosk-style device sessions.
 
 Revision ID: 0001_initial_schema
 Revises:
@@ -241,8 +241,31 @@ def upgrade() -> None:
         sa.UniqueConstraint("batch_id", "evidence", name="desktop_release_late_report_batch_id_evidence_key"),
     )
 
+    op.create_table(
+        "sessions",
+        sa.Column("token", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("device_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("version", sa.Text(), nullable=True),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("clock_timestamp()"),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("clock_timestamp()"),
+            nullable=False,
+        ),
+        sa.PrimaryKeyConstraint("token"),
+    )
+    op.create_index("sessions_device_id", "sessions", ["device_id"], unique=False)
+
 
 def downgrade() -> None:
+    op.drop_index("sessions_device_id", table_name="sessions")
+    op.drop_table("sessions")
     op.drop_table("desktop_release_late_report")
     op.drop_index("desktop_machine_batches", table_name="desktop_release_batch")
     op.drop_index(
