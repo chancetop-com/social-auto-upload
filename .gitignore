@@ -196,3 +196,14 @@ videoFile
 
 # 本地个人使用的浏览器自动化开发 Skill，不随开源仓库发布
 /skills/browser-automation-dev/
+
+# Gateway local build provenance
+gateway/k8s/BUILD_PROVENANCE.json
+gateway/k8s/.build-provenance.*
+
+# The generic Python `lib/` and `build/` rules above must not hide the Gateway
+# build helpers and test fixtures.
+!gateway/k8s/lib/
+!gateway/k8s/lib/**
+!gateway/k8s/tests/lib/
+!gateway/k8s/tests/lib/**
