@@ -33,7 +33,6 @@ cp "$GATEWAY_DIR/.dockerignore" "$CONTEXT/.dockerignore"
 # "yes" files must reach the image; "no" files must be filtered out.
 CASES="$WORK/cases"
 cat > "$CASES" <<'CASES'
-yes Dockerfile
 yes pyproject.toml
 yes k8s/Dockerfile
 yes k8s/Dockerfile.deps

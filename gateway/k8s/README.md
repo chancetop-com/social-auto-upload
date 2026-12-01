@@ -6,9 +6,8 @@ for the Gateway image (`publish-task-gateway-web-api`).
 
 All local builds and remote Azure Container Registry (ACR) publishes use the
 `gateway/` directory as the build context and `gateway/.dockerignore` rules.
-The standalone multi-stage `gateway/Dockerfile` remains the self-contained
-image used by the built-image test; the scripts here build the same runtime
-through the cached dependency layer.
+The scripts here build the runtime through the cached dependency layer, and
+the built-image test runs against the candidate they produce.
 
 ## Actions & Manual Boundary
 
@@ -30,7 +29,7 @@ These are separate actions on purpose. None of them implies the next one.
   the wrapper. `--local` and `--rebuild-cache` cannot be combined; rebuild the
   candidate with `build-local.sh --rebuild-cache` first. A `--local` candidate
   must carry the revision and worktree labels written by `build-local.sh`; an
-  image without them (for example the standalone verification image) is
+  image without them (for example one built outside `build-local.sh`) is
   rejected rather than assumed clean, so it can never overwrite `:latest`.
 - **`deploy-gateway.sh`** verifies that the deployment, its server container and
   its `provision` initContainer exist, patches both to the same image, waits for
@@ -166,16 +165,8 @@ docker run --rm -p 8080:8080 -p 8081:8081 \
   gateway-local:dev
 ```
 
-The self-contained image test continues to use `gateway/Dockerfile`:
-
-```sh
-docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t gateway-local:verify gateway
-GATEWAY_TEST_IMAGE=gateway-local:verify python -m pytest -q gateway/tests/test_linux_image.py
-```
-
-The same test also runs against a layered candidate, which exercises the image
-the scripts actually publish:
+The built-image test runs against the layered candidate, which exercises the
+image the scripts actually publish:
 
 ```sh
 ./gateway/k8s/build-local.sh --platform linux/amd64

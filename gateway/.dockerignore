@@ -1,5 +1,4 @@
 **
-!Dockerfile
 !k8s/Dockerfile
 !k8s/Dockerfile.deps
 !pyproject.toml

@@ -13,9 +13,6 @@
 # COPY merges directories and setuptools reuses a stale build/lib, so modules,
 # alembic migrations and entry points deleted or renamed since the dependency
 # image was built would otherwise survive and be packaged by the reinstall.
-#
-# The standalone multi-stage gateway/Dockerfile remains the self-contained
-# local-verification image; keep its runtime contract in sync.
 # ============================================================
 ARG DEPS_IMAGE
 FROM ${DEPS_IMAGE}

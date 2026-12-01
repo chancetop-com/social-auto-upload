@@ -194,7 +194,7 @@ build_cache_acr_host() {
 
 # Print "<revision> <worktree-state>" from a locally built candidate image's
 # OCI labels. Fails when the image is missing, or when either label is absent
-# or invalid (for example the standalone verification image): an unknown
+# or invalid (for example an image built outside build-local.sh): an unknown
 # worktree state must never be treated as clean, because publishing a dirty
 # candidate would overwrite :latest.
 build_cache_local_image_meta() {

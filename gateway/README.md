@@ -103,7 +103,7 @@ The POSIX process fixture builds independent wheels, installs into directories c
 
 ## Linux Gateway image
 
-From the paired SAU source checkout, build the Gateway alone with `docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -t gateway-local:verify gateway`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves both ports (8080 and 8081) from one process, and accepts SIGTERM. Idle claims return an empty response during drain. Allow at least 45 seconds of Pod termination grace for the 20-second HTTP shutdown budget and cleanup.
+From the paired SAU source checkout, build the Gateway candidate with `./gateway/k8s/build-local.sh --platform linux/amd64`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves both ports (8080 and 8081) from one process, and accepts SIGTERM. Idle claims return an empty response during drain. Allow at least 45 seconds of Pod termination grace for the 20-second HTTP shutdown budget and cleanup.
 
 The cached local build, ACR publish, image-only rollout and one-command pipeline live in [`k8s/`](k8s/README.md). They build `gateway/` through a dependency cache layer and patch both the server container and the `provision` initContainer to the same digest-pinned image.
 
@@ -113,7 +113,7 @@ The cached local build, ACR publish, image-only rollout and one-command pipeline
 ./gateway/k8s/publish-and-deploy.sh --deploy --context FBRDevAKSCluster   # publish + deploy
 ```
 
-The built-image test requires Docker Desktop, OpenSSL, the Gateway test dependencies and a disposable PostgreSQL administrator that can create databases and roles. Set `GATEWAY_TEST_DATABASE_URL` to that admin's local URL. `GATEWAY_TEST_PG_HOST` and `GATEWAY_TEST_PG_PORT` can override the PostgreSQL address visible inside Docker (defaults to `host.docker.internal` and the admin URL port). Run `GATEWAY_TEST_IMAGE=gateway-local:verify python -m pytest -q gateway/tests/test_linux_image.py`. The test migrates a fresh database twice as its non-superuser owner, probes readiness, sends desktop requests through a temporary loopback TLS terminator, disconnects and stops active long polls, restarts the container, and checks the durable self-check receipt.
+The built-image test requires Docker Desktop, OpenSSL, the Gateway test dependencies and a disposable PostgreSQL administrator that can create databases and roles. Set `GATEWAY_TEST_DATABASE_URL` to that admin's local URL. `GATEWAY_TEST_PG_HOST` and `GATEWAY_TEST_PG_PORT` can override the PostgreSQL address visible inside Docker (defaults to `host.docker.internal` and the admin URL port). Run `GATEWAY_TEST_IMAGE="publish-task-gateway-candidate:$(git rev-parse HEAD)" python -m pytest -q gateway/tests/test_linux_image.py`. The test migrates a fresh database twice as its non-superuser owner, probes readiness, sends desktop requests through a temporary loopback TLS terminator, disconnects and stops active long polls, restarts the container, and checks the durable self-check receipt.
 
 ### Profile lease protocol
 

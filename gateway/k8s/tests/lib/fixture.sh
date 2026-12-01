@@ -9,7 +9,6 @@
 GATEWAY_FIXTURE_FILES=(
   .gitignore
   gateway/.dockerignore
-  gateway/Dockerfile
   gateway/pyproject.toml
   gateway/sau_gateway/__init__.py
   gateway/sau_gateway/__main__.py

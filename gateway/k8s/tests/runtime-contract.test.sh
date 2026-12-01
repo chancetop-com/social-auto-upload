@@ -17,7 +17,6 @@ GATEWAY_DIR="$(cd -- "$K8S_DIR/.." && pwd)"
 
 DOCKERFILE="$K8S_DIR/Dockerfile"
 DOCKERFILE_DEPS="$K8S_DIR/Dockerfile.deps"
-STANDALONE="$GATEWAY_DIR/Dockerfile"
 DOCKERIGNORE="$GATEWAY_DIR/.dockerignore"
 BUILD_LOCAL="$K8S_DIR/build-local.sh"
 BUILD_GATEWAY="$K8S_DIR/build-gateway.sh"
@@ -43,13 +42,6 @@ assert_contains "application layer runs the packaged entrypoint" "$DOCKERFILE" \
 assert_contains "application layer defaults to serve" "$DOCKERFILE" 'CMD ["serve"]'
 assert_contains "application layer records the source revision" "$DOCKERFILE" \
   "org.opencontainers.image.revision=\$SOURCE_REVISION"
-
-echo "standalone image parity"
-assert_contains "standalone image uses the same UID" "$STANDALONE" "USER 65532:65532"
-assert_contains "standalone image exposes both Gateway ports" "$STANDALONE" "EXPOSE 8080 8081"
-assert_contains "standalone image runs the packaged entrypoint" "$STANDALONE" \
-  'ENTRYPOINT ["publish-task-gateway-web-api"]'
-assert_contains "standalone image defaults to serve" "$STANDALONE" 'CMD ["serve"]'
 
 echo "build context"
 assert_contains ".dockerignore keeps the cached deps Dockerfile" "$DOCKERIGNORE" "!k8s/Dockerfile.deps"
