@@ -207,3 +207,6 @@ gateway/k8s/.build-provenance.*
 !gateway/k8s/lib/**
 !gateway/k8s/tests/lib/
 !gateway/k8s/tests/lib/**
+
+# Desktop release registration evidence (RELEASE_ID, tunnel log, PID)
+/.release-evidence/
