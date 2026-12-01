@@ -10,7 +10,8 @@ from sqlalchemy.types import DateTime
 
 from . import leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
-from .schema import Base, ClientDevice, ClientSession, DesktopSession, Occurrence, build_engine
+from .schema import AuthSession, Base, DesktopSession, Occurrence, build_engine
+from .session_cache import SessionCache
 
 
 class Missing(Exception):
@@ -18,18 +19,6 @@ class Missing(Exception):
 
 
 class Conflict(Exception):
-    pass
-
-
-class InvalidSessionToken(Exception):
-    pass
-
-
-class DeviceMismatch(Exception):
-    pass
-
-
-class DeviceRevoked(Exception):
     pass
 
 
@@ -149,6 +138,7 @@ class Store:
     def __init__(self, dsn: str):
         self.dsn = dsn
         self.engine = build_engine(dsn)
+        self.session_cache = SessionCache()
         self.lease_policy = leases.LeasePolicy.from_env()
         self.claim_seconds = int(os.environ.get("GATEWAY_CLAIM_TIMEOUT_SECONDS", 1800))
         self.result_seconds = int(os.environ.get("GATEWAY_RESULT_TIMEOUT_SECONDS", 1800))
@@ -159,94 +149,76 @@ class Store:
         return self.engine.begin()
 
     def close(self):
+        self.session_cache.close()
         self.engine.dispose()
 
     def ready(self):
         with self.connect() as db:
             db.execute(select(DesktopSession.client_id).limit(0))
-            db.execute(select(ClientDevice.active).limit(0))
-            db.execute(select(ClientSession.token).limit(0))
+            db.execute(select(AuthSession.token).limit(0))
 
     def create_auth_session(self, device_id, token=None, version=None):
+        """Create or refresh a kiosk-style session.
+
+        A known token is refreshed in place and may move to another device, exactly
+        like kiosk-app-api's SessionService. An unknown or absent token gets a new
+        one; callers persist the returned token.
+        """
         with self.connect() as db:
-            db.execute(
-                pg_insert(ClientDevice)
-                .values(device_id=device_id, active=True)
-                .on_conflict_do_nothing(index_elements=[ClientDevice.device_id])
-            )
-            device = one(
-                db.execute(
-                    select(ClientDevice.active)
-                    .where(ClientDevice.device_id == device_id)
-                    .with_for_update()
-                )
-            )
-            if device is None or not device["active"]:
-                raise DeviceRevoked()
+            session = None
+            changed = False
             if token is not None:
                 existing = one(
                     db.execute(
-                        select(
-                            ClientSession.token,
-                            ClientSession.device_id,
-                            ClientSession.active,
-                        ).where(ClientSession.token == token)
+                        select(AuthSession.token, AuthSession.device_id, AuthSession.version)
+                        .where(AuthSession.token == token)
+                        .with_for_update()
                     )
                 )
                 if existing is not None:
-                    if not existing["active"]:
-                        raise InvalidSessionToken()
+                    values = {}
                     if existing["device_id"] != device_id:
-                        raise DeviceMismatch()
-                    values = {"updated_at": func.clock_timestamp()}
-                    if version is not None:
+                        values["device_id"] = device_id
+                    if existing["version"] != version:
                         values["version"] = version
-                    db.execute(
-                        update(ClientSession)
-                        .where(ClientSession.token == token)
-                        .values(**values)
+                    if values:
+                        values["updated_at"] = func.clock_timestamp()
+                        db.execute(
+                            update(AuthSession).where(AuthSession.token == token).values(**values)
+                        )
+                        changed = True
+                    session = {"token": existing["token"], "deviceId": device_id}
+            if session is None:
+                new_token = uuid4()
+                db.execute(
+                    pg_insert(AuthSession).values(
+                        token=new_token,
+                        device_id=device_id,
+                        version=version,
                     )
-                    return {"token": existing["token"], "deviceId": existing["device_id"]}
-            revoked_session = db.execute(
-                select(1)
-                .where(
-                    ClientSession.device_id == device_id,
-                    ClientSession.active.is_(False),
                 )
-                .limit(1)
-            ).first()
-            if revoked_session is not None:
-                raise DeviceRevoked()
-            new_token = uuid4()
-            db.execute(
-                pg_insert(ClientSession).values(
-                    token=new_token,
-                    device_id=device_id,
-                    version=version,
-                    active=True,
-                )
-            )
-            return {"token": new_token, "deviceId": device_id}
+                session = {"token": new_token, "deviceId": device_id}
+                changed = True
+        if changed:
+            self.session_cache.put(session)
+        return session
 
     def auth_session(self, token):
+        cached = self.session_cache.get(token)
+        if cached is not None:
+            return cached
         with self.connect() as db:
             row = one(
                 db.execute(
-                    select(
-                        ClientSession.token,
-                        ClientSession.device_id,
-                    )
-                    .join(ClientDevice, ClientDevice.device_id == ClientSession.device_id)
-                    .where(
-                        ClientSession.token == token,
-                        ClientSession.active.is_(True),
-                        ClientDevice.active.is_(True),
-                    )
+                    select(AuthSession.token, AuthSession.device_id)
+                    .where(AuthSession.token == token)
                 )
             )
             if row is None:
                 return None
-            return {"token": row["token"], "deviceId": row["device_id"]}
+            session = {"token": row["token"], "deviceId": row["device_id"]}
+        self.session_cache.put(session)
+        return session
 
     def require_owner(self, session_id, client_id):
         # The owner is immutable for the lifetime of the session.

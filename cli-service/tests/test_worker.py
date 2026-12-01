@@ -29,6 +29,8 @@ async def test_reconnect_reports_pages_additions_removals_and_one_provider_offli
     def endpoint(request):
         body = json.loads(request.content)
         if request.url.host == "gateway.test":
+            if request.url.path == "/session":
+                return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
             assert_signed_post(request)
             assert "local-token" not in request.content.decode()
             snapshots.append(body)
@@ -76,7 +78,9 @@ async def test_run_resends_full_session_after_connection_loss(tmp_path):
         pass
 
     def gateway(request):
-        assert request.url.path == "/session"
+        if request.url.path == "/session":
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        assert request.url.path == "/session/report"
         reports.append(json.loads(request.content))
         if len(reports) == 1:
             raise httpx.ConnectError("fixture offline", request=request)
@@ -100,7 +104,9 @@ def test_location_hub_signature_matches_bytes_sent(monkeypatch):
     monkeypatch.setattr("sau_worker.auth.time.time_ns", lambda: 1734345555123000000)
     url = ("https://example.test:8443/prefix/a%2Fb?"
            "z=%E4%B8%AD%2F%2B&b=%20&%EE%80%80=2&c=%C2%A0&%F0%90%80%80=1&a=Sam%27s+%28%21%2A%7E%29&z=other")
-    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as client:
+    with httpx.Client(transport=httpx.MockTransport(
+            lambda req: httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+            if req.url.path == "/session" else httpx.Response(200))) as client:
         request = client.post(url, content='{ "caption":"雪" }'.encode(), auth=GatewayAuth.from_env(CLIENT_ENV)).request
     assert request.headers["x-hmac"] == "J3hdGakQ3aNbQWiGMwixK7dkywnlczCoID+Qzdzuwq8="
     assert request.headers["x-timestamp"] == "1734345555123"
@@ -116,10 +122,14 @@ def test_gateway_auth_exchanges_and_persists_session_token(tmp_path):
 
     def handler(request):
         calls.append((request.url.path, request.headers.get("x-session-token")))
-        if request.url.path == "/auth/session":
+        if request.url.path == "/session":
             assert request.headers.get("x-hmac")
             assert request.headers.get("x-timestamp")
-            return httpx.Response(200, json={"token": issued, "deviceId": json.loads(request.content)["deviceId"]})
+            body = json.loads(request.content)
+            assert body["device_id"]
+            assert body["version"]
+            assert "token" not in body
+            return httpx.Response(201, json={"token": issued})
         return httpx.Response(200, json={"ok": True})
 
     env = {
@@ -129,11 +139,38 @@ def test_gateway_auth_exchanges_and_persists_session_token(tmp_path):
     }
     auth = GatewayAuth.from_env(env)
     with httpx.Client(base_url="https://gateway.test", transport=httpx.MockTransport(handler)) as client:
-        assert client.post("/session", json={}, auth=auth).json() == {"ok": True}
+        assert client.post("/publish-task/claim", json={}, auth=auth).json() == {"ok": True}
         assert client.post("/publish-task/claim", json={}, auth=auth).json() == {"ok": True}
     assert calls == [
-        ("/auth/session", None),
-        ("/session", issued),
+        ("/session", None),
+        ("/publish-task/claim", issued),
         ("/publish-task/claim", issued),
     ]
     assert (state / "session-token").read_text() == issued
+
+
+def test_gateway_auth_refreshes_stored_token_without_replacing_it(tmp_path):
+    from sau_worker.auth import GatewayAuth
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "session-token").write_text(CLIENT_ENV["SAU_SESSION_TOKEN"])
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/session":
+            body = json.loads(request.content)
+            assert body["token"] == CLIENT_ENV["SAU_SESSION_TOKEN"]
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        return httpx.Response(200, json={"ok": True})
+
+    auth = GatewayAuth.from_env({
+        "SAU_CLIENT_ID": CLIENT_ENV["SAU_CLIENT_ID"],
+        "SAU_CLIENT_SECRET": CLIENT_ENV["SAU_CLIENT_SECRET"],
+        "SAU_INSTALL_ROOT": str(tmp_path),
+    })
+    with httpx.Client(base_url="https://gateway.test", transport=httpx.MockTransport(handler)) as client:
+        assert client.post("/publish-task/claim", json={}, auth=auth).json() == {"ok": True}
+    assert calls == ["/session", "/publish-task/claim"]
+    assert (state / "session-token").read_text() == CLIENT_ENV["SAU_SESSION_TOKEN"]

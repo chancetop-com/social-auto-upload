@@ -16,7 +16,7 @@ def desktop(api, capacity=3, machine=MACHINES[0]):
                                 {'platform': 'instagram', 'action': 'check'}],
                   providers=[{'provider': 'bitbrowser', 'available': True,
                               'profiles': [{'profileId': 'shared', 'name': 'Visible'}]}])
-    api.public.post('/session', json=report, auth=desktop_auth(machine)).raise_for_status()
+    api.public.post('/session/report', json=report, auth=desktop_auth(machine)).raise_for_status()
     return session
 
 

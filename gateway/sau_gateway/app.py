@@ -12,7 +12,7 @@ from .authentication import SignedRoute, session_signed_route, signing_key
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
 from .wakeups import Wakeups
-from .database import Conflict, DeviceMismatch, DeviceRevoked, InvalidSessionToken, Missing, Store
+from .database import Conflict, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
 
 
@@ -46,27 +46,6 @@ def create_apps(stopping: asyncio.Event):
     async def conflict(request, exc):
         return JSONResponse({"detail": "Session does not hold this claim"}, status_code=409)
 
-    @public.exception_handler(InvalidSessionToken)
-    async def invalid_session_token(request, exc):
-        return JSONResponse(
-            {"error_code": "INVALID_SESSION_TOKEN", "error_message": "Invalid session token", "status_code": 401},
-            status_code=401,
-        )
-
-    @public.exception_handler(DeviceMismatch)
-    async def device_mismatch(request, exc):
-        return JSONResponse(
-            {"error_code": "DEVICE_ID_NOT_MATCH", "error_message": "Device ID does not match session token", "status_code": 400},
-            status_code=400,
-        )
-
-    @public.exception_handler(DeviceRevoked)
-    async def device_revoked(request, exc):
-        return JSONResponse(
-            {"error_code": "DEVICE_REVOKED", "error_message": "Device is revoked", "status_code": 401},
-            status_code=401,
-        )
-
     @public.get("/health-check")
     @internal.get("/health-check")
     def ready():
@@ -76,11 +55,12 @@ def create_apps(stopping: asyncio.Event):
         store.ready()
         return {"status": "ready"}
 
-    @auth_router.post("/auth/session")
+    @auth_router.post("/session", status_code=201)
     def create_auth_session(body: CreateAuthSession):
-        return store.create_auth_session(body.deviceId, token=body.token, version=body.version)
+        session = store.create_auth_session(body.device_id, token=body.token, version=body.version)
+        return {"token": session["token"]}
 
-    @desktop.post("/session")
+    @desktop.post("/session/report")
     def report(session: Session, request: Request):
         client_id = request.state.client_id
         if session.installation and session.installation.machineId != client_id:

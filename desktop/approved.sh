@@ -100,19 +100,23 @@ else
     machine_id=$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')
     write_state_atomic "$root/state/machine-id" "$machine_id"
 fi
+session_token=
 if [ -f "$root/state/session-token" ]; then
     session_token=$(tr -d '[:space:]' < "$root/state/session-token")
     /usr/bin/perl -e 'die "Invalid session-token on disk\n" unless $ARGV[0] =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/' "$session_token"
-else
-    /usr/bin/perl -MJSON::PP -e 'print encode_json({deviceId=>$ARGV[0]})' "$machine_id" > "$stage/auth_req"
-    req POST /auth/session "$stage/auth_req" "$stage/auth_reply"
-    session_token=$(/usr/bin/perl -MJSON::PP -e '
-      local $/; open my $f,"<",$ARGV[0] or die $!;
-      my $r=decode_json(<$f>);
-      die "Invalid session token\n" unless ($r->{token} // "") =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/;
-      print $r->{token};' "$stage/auth_reply")
-    write_state_atomic "$root/state/session-token" "$session_token"
 fi
+/usr/bin/perl -MJSON::PP -e '
+  my ($id, $token) = @ARGV;
+  my $payload = {device_id => $id, version => "bootstrap"};
+  $payload->{token} = $token if defined($token) && length($token);
+  print encode_json($payload);' "$machine_id" "$session_token" > "$stage/auth_req"
+req POST /session "$stage/auth_req" "$stage/auth_reply"
+session_token=$(/usr/bin/perl -MJSON::PP -e '
+  local $/; open my $f,"<",$ARGV[0] or die $!;
+  my $r=decode_json(<$f>);
+  die "Invalid session token\n" unless ($r->{token} // "") =~ /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/;
+  print $r->{token};' "$stage/auth_reply")
+write_state_atomic "$root/state/session-token" "$session_token"
 export SAU_BOOTSTRAP_MACHINE_ID="$machine_id" SAU_BOOTSTRAP_SESSION_TOKEN="$session_token" SAU_BOOTSTRAP_MIGRATE="$migrating"
 current_rev=
 if [ -f "$root/program/release.revision" ]; then

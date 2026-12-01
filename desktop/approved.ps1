@@ -151,25 +151,26 @@ function Install-Approved([string]$Root) {
     $oldSessionToken = $env:SAU_BOOTSTRAP_SESSION_TOKEN
     $oldMigrate = $env:SAU_BOOTSTRAP_MIGRATE
     try {
-        $sessionToken = if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+        $existingToken = ""
+        if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
             $existingToken = [IO.File]::ReadAllText($tokenPath).Trim()
             if ($existingToken -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
                 throw 'Invalid session-token on disk'
             }
-            $existingToken
-        } else {
-            $authResp = Send-GatewayRequest $client POST "$gateway/auth/session" @{deviceId=$machineId}
-            try {
-                [void]$authResp.EnsureSuccessStatusCode()
-                $authReply = $authResp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-                $issuedToken = [string]$authReply.token
-                if ($issuedToken -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
-                    throw 'Invalid session token'
-                }
-                Write-AtomicText $tokenPath $issuedToken
-                $issuedToken
-            } finally { $authResp.Dispose() }
         }
+        $authBody = @{device_id=$machineId; version='bootstrap'}
+        if ($existingToken) { $authBody.token = $existingToken }
+        $authResp = Send-GatewayRequest $client POST "$gateway/session" $authBody
+        try {
+            [void]$authResp.EnsureSuccessStatusCode()
+            $authReply = $authResp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            $issuedToken = [string]$authReply.token
+            if ($issuedToken -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+                throw 'Invalid session token'
+            }
+            Write-AtomicText $tokenPath $issuedToken
+            $sessionToken = $issuedToken
+        } finally { $authResp.Dispose() }
         $env:SAU_BOOTSTRAP_MACHINE_ID = $machineId
         $env:SAU_BOOTSTRAP_SESSION_TOKEN = $sessionToken
         $env:SAU_BOOTSTRAP_MIGRATE = if ($migrating) { '1' } else { '0' }

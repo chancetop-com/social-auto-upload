@@ -15,8 +15,8 @@ def test_operator_sees_the_receipt_for_the_original_claim_after_restart(gateway)
     report = {"sessionId": session, "release": "0.1.0", "capacity": 1, "freeSlots": 1,
               "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
                   {"provider": "bitbrowser", "available": True, "profiles": [{"profileId": "window", "name": "Shop"}]}]}
-    assert gateway.internal.post("/session", json=report).status_code == 404
-    assert gateway.public.post("/session", json=report).json()["lastContactAt"]
+    assert gateway.internal.post("/session/report", json=report).status_code == 404
+    assert gateway.public.post("/session/report", json=report).json()["lastContactAt"]
     claim = {"sessionId": session, "waitSeconds": 0}
     assert gateway.public.post("/publish-task/claim", json=claim).json()["task"]["task"] == task
     assert gateway.public.post("/publish-task/claim", json=claim).json() == {"task": None}
@@ -36,7 +36,7 @@ def test_retired_version_fields_are_ignored_for_wire_compatibility(gateway):
     report = {"sessionId": session, "release": "0.1.0", "contractVersion": 1, "capacity": 1, "freeSlots": 1,
               "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
                   {"provider": "bitbrowser", "available": True, "profiles": [{"profileId": "window", "name": "Shop"}]}]}
-    gateway.public.post("/session", json=report).raise_for_status()
+    gateway.public.post("/session/report", json=report).raise_for_status()
     task = {"workflowId": "retired-fields", "release": "0.1.0", "contractVersion": 1,
             "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "window",
             "platform": "tiktok", "action": "check"}
@@ -50,7 +50,7 @@ def test_one_reported_free_slot_bounds_concurrent_claims(gateway):
     report = {"sessionId": session, "release": "0.1.0", "capacity": 3, "freeSlots": 1,
               "capabilities": [{"platform": "tiktok", "action": "check"}], "providers": [
                   {"provider": "adspower", "available": True, "profiles": [{"profileId": "a", "name": "Prep"}]}]}
-    gateway.public.post("/session", json=report).raise_for_status()
+    gateway.public.post("/session/report", json=report).raise_for_status()
     base = {"requiredCapability": "tiktok.check",
             "platform": "tiktok", "action": "check", "provider": "adspower", "profileId": "a"}
     for workflow, change in [("wrong-profile", {"profileId": "b"}),

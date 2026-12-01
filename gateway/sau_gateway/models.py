@@ -44,9 +44,9 @@ class Installation(WireModel):
 
 
 class CreateAuthSession(WireModel):
-    deviceId: UUID
+    device_id: UUID
+    version: Identifier
     token: UUID | None = None
-    version: Identifier | None = None
 
 
 class Session(WireModel):

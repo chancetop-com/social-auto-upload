@@ -1,15 +1,12 @@
 """Conformance with Kiosk/Location Hub HMAC + non-expiring session token authentication."""
 import base64
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.testclient import TestClient
-from sqlalchemy import update
 
 from gateway_fixture import MACHINES, desktop_auth
 from sau_gateway.authentication import SignedRoute
-from sau_gateway.database import Store
-from sau_gateway.schema import ClientDevice, ClientSession
 
 
 def test_kiosk_hmac_signature_without_required_client_id(monkeypatch):
@@ -50,21 +47,34 @@ def test_kiosk_hmac_signature_without_required_client_id(monkeypatch):
             assert client.post(path, headers=headers, content=body).json()["error_code"] == "INVALID_TIMESTAMP"
 
 
-def test_auth_session_token_lifecycle_and_revocation(gateway, gateway_env):
+def test_auth_session_token_lifecycle_follows_kiosk(gateway):
     owner_auth = desktop_auth(MACHINES[0])
     public = gateway.public
-    res = public.post("/auth/session", json={"deviceId": MACHINES[0], "version": "0.1.0"}, auth=owner_auth)
-    res.raise_for_status()
+    res = public.post("/session", json={"device_id": MACHINES[0], "version": "0.1.0"}, auth=owner_auth)
+    assert res.status_code == 201
+    assert set(res.json()) == {"token"}
     token = res.json()["token"]
-    assert res.json()["deviceId"] == MACHINES[0]
 
-    refreshed = public.post("/auth/session", json={"deviceId": MACHINES[0], "token": token, "version": "0.2.0"},
+    refreshed = public.post("/session", json={"device_id": MACHINES[0], "token": token, "version": "0.2.0"},
                             auth=owner_auth)
-    refreshed.raise_for_status()
+    assert refreshed.status_code == 201
     assert refreshed.json()["token"] == token
 
-    mismatch = public.post("/auth/session", json={"deviceId": MACHINES[1], "token": token}, auth=owner_auth)
-    assert mismatch.status_code == 400 and mismatch.json()["error_code"] == "DEVICE_ID_NOT_MATCH"
+    # Kiosk refreshes a known token onto the device id supplied with the request.
+    moved = public.post("/session", json={"device_id": MACHINES[1], "token": token, "version": "0.2.0"},
+                        auth=owner_auth)
+    assert moved.status_code == 201
+    assert moved.json()["token"] == token
+    pinned = desktop_auth(MACHINES[1])
+    pinned.session_token = token
+    assert public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
+                       auth=pinned).status_code == 404
+
+    # An unknown token is replaced, and the caller persists the returned token.
+    replacement = public.post("/session", json={"device_id": MACHINES[0], "token": str(uuid4()),
+                                                "version": "0.2.0"}, auth=owner_auth)
+    assert replacement.status_code == 201
+    assert replacement.json()["token"] != token
 
     # Auto-exchanged by GatewayAuth; reaches require_owner (404 for unknown sessionId).
     no_token = public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
@@ -77,7 +87,7 @@ def test_auth_session_token_lifecycle_and_revocation(gateway, gateway_env):
         from sau_worker.auth import GatewayAuth
         hmac_only = GatewayAuth(key=owner_auth.key, client_id=owner_auth.client_id,
                                 device_id=MACHINES[0], session_token=None)
-        # Send directly to /session without token by signing manually via _sign.
+        # Send directly to a protected route without a token by signing manually via _sign.
         req = raw.build_request("POST", "/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0})
         hmac_only._sign(req)
         r1 = raw.send(req)
@@ -88,21 +98,37 @@ def test_auth_session_token_lifecycle_and_revocation(gateway, gateway_env):
     finally:
         raw.close()
 
-    # Revoking in DB immediately rejects both /auth/session refresh and protected routes.
+
+def test_unchanged_refresh_does_not_rewrite_cache(gateway_env):
+    from sau_gateway.database import Store
+
+    class Recorder:
+        def __init__(self):
+            self.puts = []
+
+        def get(self, token):
+            return None
+
+        def put(self, session):
+            self.puts.append(session)
+
+        def close(self):
+            pass
+
     store = Store(gateway_env)
+    recorder = Recorder()
+    store.session_cache = recorder
     try:
-        with store.connect() as db:
-            db.execute(update(ClientSession).where(ClientSession.token == token).values(active=False))
+        first = store.create_auth_session(UUID(MACHINES[0]), version="0.1.0")
+        assert len(recorder.puts) == 1
+        same = store.create_auth_session(UUID(MACHINES[0]), token=first["token"], version="0.1.0")
+        assert same["token"] == first["token"]
+        assert len(recorder.puts) == 1
+        moved = store.create_auth_session(UUID(MACHINES[1]), token=first["token"], version="0.1.0")
+        assert moved["deviceId"] == UUID(MACHINES[1])
+        assert len(recorder.puts) == 2
     finally:
         store.close()
-    revoked_refresh = public.post("/auth/session", json={"deviceId": MACHINES[0], "token": token}, auth=owner_auth)
-    assert revoked_refresh.status_code == 401 and revoked_refresh.json()["error_code"] == "INVALID_SESSION_TOKEN"
-
-    pinned_auth = desktop_auth(MACHINES[0])
-    pinned_auth.session_token = token
-    revoked_use = public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
-                              auth=pinned_auth)
-    assert revoked_use.status_code == 401 and revoked_use.json()["error_code"] == "INVALID_SESSION_TOKEN"
 
 
 def test_clients_cannot_reuse_another_installations_session_or_rollout(gateway):
@@ -111,8 +137,8 @@ def test_clients_cannot_reuse_another_installations_session_or_rollout(gateway):
               "capacity": 1, "freeSlots": 1, "capabilities": [], "providers": []}
     owner, other = (desktop_auth(machine) for machine in MACHINES[:2])
     public = gateway.public
-    public.post("/session", json=report, auth=owner).raise_for_status()
-    assert public.post("/session", json=report, auth=other).status_code == 409
+    public.post("/session/report", json=report, auth=owner).raise_for_status()
+    assert public.post("/session/report", json=report, auth=other).status_code == 409
     assert public.post("/publish-task/claim", json={"sessionId": session_id, "waitSeconds": 0},
                        auth=other).status_code == 404
     discovery = {"machineId": MACHINES[0], "target": "macos-arm64"}
@@ -120,61 +146,3 @@ def test_clients_cannot_reuse_another_installations_session_or_rollout(gateway):
     assert public.post("/session/release/discover", json=discovery, auth=owner).status_code == 200
     assert public.post("/publish-task/claim", json={"sessionId": session_id, "waitSeconds": 0},
                        auth=owner).json() == {"task": None}
-
-
-def test_device_revocation_blocks_both_existing_tokens_and_fresh_issuance(gateway, gateway_env):
-    public = gateway.public
-    revoked_device = MACHINES[3]
-    first_auth = desktop_auth(revoked_device)
-    issued = public.post("/auth/session", json={"deviceId": revoked_device}, auth=first_auth)
-    issued.raise_for_status()
-    token_a = issued.json()["token"]
-    first_auth.session_token = token_a
-    assert public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
-                       auth=first_auth).status_code == 404
-
-    store = Store(gateway_env)
-    try:
-        with store.connect() as db:
-            db.execute(update(ClientDevice).where(ClientDevice.device_id == revoked_device).values(active=False))
-    finally:
-        store.close()
-
-    rejected_existing = public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
-                                    auth=first_auth)
-    assert rejected_existing.status_code == 401
-    assert rejected_existing.json()["error_code"] == "INVALID_SESSION_TOKEN"
-
-    rejected_reissue = public.post("/auth/session", json={"deviceId": revoked_device}, auth=desktop_auth(revoked_device))
-    assert rejected_reissue.status_code == 401
-    assert rejected_reissue.json()["error_code"] == "DEVICE_REVOKED"
-
-    rejected_reattach = public.post("/auth/session", json={"deviceId": revoked_device, "token": token_a},
-                                    auth=desktop_auth(revoked_device))
-    assert rejected_reattach.status_code == 401
-    assert rejected_reattach.json()["error_code"] == "DEVICE_REVOKED"
-
-    # Even if an operator only disabled client_session directly, re-issuance for that device is blocked.
-    session_revoked_device = MACHINES[4]
-    second_auth = desktop_auth(session_revoked_device)
-    second_res = public.post("/auth/session", json={"deviceId": session_revoked_device}, auth=second_auth)
-    second_res.raise_for_status()
-    second_auth.session_token = second_res.json()["token"]
-
-    store = Store(gateway_env)
-    try:
-        with store.connect() as db:
-            db.execute(
-                update(ClientSession)
-                .where(ClientSession.device_id == session_revoked_device)
-                .values(active=False)
-            )
-    finally:
-        store.close()
-
-    assert public.post("/publish-task/claim", json={"sessionId": str(uuid4()), "waitSeconds": 0},
-                       auth=second_auth).status_code == 401
-    blocked = public.post("/auth/session", json={"deviceId": session_revoked_device},
-                          auth=desktop_auth(session_revoked_device))
-    assert blocked.status_code == 401
-    assert blocked.json()["error_code"] == "DEVICE_REVOKED"

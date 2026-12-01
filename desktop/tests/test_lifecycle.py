@@ -50,7 +50,10 @@ def installation(tmp_path):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             data = json.loads(body)
-            if self.path.startswith(("/session", "/publish-task")):
+            if self.path == "/session":
+                assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
+                assert self.headers.get("x-session-token") is None
+            elif self.path.startswith(("/session/", "/publish-task")):
                 assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
                 assert self.headers.get("x-session-token") == CREDENTIALS["SAU_SESSION_TOKEN"]
             if self.path == "/browser/list":
@@ -59,10 +62,9 @@ def installation(tmp_path):
             elif not local.online:
                 self.send_error(503)
                 return
-            elif self.path == "/auth/session":
-                assert_signed(self.headers, "POST", "127.0.0.1", self.path, body)
-                reply = {"token": CREDENTIALS["SAU_SESSION_TOKEN"], "deviceId": data["deviceId"]}
             elif self.path == "/session":
+                reply = {"token": CREDENTIALS["SAU_SESSION_TOKEN"]}
+            elif self.path == "/session/report":
                 local.reports.append(data)
                 reply = {}
             elif self.path == "/publish-task/claim":

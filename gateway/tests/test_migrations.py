@@ -66,15 +66,16 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
                 )
             }
             assert "alembic_version" in tables
-            assert "client_device" in tables
-            assert "client_session" in tables
+            assert "sessions" in tables
+            assert "client_device" not in tables
+            assert "client_session" not in tables
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert len(Base.metadata.tables) == 10
+            assert len(Base.metadata.tables) == 9
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0002_client_sessions"
+            assert version == "0003_kiosk_sessions"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -151,7 +152,7 @@ def test_upgrade_from_3b089e5_initial_schema_adds_client_tables_without_drift():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0002_client_sessions"
+            assert version == "0003_kiosk_sessions"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-3b089e5'"
             ).fetchone()
@@ -399,12 +400,13 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
                 )
             }
             assert "alembic_version" in tables
-            assert "client_device" in tables
-            assert "client_session" in tables
+            assert "sessions" in tables
+            assert "client_device" not in tables
+            assert "client_session" not in tables
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_client_sessions"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_kiosk_sessions"
             release_columns = {
                 row[0]
                 for row in conn.execute(

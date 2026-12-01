@@ -337,8 +337,8 @@ def test_approved_sh_migrates_legacy_pre_session_token_install_and_preserves_sta
             assert_signed(self.headers, "POST", "127.0.0.1", self.path, raw)
             body = json.loads(raw)
             seen_requests.append((self.path, body))
-            if self.path == "/auth/session":
-                payload = {"token": str(uuid4()), "deviceId": body["deviceId"]}
+            if self.path == "/session":
+                payload = {"token": str(uuid4())}
             else:
                 payload = {
                     "approved": {
@@ -375,8 +375,9 @@ def test_approved_sh_migrates_legacy_pre_session_token_install_and_preserves_sta
     assert res.returncode != 0
     assert "unexpected-old-start" not in res.stderr
     assert "release revision or target" in res.stderr.lower()
-    assert [p for p, _ in seen_requests] == ["/auth/session", "/session/release/discover"]
-    assert seen_requests[0][1]["deviceId"] == machine_id
+    assert [p for p, _ in seen_requests] == ["/session", "/session/release/discover"]
+    assert seen_requests[0][1]["device_id"] == machine_id
+    assert seen_requests[0][1]["version"] == "bootstrap"
     assert seen_requests[1][1]["revision"] == old_rev
     assert (state / "cli/cookies.db").read_text() == "preserved"
     assert (state / "session-token").is_file()

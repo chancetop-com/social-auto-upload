@@ -5,9 +5,16 @@ import subprocess
 import sys
 import time
 
+import httpx
 import pytest
 
 from desktop.tests.signing_fixture import CLIENT_ID, CREDENTIALS, assert_signed
+
+
+def session_reply(request):
+    if request.url.path == "/session":
+        return httpx.Response(201, json={"token": CREDENTIALS["SAU_SESSION_TOKEN"]})
+    return None
 
 
 def test_staging_builds_runtime_and_probes_before_switch(tmp_path):
@@ -130,6 +137,8 @@ def test_grant_drains_before_staging_and_transient_error_does_not_switch(tmp_pat
 
     def send(request):
         assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
+        if (reply := session_reply(request)) is not None:
+            return reply
         if request.url.path.endswith("/discover"):
             return httpx.Response(200, json={"assignment": batch, "approved": None})
         phases.append(json.loads(request.content)["phase"])
@@ -173,6 +182,8 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
 
     async def post(request):
         body = json.loads(request.content)
+        if request.url.path == "/session":
+            return httpx.Response(201, json={"token": CREDENTIALS["SAU_SESSION_TOKEN"]})
         if request.url.path == "/session/release/progress":
             assert "client_id" not in body
             assert set(body) == {"releaseId", "batchId", "machineId", "phase", "sessionId"}
@@ -182,7 +193,7 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
                 pass
             else:
                 Progress.model_validate(body)
-        elif request.url.path == "/session":
+        elif request.url.path == "/session/report":
             try:
                 from sau_gateway.models import Session
             except ImportError:
@@ -252,8 +263,8 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
             wire_body = self.rfile.read(int(self.headers["Content-Length"]))
             assert_signed(self.headers, "POST", "127.0.0.1", self.path, wire_body)
             requests.append((self.path, json.loads(wire_body)))
-            if self.path == "/auth/session":
-                body = json.dumps({"token": str(uuid4()), "deviceId": requests[-1][1]["deviceId"]}).encode()
+            if self.path == "/session":
+                body = json.dumps({"token": str(uuid4())}).encode()
             else:
                 body = json.dumps(
                     {
@@ -304,14 +315,15 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
         finally:
             peer.shutdown()
     assert run.returncode, run.stdout
-    assert [path for path, _ in requests] == ["/auth/session", "/session/release/discover"]
-    assert requests[0][1]["deviceId"] == requests[1][1]["machineId"]
-    assert (root / "state/machine-id").read_text().strip() == requests[0][1]["deviceId"]
+    assert [path for path, _ in requests] == ["/session", "/session/release/discover"]
+    assert requests[0][1]["device_id"] == requests[1][1]["machineId"]
+    assert (root / "state/machine-id").read_text().strip() == requests[0][1]["device_id"]
     assert (root / "state/session-token").is_file()
     assert "release revision or target" in run.stderr.lower()
     assert not (root / "program").exists()
 
     # Retrying after an interrupted bootstrap reuses the persisted machine-id and session-token.
+    persisted_token = (root / "state/session-token").read_text().strip()
     requests.clear()
     with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
         thread = Thread(target=peer.serve_forever, daemon=True)
@@ -322,8 +334,9 @@ def test_approved_bootstrap_signs_discovery_and_validates_target(tmp_path, windo
         finally:
             peer.shutdown()
     assert retry.returncode, retry.stdout
-    assert [path for path, _ in requests] == ["/session/release/discover"]
-    assert requests[0][1]["machineId"] == (root / "state/machine-id").read_text().strip()
+    assert [path for path, _ in requests] == ["/session", "/session/release/discover"]
+    assert requests[0][1]["token"] == persisted_token
+    assert requests[1][1]["machineId"] == (root / "state/machine-id").read_text().strip()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX kill injection")
@@ -423,6 +436,8 @@ def test_late_validation_keeps_the_approved_installed_program(tmp_path):
 
     def gateway(request):
         assert request.method == "POST"
+        if (reply := session_reply(request)) is not None:
+            return reply
         if request.url.path == "/session/release/discover":
             return httpx.Response(200, json={"approved": approved, "assignment": None})
         assert request.url.path == "/session/release/progress"
@@ -592,6 +607,8 @@ def test_build_runtime_classifies_transient_build_dep_errors_and_caps_defect_rea
 
     def gateway(request):
         body = json.loads(request.content)
+        if (reply := session_reply(request)) is not None:
+            return reply
         if request.url.path == "/session/release/progress":
             posted.append(body)
             try:

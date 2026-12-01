@@ -88,7 +88,7 @@ def test_packaged_check_disconnect_and_shutdown(image_fixture, tmp_path):
     internal_port = int(docker('port', name, '8081/tcp').rsplit(':', 1)[1])
     with closing(client), tls_ingress(port, tmp_path) as (tls, _), httpx.Client(
             base_url=f'http://127.0.0.1:{internal_port}', trust_env=False) as internal:
-        tls.post('/session', json=report, auth=desktop).raise_for_status()
+        tls.post('/session/report', json=report, auth=desktop).raise_for_status()
         start = time.monotonic()
         assert tls.post('/publish-task/claim', json=claim, auth=desktop).json() == {'task': None}
         assert time.monotonic() - start >= 0.9
