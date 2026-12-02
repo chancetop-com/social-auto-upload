@@ -1,5 +1,6 @@
 """Control the paired runtime inside a user-level desktop install."""
 import csv
+import errno
 from importlib.metadata import version
 import json
 import os
@@ -15,9 +16,9 @@ from dotenv import dotenv_values, load_dotenv
 from . import __version__
 from .state import atomic_write, lock, read, write
 from .host import write_host
-from .rollout import assignment_for, ensure_machine_id, verify_image
+from .rollout import assignment_for, ensure_machine_id, prepare_legacy_runtime_link, macos_python_directory, verify_image
 from . import volume_login
-from .login import activate_volume_login, label, native_login, stop_volume_login
+from .login import activate_app_login, label, native_login, stop_app_login
 from .supervisor import claimed_worker, drain, interpreter, local_status, start, supervise
 from .__main__ import main as worker_main
 from .providers import DEFAULT_BASES
@@ -109,6 +110,20 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
 if [ "$#" = 1 ] && [ "$1" = run ] && [ -x "$root/release-host.sh" ]; then
     exec "$root/release-host.sh"
+fi
+if [ "$#" = 1 ] && [ "$1" = status ] && [ ! -x "$root/program/runtime/bin/python" ]; then
+    # The interpreter itself can be behind the state ACL. Use macOS's system
+    # Perl to describe what the invoking user can observe without reading state.
+    exec /usr/bin/perl -MJSON::PP -e '
+        my $root = shift;
+        my %status = map { $_ => undef } qw(running enabled claimReady activeCount capacity upgrade
+            pid workerPid sessionId lastExit nextAttempt release revision);
+        $status{root} = $root;
+        $status{launcherError} = -x "$root/state"
+            ? "Worker Python is missing or inaccessible. Check its target and permissions, then rerun bootstrap --migrate."
+            : "Permission denied accessing $root/state. Check ownership and ACLs. For a removable volume, allow SAU Worker in System Settings > Privacy & Security > Files & Folders.";
+        print encode_json(\\%status), chr(10);
+    ' "$root"
 fi
 if [ "${1:-}" = uninstall ]; then
     "$root/program/runtime/bin/python" -IB -m sau_worker.desktop "$@"
@@ -205,15 +220,20 @@ def install(root, revision, target):
             raise ValueError("Installer pin differs from the Gateway assignment")
         needs_replace = False
         if program.exists():
+            existing_python = installed_python(program)
             if (
                 (not marker.is_file() and not legacy_marker.is_file())
-                or installed_python(program) is None
+                or (existing_python is None and not (
+                    migrating and sys.platform == "darwin" and (program / "runtime/bin/python").is_symlink()))
                 or not (program / "release.json").is_file()
             ):
                 raise ValueError("Expected an existing paired desktop installation")
             if installed_revision(program) != revision:
                 if not migrating:
                     raise ValueError("Another release occupies this root; use the managed upgrade")
+                needs_replace = True
+            elif migrating and sys.platform == "darwin" and (existing_python is None or
+                    not existing_python.resolve().is_relative_to(macos_python_directory(root, os.environ))):
                 needs_replace = True
             elif not marker.is_file():
                 # Accept a 31c0f1b ZIP install and convert it to the source-pull layout.
@@ -260,36 +280,63 @@ def install(root, revision, target):
     return subprocess.call([interpreter(root), "-IB", "-m", "sau_worker.desktop", "start"], cwd=root)
 
 
+def desktop_status(root):
+    try:
+        apply_settings(root)
+        snapshot = local_status(root)
+    except OSError as exc:
+        if sys.platform != "darwin" or exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        # The CLI can execute while the shared state directory is inaccessible.
+        # Preserve unknowns instead of reporting that an unobservable worker is idle.
+        snapshot = dict.fromkeys(("running", "enabled", "claimReady", "activeCount", "capacity",
+                                  "upgrade", "pid", "workerPid", "sessionId", "lastExit", "nextAttempt"))
+        manifest = read(root / "program/release.json")
+        snapshot.update(root=str(root), release=manifest.get("version"), revision=manifest.get("revision"),
+                        launcherError=str(exc))
+    if sys.platform == "darwin" and snapshot["enabled"] is not False and not snapshot["running"]:
+        name = label(root)
+        token = volume_login.generation(volume_login.read_plist(volume_login.login_plist(name)))
+        if token and (error := volume_login.failure(root, name, token)):
+            snapshot["launcherError"] = error
+    return snapshot
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 3 and args[0] == "_verify":
-        verify_image(Path(sys.prefix).resolve().parent, {"revision": args[1], "target": args[2]})
+        image = Path(sys.prefix).resolve().parent
+        verify_image(image, {"revision": args[1], "target": args[2]})
+        if sys.platform == "darwin":
+            prepare_legacy_runtime_link(image)
         return 0
     if len(args) == 4 and args[0] == "install":
         return install(*args[1:])
     root = Path(sys.prefix).resolve().parents[1]
     if not (root / "program/release.json").is_file():
         raise ValueError("Run the installed cli-service launcher")
+    if args == ["status"]:
+        print(json.dumps(desktop_status(root)))
+        return 0
     apply_settings(root)
     state = root / "state"
     if args == ["_probe-install"]:
-        verify_image(root / "program", read(state / "upgrade.json"))
+        assignment = read(state / "upgrade.json")
+        verify_image(root / "program", assignment)
         return 0
-    if (args == ["_supervise"] and volume_login.on_volume(root) and
+    if (args == ["_supervise"] and sys.platform == "darwin" and
             not os.environ.get(volume_login.GENERATION) and (root / ".versions/switch").is_file()):
         # A legacy release-host just switched to this runtime. Register a
         # separate app job before exiting, even if the old job owns our PID.
         with lock(state / "control.lock") as acquired:
-            if acquired and not (state / "disabled").exists() and not (state / "uninstalled").exists():
-                activate_volume_login(root, handoff=True)
+            if (acquired and
+                    not (state / "disabled").exists() and not (state / "uninstalled").exists()):
+                activate_app_login(root, handoff=True)
         return 0
     if args in (["_supervise"], ["run"]):
         return supervise(root)
     if len(args) == 2 and args[0] == "_worker":
         return claimed_worker(root, args[1])
-    if args == ["status"]:
-        print(json.dumps(local_status(root)))
-        return 0
     controls = (["start"], ["stop"], ["disable"], ["enable"], ["restart"], ["restart", "--force"], ["uninstall"])
     if args in controls:
         force = args == ["restart", "--force"]
@@ -305,10 +352,8 @@ def main():
                     (state / "uninstalled").touch()
                     drain(root)
                     native_login(root, remove=True)
-                    if volume_login.on_volume(root):
-                        helper = volume_login.launcher_directory(label(root))
-                        if helper.is_dir():
-                            shutil.rmtree(helper)
+                    if sys.platform == "darwin":
+                        volume_login.remove_bundles(root, label(root))
                     for name in ("release-host.sh", "release-host.ps1", "verify-install.py"):
                         (root / name).unlink(missing_ok=True)
                     for name in (".versions", ".retired-release"):
@@ -321,8 +366,8 @@ def main():
                 (state / "disabled").touch()
             if args[0] in {"enable", "restart"}:
                 configure(state, os.environ)
-            if args == ["stop"] and volume_login.on_volume(root):
-                stop_volume_login(root)
+            if args == ["stop"] and sys.platform == "darwin":
+                stop_app_login(root)
             elif args[0] in {"stop", "disable", "restart"}:
                 drain(root)
             if args == ["disable"]:
@@ -331,10 +376,10 @@ def main():
                 (state / "disabled").unlink(missing_ok=True)
             if args[0] not in {"start", "enable", "restart"}:
                 return 0
-            if not volume_login.on_volume(root) or (state / "disabled").exists() or (state / "uninstalled").exists():
+            if sys.platform != "darwin" or (state / "disabled").exists() or (state / "uninstalled").exists():
                 print(json.dumps(start(root)))
                 return 0
-            login_generation = activate_volume_login(root)
+            login_generation = activate_app_login(root)
         # Consent can wait for a user. Allow stop/disable to cancel this start.
         print(json.dumps(start(root, login_generation=login_generation)))
         return 0

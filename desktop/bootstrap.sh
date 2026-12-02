@@ -102,8 +102,12 @@ install_pinned() (
     }
 
     export PYTHONDONTWRITEBYTECODE=1
-    "$uv_bin" venv --no-config --python "${SAU_PYTHON_VERSION:-3.11}" "$stage/image/runtime"
+    "$uv_bin" venv --managed-python --no-config --python "${SAU_PYTHON_VERSION:-3.11}" "$stage/image/runtime"
     py="$stage/image/runtime/bin/python"
+    /usr/bin/perl -MCwd=abs_path -e '
+        my ($py, $dir) = map { abs_path($_) } @ARGV;
+        die "Worker Python is outside UV_PYTHON_INSTALL_DIR\n" unless defined($py) && defined($dir) && index($py, "$dir/") == 0;
+    ' "$py" "$UV_PYTHON_INSTALL_DIR"
     if [ -n "${SAU_PIP_INDEX_URL:-}" ]; then
         uv_install lock "$uv_bin" pip install --no-config --python "$py" --only-binary :all: --require-hashes --default-index "$SAU_PIP_INDEX_URL" -r "$stage/source/desktop/requirements.lock"
         uv_install source "$uv_bin" pip install --no-config --python "$py" --no-deps --default-index "$SAU_PIP_INDEX_URL" "$stage/source" "$stage/source/cli-service"
@@ -147,11 +151,14 @@ for arg in "$@"; do
 done
 export SAU_BOOTSTRAP_MIGRATE
 if [ "$mode" = approved ]; then env_root=$arg1; else env_root=$arg2; fi
-env_file="${env_root:-$HOME/Library/Application Support/social-auto-upload}/state/.env"
+install_state="${env_root:-$HOME/Library/Application Support/social-auto-upload}/state"
+env_file="$install_state/.env"
+case "$install_state" in /*) ;; *) install_state="$PWD/$install_state" ;; esac
 if [ -f "$env_file" ] && [ "${SAU_BOOTSTRAP_ENV_LOADED:-}" != 1 ]; then
-    exec "$(find_uv)" run --no-project --script "$(dirname "$0")/bootstrap_env.py" \
-        "$env_file" /bin/sh "$0" "$@"
+    exec /usr/bin/perl "$(dirname "$0")/bootstrap_env.pl" "$env_file" /bin/sh "$0" "$@"
 fi
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$install_state/uv-cache}"
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$install_state/uv-python}"
 if [ "$mode" = approved ] || [ "$count" = 0 ]; then
     [ "$count" -le 1 ] || exit 2
     if [ "$count" = 1 ]; then set -- "$arg1"; else set --; fi

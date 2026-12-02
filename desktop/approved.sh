@@ -46,7 +46,7 @@ if [ -f "$root/cli-service" ]; then
         if [ -x "$candidate" ]; then py=$candidate; break; fi
     done
     if [ "$migrating" != 1 ] && [ -n "$py" ] && \
-       "$py" -IB -c "import sau_worker.auth as a, sys; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) else 1)" 2>/dev/null; then
+       "$py" -IB -c "import sau_worker.auth as a, sys; from pathlib import Path; sys.exit(0 if 'session_token' in getattr(a.GatewayAuth, '__dataclass_fields__', {}) and Path(sys.executable).resolve().is_relative_to(Path(sys.argv[1]).resolve()) else 1)" "$UV_PYTHON_INSTALL_DIR" 2>/dev/null; then
         exec "$root/cli-service" start
     fi
     migrating=1

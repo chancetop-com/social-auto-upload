@@ -12,11 +12,12 @@ import time
 import pytest
 
 from desktop.tests.native_login_fixture import stub_commands
+from desktop_fixture import write_login_settings
 from gateway_fixture import MACHINES, credentials, live_gateway
 from test_release_command import ROOT, run
 
 _FIXTURE_LOCK_PACKAGES = frozenset(
-    {"anyio", "certifi", "h11", "httpcore", "httpx", "idna", "typing-extensions"}
+    {"anyio", "certifi", "h11", "httpcore", "httpx", "idna", "python-dotenv", "typing-extensions"}
 )
 
 
@@ -132,7 +133,6 @@ def until(check, timeout=90):
 def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway_env):
     uv_bin = shutil.which("uv")
     assert uv_bin, "uv must be installed to run the source-pull rollout fixture"
-    python_bin = shutil.which("python3.11") or "3.11"
     uv_cache = os.environ.get("UV_CACHE_DIR") or subprocess.check_output(
         [uv_bin, "cache", "dir"], text=True
     ).strip()
@@ -169,7 +169,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
                 "PATH": stub_commands(home / "commands-bin"),
                 "SAU_REPO_URL": str(fixture_repo),
                 "SAU_UV_BIN": uv_bin,
-                "SAU_PYTHON_VERSION": python_bin,
+                "SAU_PYTHON_VERSION": "3.11",
                 "UV_CACHE_DIR": uv_cache,
                 "SAU_GATEWAY_URL": str(gateway.public.base_url),
                 **credentials(machine),
@@ -178,6 +178,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
                 "SAU_RELEASE_CHECK_PROFILE": name,
                 "SAU_RELEASE_CHECK_PLATFORM": "tiktok",
             }
+            write_login_settings(root, env)
             result = subprocess.run(
                 [ROOT / "desktop/bootstrap.sh", "--approved", root],
                 capture_output=True,

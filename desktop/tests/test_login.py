@@ -4,12 +4,13 @@ import xml.etree.ElementTree as ET
 from sau_worker.login import registration
 
 
-def test_native_registration_only_runs_in_browser_users_interactive_login(tmp_path):
+def test_native_registration_only_runs_in_browser_users_interactive_login(tmp_path, monkeypatch):
+    from sau_worker import volume_login
+    monkeypatch.setattr(volume_login, "prepare", lambda path, name: {"Label": name + ".app"})
     root = tmp_path / "Worker root"
     mac = plistlib.loads(registration(root, windows=False, user="fixture"))
     assert mac["LimitLoadToSessionType"] == "Aqua" and mac["RunAtLoad"]
-    assert mac["ProgramArguments"] == [str(root / "program/runtime/bin/python"),
-                                       "-IB", "-m", "sau_worker.desktop", "_supervise"]
+    assert mac["Label"].endswith(".app")
     assert not mac["KeepAlive"]["SuccessfulExit"]
     task = ET.fromstring(registration(root, windows=True, user="S-1-5-21-fixture"))
     def value(query):

@@ -6,7 +6,7 @@ To refresh the dependency lock deliberately, export the standalone CLI's pins wi
 
 ## Prerequisites: Git and uv
 
-Operators install two tools, `git` and `uv`. Python is not one of them: the bootstrap runs `uv venv --python "${SAU_PYTHON_VERSION:-3.11}"`, and `uv` downloads a managed CPython into its own directory when no matching interpreter is present, leaving the system and Homebrew Pythons untouched. Both projects declare `requires-python = ">=3.10,<3.13"`.
+Operators install two tools, `git` and `uv`. On macOS, bootstrap and managed rollouts require a uv-managed interpreter in the selected Python directory (by default `state/uv-python`). On Windows the bootstrap runs `uv venv --python "${SAU_PYTHON_VERSION:-3.11}"`, and `uv` downloads a managed CPython into its own directory when no matching interpreter is present. Both projects declare `requires-python = ">=3.10,<3.13"`.
 
 macOS:
 
@@ -26,7 +26,7 @@ git --version; uv --version # in a freshly opened shell
 
 Neither PATH edit is required. The bootstraps resolve `uv` from `SAU_UV_BIN`, then `PATH`, then `~/.local/bin/uv` (`%USERPROFILE%\.local\bin\uv.exe` on Windows), `/opt/homebrew/bin/uv` and `/usr/local/bin/uv`; set `SAU_UV_BIN` for any other location. A freshly installed `uv` only reaches a newly opened terminal window.
 
-`uv` must work before the bootstrap runs: it is invoked twice, once to load `state/.env` (`uv run --no-project --script bootstrap_env.py`) and once to create the runtime. The first install also needs network access for the interpreter (GitHub) and for dependencies (PyPI, or `SAU_PIP_INDEX_URL`, which the bootstrap passes as `--default-index`). Run `uv python install 3.11` to fetch the interpreter ahead of time.
+macOS loads the installation’s settings with the system Perl before invoking uv. Windows uses `uv run --no-project --script bootstrap_env.py` to load them. A fresh install downloads Python from GitHub and dependencies from PyPI or the configured `SAU_PIP_INDEX_URL`. To preinstall macOS Python for offline use, set `UV_PYTHON_INSTALL_DIR` to the same directory the installation will use and run `uv python install --no-bin 3.11`.
 
 ```sh
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
@@ -67,7 +67,7 @@ Omit the installation-root argument for `~/Library/Application Support/social-au
 
 For QA and UAT on the same desktop, install each worker in its own root and manage it with that root’s launcher. Each root runs one claiming worker. Set `SAU_GATEWAY_URL` for each installation. Two roots can also connect to the same Gateway.
 
-On macOS, installations under `/Volumes` use a separate local app for each install root. Allow its removable-volume request at first startup. See the [macOS external-volume instructions](macos.zh-CN.md#安装在可移动卷) for migration and login verification.
+Every macOS installation runs a signed app from its own `launcher/` directory. Its logs, state and default uv downloads stay under the selected root. macOS keeps the login registration in the user’s LaunchAgents directory. On removable volumes grant the app access when prompted. See the [macOS login instructions](macos.zh-CN.md#macos-启动应用与可移动卷) for migration, permission recovery and login verification.
 
 Bind QA and UAT to separate browser profiles and test accounts. When both workers use the same browser provider credentials and Local API, they report the same visible profiles. Each Gateway tracks profile leases in its own database, so two environments can assign work to the same profile if both bind it.
 

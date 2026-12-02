@@ -9,10 +9,10 @@ from uuid import uuid4
 
 from .children import Children
 from . import volume_login
-from .login import label, native_login, persist_volume_login, retire_legacy_jobs, start_browsers
+from .login import label, native_login, persist_app_login, retire_legacy_jobs, start_browsers
 from .state import held, lock, read, write
 from .worker import Settings
-from .rollout import start_monitor
+from .rollout import complete_legacy_runtime, start_monitor
 
 
 class Backoff:
@@ -73,8 +73,8 @@ def claimed_worker(root, generation):
 
 def supervise(root):
     state = root / "state"
-    external = volume_login.on_volume(root)
-    login_generation = os.environ.get(volume_login.GENERATION) if external else None
+    macos = sys.platform == "darwin"
+    login_generation = os.environ.get(volume_login.GENERATION) if macos else None
     if login_generation:
         plist = volume_login.login_plist(label(root))
         # bootstrap may return just as the app starts. Wait for control before
@@ -86,11 +86,26 @@ def supervise(root):
                             (state / "disabled").exists() or (state / "uninstalled").exists()):
                         return 0
                     (state / "volume-handoff-stopped").unlink(missing_ok=True)
-                    persist_volume_login(root)
+                    persist_app_login(root)
+                    if (root / ".versions/switch").is_file():
+                        from .desktop import launcher_script
+                        from .state import atomic_write
+                        entry = root / "cli-service"
+                        script = launcher_script(windows=False)
+                        if entry.is_file() and entry.read_text(encoding="utf-8") != script:
+                            atomic_write(entry, script, executable=True)
                     retire_legacy_jobs(root)
                     break
             time.sleep(.05)
         else:
+            return 0
+    if login_generation:
+        def current_login():
+            return (volume_login.generation(volume_login.read_plist(plist)) == login_generation and
+                    not (state / "disabled").exists() and not (state / "uninstalled").exists())
+        if complete_legacy_runtime(root, current_login):
+            return 75  # The release host re-enters through the newly published interpreter.
+        if not current_login():
             return 0
     with lock(state / "supervisor.lock", lifetime=True) as acquired:
         if not acquired or (state / "disabled").exists() or (state / "uninstalled").exists():
@@ -98,10 +113,10 @@ def supervise(root):
         if login_generation and volume_login.generation(volume_login.read_plist(plist)) != login_generation:
             # stop rotates the plist before draining; re-check under this lock.
             return 0
-        if external and not login_generation:
+        if macos and not login_generation:
             with lock(state / "control.lock") as can_register:
                 if can_register and not (state / "volume-handoff-stopped").exists():
-                    persist_volume_login(root)
+                    persist_app_login(root)
         generation = uuid4().hex
         status_file = state / "supervisor.json"
         status = {"generation": generation, "pid": os.getpid(), "workerPid": None,
@@ -221,10 +236,11 @@ def start(root, *, login_generation=None):
     state = root / "state"
     if not login_generation and ((state / "disabled").exists() or (state / "uninstalled").exists()):
         return local_status(root)
-    helper = volume_login.launcher_directory(label(root)) if volume_login.on_volume(root) else None
+    helper = volume_login.launcher_directory(root) if sys.platform == "darwin" else None
     expected = None
     if helper:
-        print("If prompted, allow SAU Worker to access the removable volume.", file=sys.stderr, flush=True)
+        if volume_login.on_volume(root):
+            print("If prompted, allow SAU Worker to access the removable volume.", file=sys.stderr, flush=True)
         expected = login_generation or native_login(root, start=True)
         plist = volume_login.login_plist(label(root))
     retry_at = 0
@@ -236,13 +252,15 @@ def start(root, *, login_generation=None):
         if (snapshot.get("pid") and held(state / "supervisor.lock") and
                 (not helper or snapshot.get("volumeLoginGeneration") == expected)):
             return {"root": str(root), "pid": snapshot["pid"]}
-        if helper:
-            error = volume_login.failure(helper)
+        if helper and time.monotonic() >= retry_at:
+            retry_at = time.monotonic() + .5
+            error = volume_login.failure(root, label(root), expected)
             if error:
                 raise ValueError(error)
         if time.monotonic() >= deadline:
             if helper:
-                raise ValueError(f"Supervisor did not start. Check {helper}/result and {helper}/launcher.log")
+                raise ValueError(f"Supervisor did not start. Open the SAU Worker app under {helper} in Finder to check access, "
+                                 f"then run cli-service start. When the volume is writable, see {state}/launcher.log.")
             raise ValueError("Supervisor did not start; see state/worker.log and the user's login task")
         if not helper and time.monotonic() >= retry_at:
             native_login(root, start=True)

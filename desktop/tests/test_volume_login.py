@@ -1,4 +1,5 @@
 from functools import partial
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from urllib.parse import unquote, urlparse
 
 import pytest
 
@@ -21,7 +23,7 @@ from desktop.tests.test_supervision import wait_for
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume login")
 
 
-def test_launchd_only_opens_internal_paths_and_reuses_same_signed_app(tmp_path, monkeypatch):
+def test_launchd_opens_the_installed_app_without_touching_worker_files(tmp_path, monkeypatch):
     root = tmp_path / "volume/QA root"
     (root / "state").mkdir(parents=True)
     (root / "state/machine-id").write_text(str(uuid4()))
@@ -31,13 +33,12 @@ def test_launchd_only_opens_internal_paths_and_reuses_same_signed_app(tmp_path, 
         if alias.exists() and alias.samefile("/Volumes"):
             assert volume_login.on_volume(alias / "disk/qa")
     assert not volume_login.on_volume(root)
-    monkeypatch.setattr(volume_login, "on_volume", lambda path: True)
     spec = plistlib.loads(login.registration(root, windows=False, user=None))
-    directory = volume_login.launcher_directory(login.label(root))
-    app = Path(spec["ProgramArguments"][4])
-    assert str(root) not in repr(spec)
-    assert spec["WorkingDirectory"] == str(directory)
-    assert spec["StandardOutPath"] == spec["StandardErrorPath"] == str(directory / "launcher.log")
+    directory = volume_login.launcher_directory(root)
+    app = Path(unquote(urlparse(spec["ProgramArguments"][4]).path))
+    assert spec["WorkingDirectory"] == "/"
+    assert "StandardOutPath" not in spec and "StandardErrorPath" not in spec
+    assert not (Path.home() / "Library/Application Support").exists()
     assert app.is_relative_to(directory)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     assert spec["AssociatedBundleIdentifiers"] == [info["CFBundleIdentifier"]]
@@ -54,6 +55,42 @@ def test_launchd_only_opens_internal_paths_and_reuses_same_signed_app(tmp_path, 
         assert plistlib.loads(login.registration(root, windows=False, user=None)) == spec
 
 
+def test_uninstall_preserves_unidentifiable_bundle_and_removes_owned_app(tmp_path, monkeypatch):
+    root = tmp_path / "worker"
+    (root / "state").mkdir(parents=True)
+    (root / "state/machine-id").write_text(str(uuid4()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    name = login.label(root)
+    spec = volume_login.prepare(root, name)
+    app = Path(unquote(urlparse(spec["ProgramArguments"][4]).path))
+    corrupt = root / "launcher/0123456789abcdef" / app.name / "Contents/Info.plist"
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_text('<?xml version="1.0"?><plist><dict>')
+    volume_login.remove_bundles(root, name)
+    assert corrupt.exists() and not app.exists()
+
+
+def test_control_script_reports_inaccessible_interpreter_without_python(tmp_path):
+    from sau_worker.desktop import launcher_script
+
+    root = tmp_path / "worker"
+    (root / "program/runtime/bin").mkdir(parents=True)
+    state = root / "state"
+    state.mkdir()
+    interpreter = state / "managed-python"
+    interpreter.symlink_to(sys.executable)
+    (root / "program/runtime/bin/python").symlink_to(interpreter)
+    cli = root / "cli-service"
+    cli.write_text(launcher_script(windows=False))
+    cli.chmod(0o700)
+    state.chmod(0)
+    try:
+        snapshot = json.loads(subprocess.check_output([cli, "status"], text=True))
+        assert snapshot["running"] is None and "ACL" in snapshot["launcherError"]
+    finally:
+        state.chmod(0o700)
+
+
 def test_replaces_loaded_legacy_agent_before_bootstrapping_new_one(tmp_path, monkeypatch):
     root = tmp_path / "disk/worker"
     (root / "state").mkdir(parents=True)
@@ -62,9 +99,11 @@ def test_replaces_loaded_legacy_agent_before_bootstrapping_new_one(tmp_path, mon
     plist = home / "Library/LaunchAgents" / (name + ".plist")
     plist.parent.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    plist.write_bytes(login.registration(root, windows=False, user=None))
-    monkeypatch.setattr(volume_login, "on_volume", lambda path: True)
+    plist.write_bytes(plistlib.dumps({"Label": name, "WorkingDirectory": str(root),
+                                     "ProgramArguments": [str(root / "release-host.sh")]}))
     monkeypatch.setattr(volume_login, "prepare", lambda path, name: {"WorkingDirectory": str(home)})
+    neighbor = plist.parent / "net.connexup.social-auto-upload.other.plist"
+    neighbor.write_text('<?xml version="1.0"?><plist><date>not-a-date</date></plist>')
     actions = []
     def launchctl(args, *, check=True):
         actions.append((args[1], args[-1]))
@@ -76,7 +115,7 @@ def test_replaces_loaded_legacy_agent_before_bootstrapping_new_one(tmp_path, mon
     monkeypatch.setattr(login, "native", launchctl)
     login.native_login(root, start=True)
     domain = f"gui/{os.getuid()}/{name}"
-    assert actions == [("print", domain + ".volume"), ("print", domain), ("bootout", domain),
+    assert actions == [("print", domain + ".app"), ("print", domain), ("bootout", domain),
                        ("bootstrap", str(plist))]
 
 
@@ -87,18 +126,22 @@ def test_launch_wrapper_opens_only_the_persisted_generation(tmp_path):
     volume_login.renew(spec)
     volume_login.save_plist(plist, spec)
     stub = tmp_path / "fake-open"
-    stub.write_text('#!/bin/sh\necho stopped > "$TEST_DIRECTORY/result"\n')
+    stub.write_text('#!/bin/sh\ntouch "$TEST_DIRECTORY/opened"\n')
     stub.chmod(0o700)
+    launchctl = tmp_path / "fake-launchctl"
+    launchctl.write_text('#!/bin/sh\n[ "$1" != getenv ] || echo "$SAU_VOLUME_LOGIN_GENERATION:stopped"\n')
+    launchctl.chmod(0o700)
     wrapper = volume_login.OPEN_APP.replace("/usr/bin/open", shlex.quote(str(stub)))
-    args = ["/bin/sh", "-c", wrapper, "job", "app", tmp_path, plist]
+    wrapper = wrapper.replace("/bin/launchctl", shlex.quote(str(launchctl)))
+    args = ["/bin/sh", "-c", wrapper, "job", "file:///volume/Worker.app", "key", plist]
     env = {**os.environ, **spec["EnvironmentVariables"], "TEST_DIRECTORY": str(tmp_path)}
     subprocess.run(args, check=True, env=env)
-    assert (tmp_path / "result").read_text().strip() == "stopped"
-    (tmp_path / "result").unlink()
+    assert (tmp_path / "opened").exists()
+    (tmp_path / "opened").unlink()
     volume_login.renew(spec)
     volume_login.save_plist(plist, spec)
     subprocess.run(args, check=True, env=env)
-    assert not (tmp_path / "result").exists()
+    assert not (tmp_path / "opened").exists()
 
 
 @pytest.fixture
@@ -106,7 +149,7 @@ def volume_installation(installation, monkeypatch, request):
     root, gateway, control = installation
     target = os.getenv("SAU_TEST_VOLUME_DIRECTORY")
     if not target:
-        pytest.skip("set SAU_TEST_VOLUME_DIRECTORY to a disposable mounted volume")
+        return root, gateway, control
     assert volume_login.on_volume(Path(target).resolve())
     scratch = TemporaryDirectory(dir=target, prefix="sau-login-test-")
     request.addfinalizer(scratch.cleanup)
@@ -117,8 +160,11 @@ def volume_installation(installation, monkeypatch, request):
 
 @pytest.mark.skipif(os.getenv("SAU_TEST_NATIVE_VOLUME_LOGIN") != "1",
                     reason="requires a logged-in macOS GUI session")
-def test_native_external_login_claims_without_terminal_and_detects_access_errors(volume_installation, tmp_path, monkeypatch):
+def test_native_app_login_claims_without_terminal_and_detects_access_errors(volume_installation, tmp_path, monkeypatch):
     root, gateway, cli = volume_installation
+    fake = tmp_path / "native/launchctl"
+    fake.unlink()
+    fake.symlink_to("/bin/launchctl")
     state = root / "state"
     identity = str(uuid4())
     (state / "machine-id").write_text(identity)
@@ -140,10 +186,10 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
     host.write_text(host.read_text().replace("set -eu", "set -eu\n" + environment + "\n" + gate))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     name = login.label(root)
-    directory = volume_login.launcher_directory(name)
+    directory = volume_login.launcher_directory(root)
     plist = volume_login.login_plist(name)
-    service = f"gui/{os.getuid()}/{name}.volume"
-    result_file = directory / "result"
+    service = f"gui/{os.getuid()}/{name}.app"
+    result_file = root / "state/launcher-result"
     env = {**os.environ, "HOME": str(tmp_path / "home")}
     gateway.ready = True
     gateway.ack.set()
@@ -156,15 +202,14 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
     def boot():
         subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", plist], check=True)
 
-    def wait_result(prefix):
+    def wait_state(phase):
         def matches():
-            try:
-                return result_file.read_text().startswith(prefix)
-            except FileNotFoundError:
-                return False
+            stored = subprocess.run(["/bin/launchctl", "getenv", volume_login.status_key(name)],
+                                    capture_output=True, text=True).stdout.strip()
+            return stored.split(":")[:2] == [volume_login.generation(volume_login.read_plist(plist)), phase]
         wait_for(matches, timeout=30)
 
-    alias = Path("/System/Volumes/Data/Volumes") / root.relative_to("/Volumes")
+    alias = Path("/System/Volumes/Data/Volumes") / root.relative_to("/Volumes") if volume_login.on_volume(root) else root
     if not alias.exists():
         alias = root
     assert login.label(alias) == name
@@ -173,7 +218,7 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
         wait_for(lambda: cli("status")["running"] and plist.is_file())
         old_pid = cli("status")["pid"]
         zip_plists = []
-        for spelling, executable in ((alias, "python3.11"), (Path("/volumes") / root.relative_to("/Volumes"), "python")):
+        for spelling, executable in ((alias, "python3.11"), (Path("/volumes") / root.relative_to("/Volumes"), "python")) if volume_login.on_volume(root) else ():
             if spelling == root or not spelling.exists():
                 continue
             old_name = login.path_label(spelling)
@@ -186,6 +231,7 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
 
         managed_pid = cli("start")["pid"]
         assert managed_pid != old_pid and foreground.wait(timeout=10) == 0
+        assert (state / "launcher.log").is_file()
         assert not any(path.exists() for path in zip_plists)
         assert cli("start", install_root=alias)["pid"] == managed_pid
         gateway.pending = True
@@ -222,30 +268,42 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
         spec = volume_login.read_plist(plist)
 
         identity_file.unlink()
-        assert launch(spec).returncode and result_file.read_text().startswith("unavailable:")
+        assert launch(spec).returncode
+        wait_state("unavailable")
         identity_file.write_text(str(uuid4()))
-        assert launch(spec).returncode and "different worker installation" in result_file.read_text()
+        assert launch(spec).returncode
+        wait_state("wrong-installation")
         identity_file.chmod(0)
         try:
             assert launch(spec).returncode == 0
-            message = volume_login.failure(directory)
-            assert str(identity_file) in message and "errno 13" in message and "ACL" in message
+            message = volume_login.failure(root, name, volume_login.generation(spec))
+            assert str(identity_file) in message and "ACL" in message
+            assert cli("status")["launcherError"] == message
         finally:
             identity_file.chmod(0o600)
+
+        state.chmod(0)
+        try:
+            assert launch(spec).returncode == 0
+            wait_state("permissions")
+            snapshot = cli("status")
+            assert snapshot["running"] is None and "ACL" in snapshot["launcherError"]
+        finally:
+            state.chmod(0o700)
 
         # Stop during a late mount. Neither a queued retry, an app returning
         # from consent, nor a host already spawned with the old ID may claim.
         identity_file.unlink()
-        result_file.unlink()
+        result_file.unlink(missing_ok=True)
         boot()
-        wait_result("unavailable:")
+        wait_state("unavailable")
         cli("stop", install_root=alias)
         new_spec = volume_login.read_plist(plist)
         assert volume_login.generation(new_spec) != volume_login.generation(spec)
         identity_file.write_text(identity)
         gateway.pending = True
         assert launch(spec).returncode == 0
-        subprocess.run(["/usr/bin/open", "-n", "-W", "-g", spec["ProgramArguments"][4], "--args",
+        subprocess.run(["/usr/bin/open", "-n", "-W", "-g", "-u", spec["ProgramArguments"][4], "--args",
                         "--sau-volume-login", volume_login.generation(spec)], check=True, timeout=15)
         subprocess.run([host], env={**env, **spec["EnvironmentVariables"]}, check=True, timeout=15)
         assert not cli("status")["running"] and len(gateway.results) == 2
@@ -253,14 +311,17 @@ def test_native_external_login_claims_without_terminal_and_detects_access_errors
 
         # Next GUI login reads the saved generation. A late mount resumes by
         # itself through launchd KeepAlive without an operator start.
-        identity_file.unlink()
         result_file.unlink(missing_ok=True)
-        boot()
-        wait_result("unavailable:")
         app_source = site / "sau_worker/volume-login.js"
         with app_source.open("a") as source:
             source.write("\n// Updated test release.\n")
-        identity_file.write_text(identity)
+        offline = root.with_name("temporarily offline")
+        root.rename(offline)
+        try:
+            boot()
+            wait_state("open-failed")
+        finally:
+            offline.rename(root)
         wait_for(lambda: len(gateway.results) == 3, timeout=75)
         refreshed = volume_login.read_plist(plist)
         assert volume_login.generation(refreshed) == volume_login.generation(new_spec)

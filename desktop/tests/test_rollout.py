@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -514,6 +515,77 @@ def test_resolve_repo_url_prefers_explicit_then_pat_https_then_ssh():
     )
 
 
+def fake_managed_venv(cmd, env):
+    assert "--managed-python" in cmd
+    python = Path(env["UV_PYTHON_INSTALL_DIR"]) / "bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.touch()
+    executable = Path(cmd[-1]) / "bin/python"
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    if not executable.exists():
+        executable.symlink_to(python)
+    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS release host")
+def test_switch_rebuilds_only_an_off_root_runtime_before_claim(tmp_path, monkeypatch):
+    from sau_worker import rollout
+
+    root = tmp_path / "worker"
+    (root / ".versions").mkdir(parents=True)
+    old_python = tmp_path / "other disk/python"
+    old_python.parent.mkdir()
+    old_python.touch()
+    runtime = root / ".versions/staging/image/runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin/python").symlink_to(old_python)
+    storage = root / "custom python"
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(storage))
+    assignment = {"revision": "a" * 40, "target": "macos-arm64"}
+    events = []
+
+    def build(actual_root, revision, target, image):
+        assert (actual_root, revision, target) == (root, assignment["revision"], assignment["target"])
+        fake_managed_venv(["uv", "venv", "--managed-python", image / "runtime"],
+                          {"UV_PYTHON_INSTALL_DIR": str(storage)})
+        events.append("build")
+
+    def check(image, assigned):
+        assert assigned == assignment and rollout.target_python(image).resolve().is_relative_to(storage)
+        assert (runtime / "bin/python").resolve() == old_python
+        events.append("probe")
+
+    (root / "state").mkdir()
+    rollout.write(root / "state/upgrade.json", assignment)
+    rollout.write(runtime.parent / "release.json", assignment)
+    rollout.prepare_legacy_runtime_link(runtime.parent)
+    runtime.parent.rename(root / "program")
+    runtime = root / "program/runtime"
+    assert runtime.readlink() == Path("runtime-bootstrap")
+    monkeypatch.setattr(rollout, "build_runtime", build)
+    monkeypatch.setattr(rollout, "probe", check)
+    with monkeypatch.context() as unavailable:
+        def offline(*_):
+            raise rollout.StageError("temporarily offline")
+        unavailable.setattr(rollout, "build_runtime", offline)
+        with pytest.raises(rollout.StageError, match="temporarily offline"):
+            rollout.complete_legacy_runtime(root, lambda: True)
+        assert runtime.readlink() == Path("runtime-bootstrap")
+        assert not (root / ".versions/rollback").exists()
+    with monkeypatch.context() as invalid:
+        def broken(*_):
+            raise rollout.ReleaseDefect("invalid paired package")
+        invalid.setattr(rollout, "build_runtime", broken)
+        assert rollout.complete_legacy_runtime(root, lambda: True)
+        assert runtime.readlink() == Path("runtime-bootstrap")
+        (root / ".versions/rollback").unlink()
+    assert not rollout.complete_legacy_runtime(root, lambda: False)
+    assert rollout.complete_legacy_runtime(root, lambda: True)
+    assert not rollout.complete_legacy_runtime(root, lambda: True)
+    assert (runtime / "bin/python").resolve().is_relative_to(storage)
+    assert events == ["build", "probe"]
+
+
 def test_build_runtime_classifies_transient_build_dep_errors_and_caps_defect_reason(tmp_path, monkeypatch):
     from uuid import uuid4
 
@@ -542,7 +614,7 @@ def test_build_runtime_classifies_transient_build_dep_errors_and_caps_defect_rea
     def run_for(mode):
         def fake_run(cmd, **kwargs):
             if cmd[1] == "venv":
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return fake_managed_venv(cmd, kwargs["env"])
             if "--require-hashes" in cmd:
                 if mode == "deps_network":
                     return subprocess.CompletedProcess(
@@ -645,7 +717,7 @@ def test_uv_hash_mismatch_is_a_release_defect_not_a_transient_retry(tmp_path, mo
 
     def fake_run(cmd, **kwargs):
         if cmd[1] == "venv":
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+            return fake_managed_venv(cmd, kwargs["env"])
         return subprocess.CompletedProcess(
             cmd,
             1,
@@ -694,7 +766,7 @@ def test_uv_offline_cache_miss_is_transient_but_an_online_solver_failure_is_a_de
 
         def fake_run(cmd, **kwargs):
             if cmd[1] == "venv":
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return fake_managed_venv(cmd, kwargs["env"])
             return subprocess.CompletedProcess(cmd, 1, "", stderr)
 
         monkeypatch.setattr("sau_worker.rollout.fetch_source", fake_fetch)

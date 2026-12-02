@@ -15,6 +15,7 @@ import venv
 
 import pytest
 
+from sau_worker.host import write_host
 from sau_worker.login import label
 
 from desktop.tests.test_supervision import wait_for
@@ -26,11 +27,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="native macOS l
 
 
 def login_registered(root):
-    service = f"gui/{os.getuid()}/{label(root)}"
-    launchctl = root.parent / "native/launchctl"
-    result = subprocess.run([launchctl, "print", service], env={"HOME": str(root.parent / "home")})
-    assert result.returncode in (0, 113)
-    return result.returncode == 0
+    plist = root.parent / "home/Library/LaunchAgents" / (label(root) + ".plist")
+    return plist.is_file()
 
 
 def test_launchctl_fixture_rejects_duplicate_plist_labels(tmp_path):
@@ -66,7 +64,13 @@ def installation(tmp_path):
         "    while not (root / 'finish').exists(): time.sleep(.03)\n"
         "    print('TikTok video upload submitted: fixture.mp4')\n")
     (root / "program/release.json").write_text(json.dumps(dict(revision="b"*40, version="0.1.0", target="macos-arm64")))
+    write_host(root, windows=False)
+    from sau_worker.desktop import launcher_script
+    launcher = root / "cli-service"
+    launcher.write_text(launcher_script(windows=False))
+    launcher.chmod(0o700)
     (root / "state").mkdir()
+    (root / "state/machine-id").write_text("d2035b11-8239-414a-af0e-5ed02878bb90")
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "native"
@@ -148,7 +152,9 @@ def installation(tmp_path):
         (root / "state/.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
         def control(*args, wait=True, install_root=root):
             py = install_root / "program/runtime/bin/python"
-            p = subprocess.Popen([py, "-IB", "-m", "sau_worker.desktop", *args], env=env, cwd=install_root,
+            command = ([py, "-IB", "-m", "sau_worker.desktop"] if args[0].startswith("_")
+                       else [install_root / "cli-service"])
+            p = subprocess.Popen([*command, *args], env=env, cwd=install_root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if not wait:
                 return p

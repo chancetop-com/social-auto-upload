@@ -24,6 +24,16 @@ def uv_cache_dir(uv):
         return None
 
 
+def write_login_settings(root, env):
+    """A GUI login receives the per-install settings, independent of the test shell."""
+    state = root / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / ".env").write_text("".join(
+        f"{key}={json.dumps(value, ensure_ascii=False)}\n" for key, value in env.items()
+        if key not in {"HOME", "PATH"}
+    ), encoding="utf-8")
+
+
 @contextmanager
 def bootstrapped_worker(root, build, revision):
     with ExitStack() as cleanup:
@@ -62,6 +72,7 @@ def bootstrapped_worker(root, build, revision):
                 assert completed.returncode == 0, completed.stderr
                 return json.loads(completed.stdout)
 
+            write_login_settings(selected, env)
             first = bootstrap(env)
             cleanup.callback(subprocess.run, [selected / "cli-service", "stop"], env=env, check=True, timeout=60, stdout=subprocess.DEVNULL)
             assert Path(first["root"]).samefile(selected)

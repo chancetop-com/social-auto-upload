@@ -13,11 +13,13 @@ def stub_commands(directory):
 
 NATIVE = """
 import json, os, plistlib, subprocess, sys
+from urllib.parse import unquote, urlparse
 from pathlib import Path
 home=Path(os.environ["HOME"])
 args=sys.argv[1:]
 with (home/'commands').open('a') as f: print(json.dumps([Path(sys.argv[0]).name,*args]), file=f)
 if Path(sys.argv[0]).name == 'open': sys.exit()
+if args[0] in ('getenv', 'unsetenv'): sys.exit()
 if args[0] == 'bootstrap':
     plist = Path(args[2])
     spec = plistlib.loads(plist.read_bytes())
@@ -35,7 +37,20 @@ else:
         registration.unlink(missing_ok=True)
         sys.exit()
     spec = plistlib.loads(registration.read_bytes())
-with open(spec["StandardOutPath"],"ab") as log:
-    subprocess.Popen(spec['ProgramArguments'],cwd=spec['WorkingDirectory'],stdout=log,stderr=log,
+command = spec['ProgramArguments']
+env = os.environ.copy()
+cwd = spec['WorkingDirectory']
+if spec['Label'].endswith('.app'):
+    app = Path(unquote(urlparse(command[4]).path))
+    info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
+    root = Path(info['SAUInstallRoot'])
+    cwd = root
+    env = {'HOME': str(home), 'PATH': os.environ['PATH'], **spec['EnvironmentVariables']}
+    command = [root/'release-host.sh']
+    output = root/'state/launcher.log'
+else:
+    output = spec['StandardOutPath']
+with open(output,"ab") as log:
+    subprocess.Popen(command,cwd=cwd,env=env,stdout=log,stderr=log,
                      stdin=subprocess.DEVNULL,start_new_session=True)
 """

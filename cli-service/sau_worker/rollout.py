@@ -16,6 +16,7 @@ import tarfile
 import threading
 from importlib.metadata import version
 from uuid import UUID, uuid4
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -290,6 +291,10 @@ def fetch_source(root, revision, destination, *, env=None):
         raise StageError(f"git archive failed: {stderr.strip()}")
 
 
+def macos_python_directory(root, env):
+    return Path(env.get("UV_PYTHON_INSTALL_DIR") or root / "state/uv-python").resolve()
+
+
 def build_runtime(root, revision, target, image, *, env=None):
     merged = dict(env if env is not None else os.environ)
     source = image.parent / "source"
@@ -306,9 +311,13 @@ def build_runtime(root, revision, target, image, *, env=None):
     runtime = image / "runtime"
     image.mkdir(parents=True, exist_ok=True)
     uv_env = {**merged, "PYTHONDONTWRITEBYTECODE": "1"}
+    macos = target.startswith("macos-")
+    if macos:
+        uv_env.setdefault("UV_CACHE_DIR", str(root / "state/uv-cache"))
+        uv_env["UV_PYTHON_INSTALL_DIR"] = str(macos_python_directory(root, merged))
 
     venv_run = subprocess.run(
-        [uv, "venv", "--no-config", "--python", python_version, str(runtime)],
+        [uv, "venv", *(["--managed-python"] if macos else []), "--no-config", "--python", python_version, str(runtime)],
         env=uv_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -319,6 +328,8 @@ def build_runtime(root, revision, target, image, *, env=None):
         raise StageError(f"uv venv failed: {venv_run.stderr.strip()}")
 
     venv_python = target_python(image)
+    if macos and not venv_python.resolve().is_relative_to(Path(uv_env["UV_PYTHON_INSTALL_DIR"]).resolve()):
+        raise StageError("Worker Python is outside UV_PYTHON_INSTALL_DIR")
     pip_cmd = [
         uv,
         "pip",
@@ -443,6 +454,62 @@ def probe(image, assignment):
         raise ReleaseDefect("Staged runtime cannot start its Python environment") from exc
     if result.returncode:
         raise ReleaseDefect("Staged revision failed its paired worker/CLI check")
+
+
+def prepare_legacy_runtime_link(image):
+    """A released builder calls the new _verify while its image is still private."""
+    staging = image.parent
+    if (image.name != "image" or staging.name != "staging" or staging.parent.name != ".versions"):
+        return
+    root = staging.parent.parent
+    runtime = image / "runtime"
+    if runtime.is_symlink() or target_python(image).resolve().is_relative_to(macos_python_directory(root, os.environ)):
+        return
+    # A relative pointer survives the old host's staged directory renames.
+    runtime.rename(image / "runtime-bootstrap")
+    runtime.symlink_to("runtime-bootstrap", target_is_directory=True)
+
+
+def complete_legacy_runtime(root, current_login):
+    """Build before claiming. A transient failure is retried by the login job."""
+    program = root / "program"
+    runtime = program / "runtime"
+    if not runtime.is_symlink() or runtime.readlink() != Path("runtime-bootstrap"):
+        return False
+    state = root / "state"
+    with lock(state / "install.lock") as acquired:
+        if not acquired:
+            raise StageError("Another installer is active; retrying the worker start")
+        if not current_login() or runtime.readlink() != Path("runtime-bootstrap"):
+            return False
+        assignment = read(state / "upgrade.json")
+        if not assignment or assignment["revision"] != read(program / "release.json").get("revision"):
+            raise StageError("Release assignment changed while preparing the worker runtime")
+        with TemporaryDirectory(dir=root / ".versions", prefix="managed-runtime-") as temporary:
+            image = Path(temporary) / "image"
+            defect = None
+            try:
+                build_runtime(root, assignment["revision"], assignment["target"], image)
+                probe(image, assignment)
+            except ReleaseDefect as exc:
+                defect = str(exc)
+            with lock(state / "control.lock") as control:
+                if not control:
+                    raise StageError("Another desktop maintenance operation is active")
+                if not current_login():
+                    return False
+                if defect is not None:
+                    _record_defect_log(root, assignment["revision"], "Managed runtime verification failed", defect)
+                    (root / ".versions/rollback").touch()
+                    return True  # Re-enter the release host to restore the previous program.
+                # Publish only a complete runtime. An interrupted build leaves
+                # the old pointer executable on APFS as well as HFS+.
+                installed = program / ("runtime-managed-" + uuid4().hex)
+                (image / "runtime").rename(installed)
+                link = Path(temporary) / "ready"
+                link.symlink_to(installed.name, target_is_directory=True)
+                link.replace(runtime)
+    return True
 
 
 def stage(root, assignment, *, builder=build_runtime, check=probe):
