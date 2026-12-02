@@ -25,6 +25,7 @@ GATEWAY_FIXTURE_FILES=(
   gateway/k8s/deploy-gateway.sh
   gateway/k8s/publish-and-deploy.sh
   gateway/k8s/lib/build-cache.sh
+  gateway/k8s/lib/acr-run.sh
   gateway/k8s/lib/json.sh
 )
 

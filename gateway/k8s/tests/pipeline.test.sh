@@ -186,6 +186,19 @@ assert_eq "forced rebuild submits one task" "$(acr_build_count)" 1
 assert_contains "requested platform reaches ACR" "$CALLS" "--platform linux/arm64"
 assert_contains "forced rebuild reaches task" "$CALLS" "--set refresh=force"
 
+for status in Running Succeeded Failed; do
+  : > "$CALLS"
+  # Put the publisher in its own process group, as in an interactive terminal.
+  (set -m; STUB_INTERRUPT_STATUS="$status" run "$FIXTURE_K8S/publish-and-deploy.sh" --deploy) >"$WORK/interrupt.log" 2>&1
+  assert_eq "interrupt during $status exits the publisher" "$?" 130
+  if [ "$status" = Running ]; then
+    assert_regex "interrupt cancels only this run" "$CALLS" '^az acr task cancel-run --registry [^ ]+ --run-id test42 '
+  else
+    assert_not_regex "interrupt skips a $status run" "$CALLS" '^az acr task cancel-run '
+  fi
+  assert_not_regex "interrupt stops before rollout" "$CALLS" '^kubectl '
+done
+
 for failure in STUB_TASK_FAIL=1 STUB_TASK_DIGEST=invalid; do
   reset_calls
   export "$failure"
@@ -365,6 +378,8 @@ echo "publish-and-deploy.sh: publish only"
 reset_calls
 run "$FIXTURE_K8S/publish-and-deploy.sh" >"$WORK/wrapper-publish.log" 2>&1
 assert_eq "wrapper publish exits 0" "$?" "0"
+assert_contains "wrapper displays the remote log" "$WORK/wrapper-publish.log" "streamed build output"
+assert_not_regex "a completed task is never canceled" "$CALLS" '^az acr task cancel-run '
 assert_contains "wrapper publishes the image" "$CALLS" "az acr run"
 assert_contains "wrapper prints the follow-up deploy command" "$WORK/wrapper-publish.log" \
   "To roll out this image:"

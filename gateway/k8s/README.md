@@ -53,6 +53,8 @@ Kubernetes.
 The task builds `k8s/Dockerfile` and pushes `app/publish-task-gateway-web-api:<tag>`.
 Clean publishes also tag the same image as `latest`. The wrapper deploys the digest
 returned by that specific task.
+The publisher streams the build log. Press Ctrl+C to cancel this run while it
+is queued or running. You can reopen its log with `az acr task logs -r FBRDevAcr --run-id <id>`.
 
 The `deps` stage installs the Python dependencies declared in `pyproject.toml`
 into a virtual environment. The `package` stage installs the Gateway source.

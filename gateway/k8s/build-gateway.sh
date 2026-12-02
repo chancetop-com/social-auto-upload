@@ -200,16 +200,16 @@ if [ "$LOCAL_MODE" -eq 1 ]; then
   if [ "$PUSH_LATEST" -eq 1 ]; then tags+=(--tag "$ACR_HOST/$IMAGE_NAME:latest"); fi
   docker buildx imagetools create --prefer-index=false "${tags[@]}" "$ACR_HOST/$IMAGE_NAME@$PUBLISHED_DIGEST"
 else
-  task=(az acr run --registry "$ACR_NAME" --platform "$PLATFORM"
+  task=(bash "$SCRIPT_DIR/lib/acr-run.sh" "$ACR_NAME" "$IMAGE_NAME" "$GIT_TAG" --platform "$PLATFORM"
     --file k8s/build-app.yaml --timeout 3600
-    --set "revision=$SOURCE_COMMIT" --set "image=$ACR_IMAGE"
-    --no-logs --query "(outputImages || properties.outputImages)[?repository=='$IMAGE_NAME' && tag=='$GIT_TAG'].digest | [0]" --output tsv)
+    --set "revision=$SOURCE_COMMIT" --set "image=$ACR_IMAGE")
   if [ "$REBUILD_CACHE" -eq 1 ]; then task+=(--set refresh=force); fi
   if [ "$PUSH_LATEST" -eq 1 ]; then
     task+=(--set "latestImage=$ACR_HOST/$IMAGE_NAME:latest")
   fi
   echo "Building $ACR_IMAGE"
-  PUBLISHED_DIGEST="$(cd "$CONTEXT_DIR" && "${task[@]}" .)"
+  (cd "$CONTEXT_DIR" && exec "${task[@]}" .) > "$BUILD_TMP/acr.digest"
+  PUBLISHED_DIGEST="$(cat "$BUILD_TMP/acr.digest")"
 fi
 
 if [[ ! "$PUBLISHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then

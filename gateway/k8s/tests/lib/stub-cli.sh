@@ -288,15 +288,43 @@ case "$tool" in
               shift 2 ;;
             --registry|--platform|--query|--output|--timeout) shift 2 ;;
             --file) file="$2"; shift 2 ;;
-            --no-logs) shift ;;
+            --no-wait) shift ;;
             -*) echo "unexpected task flag: $1" >&2; exit 2 ;;
             *) context="$1"; shift ;;
           esac
         done
         [ -f "$context/$file" ] && [ -f "$context/pyproject.toml" ] && [ -n "$image" ] || exit 2
         printf 'acr-build-context %s\n' "$(cd -- "$context" && pwd -P)" >> "$STUB_CALLS"
-        [ -z "${STUB_TASK_FAIL:-}" ] || exit 1
-        printf '%s\n' "${STUB_TASK_DIGEST:-sha256:$(hash_str "$image")}"
+        mkdir -p "$STUB_STATE/runs"
+        printf 'sha256:%s\n' "$(hash_str "$image")" > "$STUB_STATE/runs/test42"
+        echo 'WARNING: Queued a run with ID: test42' >&2
+        ;;
+      "acr task")
+        action="$1"
+        shift
+        run_id="" query=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            --query) query="$2"; shift 2 ;;
+            --registry|--output) shift 2 ;;
+            *) exit 2 ;;
+          esac
+        done
+        [ "$run_id" = test42 ] || exit 2
+        case "$action" in
+          logs)
+            echo 'streamed build output'
+            if [ -n "${STUB_INTERRUPT_STATUS:-}" ]; then kill -INT 0; fi ;;
+          cancel-run) [ "${STUB_INTERRUPT_STATUS:-}" = Running ] || exit 2 ;;
+          show-run)
+            case "$query" in
+              status*) if [ -n "${STUB_TASK_FAIL:-}" ]; then echo Failed; else echo "${STUB_INTERRUPT_STATUS:-Succeeded}"; fi ;;
+              *outputImages*) if [ -n "${STUB_TASK_DIGEST:-}" ]; then echo "$STUB_TASK_DIGEST"; else cat "$STUB_STATE/runs/test42"; fi ;;
+              *) exit 2 ;;
+            esac ;;
+          *) exit 2 ;;
+        esac
         ;;
       *)
         echo "stub az: unsupported command: $cmd $sub" >&2

@@ -192,7 +192,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-IMAGE_REF="$(GATEWAY_PRINT_PUBLISHED_IMAGE=1 "${PUBLISH_CMD[@]}")"
+# Keep the publisher in the foreground so it can finish handling terminal signals.
+published_ref_file="$(mktemp)"
+trap 'rm -f "$published_ref_file"' EXIT
+GATEWAY_PRINT_PUBLISHED_IMAGE=1 "${PUBLISH_CMD[@]}" > "$published_ref_file"
+IFS= read -r IMAGE_REF < "$published_ref_file"
 if [ "$DO_DEPLOY" -eq 1 ]; then
   "${DEPLOY_CMD[@]}" --image "$IMAGE_REF"
 else
