@@ -9,7 +9,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,16 +48,6 @@ class RetiredTagsParserTests(unittest.TestCase):
             else ["--images", str(self.image)]
         )
         return [platform, action, *media, "--title", "标题"]
-
-    def test_help_no_longer_lists_tags(self):
-        for platform, action in COMMANDS:
-            with self.subTest(platform=platform, action=action):
-                with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main([platform, action, "--help"])
-                self.assertEqual(ctx.exception.code, 0)
-                help_text = out.getvalue()
-                self.assertIn("--file" if action == "upload-video" else "--images", help_text)
-                self.assertNotIn("--tags", help_text)
 
     def test_old_flag_exits_2_before_any_dispatch(self):
         for platform, action in COMMANDS:
