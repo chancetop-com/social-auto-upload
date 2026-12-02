@@ -190,6 +190,23 @@ assert_contains "warm publish reports the deps cache hit" "$WORK/acr-warm.log" \
   "Cache HIT: ops/publish-task-gateway-web-api-deps:$DEPS_TAG"
 assert_eq "warm ACR publish builds only the application layer" "$(acr_build_count)" "1"
 
+reset_calls
+run "$FIXTURE_K8S/build-gateway.sh" --platform linux/arm64 >"$WORK/acr-new-tag.log" 2>&1
+assert_eq "a missing architecture tag in an existing repository can publish" "$?" "0"
+assert_eq "the new architecture builds its deps and application" "$(acr_build_count)" "2"
+
+for action in list show-tags; do
+  reset_calls
+  STUB_FAIL_ACR_QUERY="$action" run "$FIXTURE_K8S/build-gateway.sh" >"$WORK/acr-error.log" 2>&1
+  assert_eq "a failed $action query propagates its exit code" "$?" "17"
+  assert_eq "a failed $action query stops before building" "$(acr_build_count)" "0"
+done
+
+reset_calls
+STUB_FAIL_ACR_QUERY=show run "$FIXTURE_K8S/build-gateway.sh" --rebuild-cache >"$WORK/acr-verify.log" 2>&1
+assert_eq "reading the built dependency digest is mandatory" "$?" "17"
+assert_eq "a failed digest check stops before building the application" "$(acr_build_count)" "1"
+
 echo ""
 echo "build-gateway.sh: dirty worktree guard"
 printf '\n# dirty application source\n' >> "$FIXTURE/gateway/sau_gateway/app.py"

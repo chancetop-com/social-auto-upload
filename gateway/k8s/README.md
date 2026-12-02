@@ -86,6 +86,10 @@ the same deps tag (or rebuilds the local deps image with `--no-cache --pull`).
 It cannot be combined with `--local`; rebuild the candidate with
 `build-local.sh --rebuild-cache` first.
 
+For cache discovery, the publishing identity needs permission to list the ACR
+repository catalog and tags in the cache repositories. A failed lookup stops
+the publish. `--rebuild-cache` skips discovery and verifies each built digest.
+
 Set `BUILD_ACR` / `BUILD_ACR_HOST` to publish to another registry. The
 publisher looks up the login server when `BUILD_ACR` is not the default.
 

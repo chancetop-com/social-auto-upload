@@ -234,20 +234,39 @@ case "$tool" in
         action="${1:-}"
         shift || true
         image=""
+        repository=""
+        query=""
         while [ $# -gt 0 ]; do
           case "$1" in
             --image) image="$2"; shift 2 ;;
-            --name|--query|--output) shift 2 ;;
+            --repository) repository="$2"; shift 2 ;;
+            --query) query="$2"; shift 2 ;;
+            --name|--output) shift 2 ;;
             *) shift ;;
           esac
         done
-        file="$STUB_STATE/acr/$(safe "$image").digest"
+        if [ "$action" = "${STUB_FAIL_ACR_QUERY:-}" ]; then
+          echo "ACR query failed: $action" >&2
+          exit 17
+        fi
+        file="$STUB_STATE/acr/${image%:*}/${image##*:}.digest"
         case "$action" in
+          list|show-tags)
+            value=${query#"length([?@=='"}
+            value=${value%"'])"}
+            [ "$query" = "length([?@=='$value'])" ] || exit 2
+            if [ "$action" = list ]; then
+              if [ -d "$STUB_STATE/acr/$value" ]; then echo 1; else echo 0; fi
+            else
+              [ -d "$STUB_STATE/acr/$repository" ] || exit 1
+              if [ -f "$STUB_STATE/acr/$repository/$value.digest" ]; then echo 1; else echo 0; fi
+            fi
+            ;;
           show)
             if [ -f "$file" ]; then
               cat "$file"
             else
-              echo "ERROR: The tag '${image##*:}' could not be found." >&2
+              echo "ERROR: the specified tag does not exist." >&2
               exit 1
             fi
             ;;
@@ -289,7 +308,8 @@ case "$tool" in
           { echo "stub az: context has no pyproject.toml: $context" >&2; exit 2; }
         printf 'acr-build-context %s\n' "$(cd -- "$context" && pwd -P)" >> "$STUB_CALLS"
         for image in ${images[@]+"${images[@]}"}; do
-          printf '%s\n' "sha256:$(hash_str "$image")" > "$STUB_STATE/acr/$(safe "$image").digest"
+          mkdir -p "$STUB_STATE/acr/${image%:*}"
+          printf '%s\n' "sha256:$(hash_str "$image")" > "$STUB_STATE/acr/${image%:*}/${image##*:}.digest"
         done
         echo "Run ID: stub succeeded"
         ;;

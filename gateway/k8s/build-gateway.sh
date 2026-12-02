@@ -148,7 +148,6 @@ fi
 ACR_IMAGE="$ACR_HOST/$IMAGE_NAME:$GIT_TAG"
 
 BUILD_TMP="$(mktemp -d)"
-ERROR_FILE="$BUILD_TMP/acr-error"
 CONTEXT_DIR=""
 staging_tag=""
 staging_image=""
@@ -177,26 +176,31 @@ if [ "$LOCAL_MODE" -eq 0 ]; then
   DEPS_TAG="$(build_cache_deps_tag "$BUILD_TMP/context" "$PLATFORM")" || exit $?
 fi
 
-# Print the manifest digest for an ACR tag, or an empty line on a confirmed
-# repository/tag miss. Every other failure stops the publish.
-cache_digest() {
-  local ref="$1" digest message
-  if digest="$(az acr repository show --name "$ACR_NAME" --image "$ref" \
-      --query digest --output tsv --only-show-errors 2>"$ERROR_FILE")"; then
-    if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-      printf '%s\n' "$digest"
-      return 0
-    fi
+manifest_digest() {
+  local ref="$1" digest
+  digest="$(az acr repository show --name "$ACR_NAME" --image "$ref" \
+    --query digest --output tsv --only-show-errors)" || return $?
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     echo "build-gateway: invalid manifest digest for $ref" >&2
     return 2
   fi
-  message="$(cat "$ERROR_FILE")"
-  case "$message" in
-    *MANIFEST_UNKNOWN*|*NAME_UNKNOWN*|*"manifest unknown"*|*"repository name not known"*|*"The requested data does not exist."*|*"Error: repository not found"*|*"Error: tag not found"*|*"could not be found"*|*"is not found"*)
-      return 0 ;;
+  printf '%s\n' "$digest"
+}
+
+# Only a successful lookup with zero matches is a cache miss.
+cache_digest() {
+  local ref="$1" matches
+  matches="$(az acr repository list --name "$ACR_NAME" \
+    --query "length([?@=='${ref%:*}'])" --output tsv --only-show-errors)" || return $?
+  if [ "$matches" = 1 ]; then
+    matches="$(az acr repository show-tags --name "$ACR_NAME" --repository "${ref%:*}" \
+      --query "length([?@=='${ref##*:}'])" --output tsv --only-show-errors)" || return $?
+  fi
+  case "$matches" in
+    0) return 0 ;;
+    1) manifest_digest "$ref" ;;
+    *) echo "build-gateway: unexpected ACR match count for $ref: $matches" >&2; return 2 ;;
   esac
-  echo "build-gateway: failed to query $ref: $message" >&2
-  return 2
 }
 
 if [ "$LOCAL_MODE" -eq 1 ]; then
@@ -243,11 +247,7 @@ else
     echo "Building dependency cache: $DEPS_REF"
     (cd "$CONTEXT_DIR" && az acr build --registry "$ACR_NAME" --platform "$PLATFORM" \
       --image "$DEPS_REF" --file k8s/Dockerfile.deps --timeout 3600 .) >&2
-    DEPS_DIGEST="$(cache_digest "$DEPS_REF")" || exit $?
-    if [ -z "$DEPS_DIGEST" ]; then
-      echo "build-gateway: built $DEPS_REF but could not resolve its manifest" >&2
-      exit 1
-    fi
+    DEPS_DIGEST="$(manifest_digest "$DEPS_REF")" || exit $?
   else
     echo "Cache HIT: $DEPS_REF"
   fi
@@ -267,11 +267,7 @@ else
     app_args+=(--image "$IMAGE_NAME:latest")
   fi
   (cd "$CONTEXT_DIR" && "${app_args[@]}" .) >&2
-  PUBLISHED_DIGEST="$(cache_digest "$IMAGE_NAME:$GIT_TAG")" || exit $?
-  if [ -z "$PUBLISHED_DIGEST" ]; then
-    echo "build-gateway: publish did not return a manifest digest for $ACR_IMAGE" >&2
-    exit 1
-  fi
+  PUBLISHED_DIGEST="$(manifest_digest "$IMAGE_NAME:$GIT_TAG")" || exit $?
   echo "latest: $latest"
 fi
 
