@@ -67,6 +67,8 @@ Omit the installation-root argument for `~/Library/Application Support/social-au
 
 For QA and UAT on the same desktop, install each worker in its own root and manage it with that root’s launcher. Each root runs one claiming worker. Set `SAU_GATEWAY_URL` for each installation. Two roots can also connect to the same Gateway.
 
+On macOS, installations under `/Volumes` use a separate local app for each install root. Allow its removable-volume request at first startup. See the [macOS external-volume instructions](macos.zh-CN.md#安装在可移动卷) for migration and login verification.
+
 Bind QA and UAT to separate browser profiles and test accounts. When both workers use the same browser provider credentials and Local API, they report the same visible profiles. Each Gateway tracks profile leases in its own database, so two environments can assign work to the same profile if both bind it.
 
 A successful bootstrap prints its install root and supervisor PID. See the [Windows](windows.zh-CN.md) and [macOS](macos.zh-CN.md) operator guides for login setup and maintenance. The self-check prints the Gateway occurrence, the selected profile and the receipt. A valid session reports `cloudConnected=true`, `profileVisible=true`, `cliInvoked=true` and `platformLogin="valid"`. An unavailable Local API prints the selected provider name on standard error. A hidden profile reports no CLI invocation. A login challenge reports `platformLogin="login-required"`. The self-check has no publish step.

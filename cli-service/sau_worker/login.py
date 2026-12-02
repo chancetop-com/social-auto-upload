@@ -1,24 +1,32 @@
 """Per-user, interactive native login registration for one installed bundle."""
 import csv
 import hashlib
+from itertools import chain
 import os
 from pathlib import Path
 import plistlib
 import subprocess
 import xml.etree.ElementTree as ET
 
+from . import volume_login
+from .state import held, read
+
 
 WINDOWS = os.name == "nt"
 
 
-def label(root):
+def path_label(root):
     return "net.connexup.social-auto-upload." + hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+
+
+def label(root):
+    return path_label(volume_login.canonical_root(root))
 
 
 def registration(root, *, windows, user):
     host = root / ("release-host.ps1" if windows else "release-host.sh")
     if not windows:
-        return plistlib.dumps({
+        spec = {
             "Label": label(root), "RunAtLoad": True, "LimitLoadToSessionType": "Aqua",
             "KeepAlive": {"SuccessfulExit": False},
             "ProgramArguments": [str(host)] if host.exists() else [str(root / "program/runtime/bin/python"),
@@ -26,7 +34,10 @@ def registration(root, *, windows, user):
             "WorkingDirectory": str(root),
             "StandardOutPath": str(root / "state/worker.log"),
             "StandardErrorPath": str(root / "state/worker.log"),
-        })
+        }
+        if volume_login.on_volume(root):
+            spec.update(volume_login.prepare(root, label(root)))
+        return plistlib.dumps(spec)
     task = ET.Element("Task", version="1.2", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task")
     trigger = ET.SubElement(ET.SubElement(task, "Triggers"), "LogonTrigger")
     ET.SubElement(trigger, "UserId").text = user
@@ -53,6 +64,108 @@ def native(args, *, check=True):
                           stderr=subprocess.PIPE, check=check)
 
 
+def persist_volume_login(root):
+    # A managed rollout re-enters the supervisor directly through release-host.
+    # Publish the new plist for the next GUI login without unloading our own job.
+    path = volume_login.login_plist(label(root))
+    spec = plistlib.loads(registration(root, windows=False, user=None))
+    if volume_login.read_plist(path) != spec:
+        volume_login.save_plist(path, spec)
+
+
+def bootout(service):
+    if native(["/bin/launchctl", "print", service], check=False).returncode == 0:
+        native(["/bin/launchctl", "bootout", service])
+
+
+def retire_legacy_jobs(root, *, keep_loaded=False):
+    # The original LaunchAgent used the literal root, including any case or
+    # firmlink alias. Only retire our generated direct-host plists for this root.
+    name = label(root)
+    path = volume_login.login_plist(name)
+    domain = f"gui/{os.getuid()}/"
+    if not keep_loaded:
+        bootout(domain + name)
+    archived = volume_login.launcher_directory(name) / "legacy-login-items"
+    pattern = "net.connexup.social-auto-upload.*.plist"
+    for other in chain(path.parent.glob(pattern), archived.glob(pattern)):
+        if other == path:
+            continue
+        try:
+            spec = volume_login.read_plist(other)
+            directory = Path(spec["WorkingDirectory"])
+            if spec.get("ProgramArguments") not in (
+                    [str(directory / "release-host.sh")],
+                    [str(directory / "program/runtime/bin/python"), "-IB", "-m", "sau_worker.desktop", "_supervise"],
+                    [str(directory / "program/runtime/bin/python3.11"), "-IB", "-m", "sau_worker.desktop", "_supervise"]):
+                continue
+            if (directory.name.casefold() != root.name.casefold() or not directory.samefile(root)
+                    or other.stem != spec.get("Label")
+                    or other.stem != path_label(directory)):
+                continue
+        except (KeyError, OSError, plistlib.InvalidFileException):
+            continue
+        if keep_loaded:
+            if other.parent != archived:
+                # The old job may own the handoff process. Remove it from next
+                # login, but keep its identity for the app or operator to retire.
+                archived.mkdir(mode=0o700, parents=True, exist_ok=True)
+                other.replace(archived / other.name)
+        else:
+            bootout(domain + other.stem)
+            other.unlink(missing_ok=True)
+
+
+def stop_volume_login(root):
+    from .supervisor import drain
+    name = label(root)
+    path = volume_login.login_plist(name)
+    spec = volume_login.read_plist(path)
+    # An untagged legacy release host can be between interpreters during a
+    # switch. It must also observe stop if it requests a handoff later.
+    (root / "state/volume-handoff-stopped").touch(mode=0o600)
+    if not volume_login.generation(spec) and not (root / "state/disabled").exists() and (root / "state/machine-id").is_file():
+        spec = plistlib.loads(registration(root, windows=False, user=None))
+    if volume_login.generation(spec):
+        # Revoke in-flight apps before draining. Next login reads the new ID.
+        volume_login.renew(spec)
+        volume_login.save_plist(path, spec)
+    drain(root)
+    bootout(f"gui/{os.getuid()}/{name}.volume")
+    retire_legacy_jobs(root)
+
+
+def activate_volume_login(root, *, handoff=False):
+    from .supervisor import drain
+    fence = root / "state/volume-handoff-stopped"
+    if handoff and fence.exists():
+        return None
+    if not handoff:
+        fence.unlink(missing_ok=True)
+    name = label(root)
+    path = volume_login.login_plist(name)
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{name}.volume"
+    loaded = native(["/bin/launchctl", "print", service], check=False).returncode == 0
+    spec = plistlib.loads(registration(root, windows=False, user=None))
+    snapshot = read(root / "state/supervisor.json")
+    token = volume_login.generation(spec)
+    if (loaded and volume_login.read_plist(path) == spec and
+            snapshot.get("volumeLoginGeneration") == token and held(root / "state/supervisor.lock")):
+        return token
+    volume_login.renew(spec)
+    volume_login.save_plist(path, spec)
+    drain(root)
+    # During a managed handoff the caller may itself be inside the old job.
+    # That release host exits cleanly after the separate app job is registered.
+    retire_legacy_jobs(root, keep_loaded=handoff)
+    if loaded:
+        native(["/bin/launchctl", "bootout", service])
+    (volume_login.launcher_directory(name) / "result").unlink(missing_ok=True)
+    native(["/bin/launchctl", "bootstrap", domain, str(path)])
+    return volume_login.generation(spec)
+
+
 def native_login(root, *, remove=False, start=False):
     name = label(root)
     if WINDOWS:
@@ -77,6 +190,13 @@ def native_login(root, *, remove=False, start=False):
         service = f"{domain}/{name}"
         directory = Path.home() / "Library/LaunchAgents"
         plist = directory / (name + ".plist")
+        if volume_login.on_volume(root):
+            if remove:
+                bootout(service + ".volume")
+                retire_legacy_jobs(root)
+                plist.unlink(missing_ok=True)
+                return
+            return activate_volume_login(root)
         loaded = native(["launchctl", "print", service], check=False).returncode == 0
         if remove:
             if loaded:

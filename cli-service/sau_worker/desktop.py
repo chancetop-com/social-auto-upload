@@ -16,7 +16,8 @@ from . import __version__
 from .state import atomic_write, lock, read, write
 from .host import write_host
 from .rollout import assignment_for, ensure_machine_id, verify_image
-from .login import native_login
+from . import volume_login
+from .login import activate_volume_login, label, native_login, stop_volume_login
 from .supervisor import claimed_worker, drain, interpreter, local_status, start, supervise
 from .__main__ import main as worker_main
 from .providers import DEFAULT_BASES
@@ -274,6 +275,14 @@ def main():
     if args == ["_probe-install"]:
         verify_image(root / "program", read(state / "upgrade.json"))
         return 0
+    if (args == ["_supervise"] and volume_login.on_volume(root) and
+            not os.environ.get(volume_login.GENERATION) and (root / ".versions/switch").is_file()):
+        # A legacy release-host just switched to this runtime. Register a
+        # separate app job before exiting, even if the old job owns our PID.
+        with lock(state / "control.lock") as acquired:
+            if acquired and not (state / "disabled").exists() and not (state / "uninstalled").exists():
+                activate_volume_login(root, handoff=True)
+        return 0
     if args in (["_supervise"], ["run"]):
         return supervise(root)
     if len(args) == 2 and args[0] == "_worker":
@@ -296,6 +305,10 @@ def main():
                     (state / "uninstalled").touch()
                     drain(root)
                     native_login(root, remove=True)
+                    if volume_login.on_volume(root):
+                        helper = volume_login.launcher_directory(label(root))
+                        if helper.is_dir():
+                            shutil.rmtree(helper)
                     for name in ("release-host.sh", "release-host.ps1", "verify-install.py"):
                         (root / name).unlink(missing_ok=True)
                     for name in (".versions", ".retired-release"):
@@ -308,15 +321,23 @@ def main():
                 (state / "disabled").touch()
             if args[0] in {"enable", "restart"}:
                 configure(state, os.environ)
-            if args[0] in {"stop", "disable", "restart"}:
+            if args == ["stop"] and volume_login.on_volume(root):
+                stop_volume_login(root)
+            elif args[0] in {"stop", "disable", "restart"}:
                 drain(root)
             if args == ["disable"]:
                 native_login(root, remove=True)
             if args == ["enable"]:
                 (state / "disabled").unlink(missing_ok=True)
-            if args[0] in {"start", "enable", "restart"}:
+            if args[0] not in {"start", "enable", "restart"}:
+                return 0
+            if not volume_login.on_volume(root) or (state / "disabled").exists() or (state / "uninstalled").exists():
                 print(json.dumps(start(root)))
-            return 0
+                return 0
+            login_generation = activate_volume_login(root)
+        # Consent can wait for a user. Allow stop/disable to cancel this start.
+        print(json.dumps(start(root, login_generation=login_generation)))
+        return 0
     result = worker_main()
     if args and args[0] == "check" and result == 0:
         import argparse

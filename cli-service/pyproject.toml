@@ -22,4 +22,4 @@ include = ["sau_worker*"]
 pythonpath = ["."]
 
 [tool.setuptools.package-data]
-sau_worker = ["release-host.sh", "release-host.ps1"]
+sau_worker = ["release-host.sh", "release-host.ps1", "volume-login.js"]

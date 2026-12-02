@@ -8,7 +8,8 @@ import time
 from uuid import uuid4
 
 from .children import Children
-from .login import native_login, start_browsers
+from . import volume_login
+from .login import label, native_login, persist_volume_login, retire_legacy_jobs, start_browsers
 from .state import held, lock, read, write
 from .worker import Settings
 from .rollout import start_monitor
@@ -72,13 +73,41 @@ def claimed_worker(root, generation):
 
 def supervise(root):
     state = root / "state"
+    external = volume_login.on_volume(root)
+    login_generation = os.environ.get(volume_login.GENERATION) if external else None
+    if login_generation:
+        plist = volume_login.login_plist(label(root))
+        # bootstrap may return just as the app starts. Wait for control before
+        # taking the supervisor lock so stop/drain can always make progress.
+        while volume_login.generation(volume_login.read_plist(plist)) == login_generation:
+            with lock(state / "control.lock") as can_register:
+                if can_register:
+                    if (volume_login.generation(volume_login.read_plist(plist)) != login_generation or
+                            (state / "disabled").exists() or (state / "uninstalled").exists()):
+                        return 0
+                    (state / "volume-handoff-stopped").unlink(missing_ok=True)
+                    persist_volume_login(root)
+                    retire_legacy_jobs(root)
+                    break
+            time.sleep(.05)
+        else:
+            return 0
     with lock(state / "supervisor.lock", lifetime=True) as acquired:
         if not acquired or (state / "disabled").exists() or (state / "uninstalled").exists():
             return 0
+        if login_generation and volume_login.generation(volume_login.read_plist(plist)) != login_generation:
+            # stop rotates the plist before draining; re-check under this lock.
+            return 0
+        if external and not login_generation:
+            with lock(state / "control.lock") as can_register:
+                if can_register and not (state / "volume-handoff-stopped").exists():
+                    persist_volume_login(root)
         generation = uuid4().hex
         status_file = state / "supervisor.json"
         status = {"generation": generation, "pid": os.getpid(), "workerPid": None,
                   "lastExit": read(status_file).get("lastExit"), "nextAttempt": None}
+        if login_generation:
+            status["volumeLoginGeneration"] = login_generation
         write(status_file, status)
         quitting = False
 
@@ -188,19 +217,34 @@ def drain(root, force=False):
         time.sleep(.1)
 
 
-def start(root):
+def start(root, *, login_generation=None):
     state = root / "state"
-    if (state / "disabled").exists() or (state / "uninstalled").exists():
+    if not login_generation and ((state / "disabled").exists() or (state / "uninstalled").exists()):
         return local_status(root)
+    helper = volume_login.launcher_directory(label(root)) if volume_login.on_volume(root) else None
+    expected = None
+    if helper:
+        print("If prompted, allow SAU Worker to access the removable volume.", file=sys.stderr, flush=True)
+        expected = login_generation or native_login(root, start=True)
+        plist = volume_login.login_plist(label(root))
     retry_at = 0
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + (120 if helper else 15)
     while True:
+        if helper and volume_login.generation(volume_login.read_plist(plist)) != expected:
+            raise ValueError("This worker start was cancelled or superseded")
         snapshot = read(state / "supervisor.json")
-        if snapshot.get("pid") and held(state / "supervisor.lock"):
+        if (snapshot.get("pid") and held(state / "supervisor.lock") and
+                (not helper or snapshot.get("volumeLoginGeneration") == expected)):
             return {"root": str(root), "pid": snapshot["pid"]}
+        if helper:
+            error = volume_login.failure(helper)
+            if error:
+                raise ValueError(error)
         if time.monotonic() >= deadline:
+            if helper:
+                raise ValueError(f"Supervisor did not start. Check {helper}/result and {helper}/launcher.log")
             raise ValueError("Supervisor did not start; see state/worker.log and the user's login task")
-        if time.monotonic() >= retry_at:
+        if not helper and time.monotonic() >= retry_at:
             native_login(root, start=True)
             retry_at = time.monotonic() + 2
         time.sleep(.05)

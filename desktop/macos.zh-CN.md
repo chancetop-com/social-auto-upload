@@ -80,6 +80,24 @@ ctl="$INSTALL_ROOT/cli-service"
 
 安装根目录中的 `program` 存放配套运行时和版本清单，`cli-service` 是稳定入口；`state` 存放用户私有配置、日志和 `cli` 数据。更换版本走发布负责人的分批升级流程，等待排空、切换、无发布自检及 Gateway 确认。非迁移安装拒绝覆盖另一提交；从旧 ZIP 版本升级时加 `--migrate`。卸载删除本安装的程序、入口及登录项，保留 `state` 以便保管浏览器资料和配置。用户单独安装的 CLI 可继续使用。
 
+### 安装在可移动卷
+
+在浏览器用户的图形桌面运行安装器。新装 QA 时，将安装根目录设置为外盘上的固定绝对路径：
+
+```zsh
+INSTALL_ROOT="/Volumes/disk/social-media-auto-upload/qa/social-auto-upload"
+./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+"$INSTALL_ROOT/cli-service" status
+```
+
+当名为 SAU Worker 的应用请求访问可移动宗卷时，点按“允许”。每个安装目录使用独立的启动应用。启动应用本身更新后，如果 macOS 再次弹出授权请求，请为新版本确认。登录任务、启动应用和启动日志位于用户资料库，配套 CLI、运行时和 worker 状态仍在外盘。启动应用先核对安装的设备标识，再启动服务。外盘晚于登录挂载时会重试；请保持卷名与安装目录一致。正常使用和重新登录后均无需保留终端窗口。
+
+在目标 Mac 上退出并重新登录，挂载外盘后检查 `status` 中的 `running` 和 `claimReady`，然后用本手册的 `check` 验证接单和回执。若拒绝过授权，在系统设置中为对应的 SAU Worker 应用打开可移动宗卷权限，再执行 `"$INSTALL_ROOT/cli-service" start`。启动失败时可在 `~/Library/Application Support/social-auto-upload-launchers/<LaunchAgents 中该安装的 plist 文件名去掉 .plist>/` 查看 `result` 与 `launcher.log`；进入 worker 后仍使用安装目录里的 `state/worker.log`。
+
+安装目录可访问时，执行 `stop` 会取消本次登录中等待重试或等待授权的启动，并排空已经领取的任务。若外盘尚未挂载，盘上的控制命令要等到挂载后才能执行。执行 `start` 可以立即恢复，下次登录也会自动启动。旧版前台 worker 通过托管升级切换到新版本时会自动交给登录任务。对仍在前台运行的已更新安装，执行 `start` 也会排空前台进程并交接。看到 `permissions:` 和 `errno 13` 时，请按错误里的具体路径检查文件及父目录的所有权、读写权限和 ACL，修复后执行 `start`。
+
+旧版外盘安装遇到 `xpcproxy ... file-write-create ... worker.log` 时，先确认 Gateway 已批准含本修复的桌面提交，再从该版本的源码目录执行 `./desktop/bootstrap.sh --migrate --approved "$INSTALL_ROOT"`。原安装已停用时，用 `"$INSTALL_ROOT/cli-service" enable` 恢复。若曾把同一安装的设备身份迁移到内置盘，切换回外盘前先停用内置盘副本。
+
 ### 从 Gateway 首装和滚动升级
 
 在首次安装前选定一个已登录、允许运维自检的窗口。以下变量与 Gateway 地址、本机签名凭据和提供方 Key 一起由安装器保存。也可在已装节点成功运行上面的 `check` 命令，记住本次自检目标。
