@@ -47,7 +47,12 @@ def test_windows_scheduler_reinstall_start_disable_and_reenable_use_one_interact
     login.native_login(tmp_path, start=True)
     login.native_login(tmp_path, start=True)
     assert len(installed) == 1 and sum(c[1] == "/create" for c in command_log) == 1
+    second_root = tmp_path / "other install"
+    (second_root / "state").mkdir(parents=True)
+    login.native_login(second_root, start=True)
+    second_task = command_log[-1][command_log[-1].index("/tn") + 1]
+    assert len(installed) == 2
     login.native_login(tmp_path, remove=True)
-    assert not installed
+    assert set(installed) == {second_task}
     login.native_login(tmp_path, start=True)
-    assert len(installed) == 1 and command_log[-1][1] == "/run"
+    assert len(installed) == 2 and command_log[-1][1] == "/run"

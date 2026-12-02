@@ -1,6 +1,5 @@
 """Supervise one desktop worker and coordinate operator lifecycle commands."""
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -29,15 +28,6 @@ class Backoff:
         return delay
 
 
-def owner_directory():
-    if os.name == "nt":
-        directory = Path(os.environ["LOCALAPPDATA"]) / "social-auto-upload/.instance"
-    else:
-        directory = Path.home() / "Library/Caches/social-auto-upload"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return directory
-
-
 def interpreter(root):
     return root / "program/runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -57,42 +47,34 @@ def claimed_worker(root, generation):
     state = root / "state"
     # A replacement supervisor cannot start a second claiming process while an
     # orphaned worker finishes its command and attempts its original report.
-    with lock(owner_directory() / "claim.lock", lifetime=True) as acquired:
+    with lock(state / "worker.lock", lifetime=True) as acquired:
         if not acquired:
             return 1
         if ending(state, generation):
             return 0
-        with lock(state / "worker.lock", lifetime=True) as owns_root:
-            if not owns_root:
-                return 1
-            # Works when this supervisor has already died and Popen is gone.
-            # The marker addresses this unique worker birth, never a reused PID.
-            nonce = uuid4().hex
-            kill = state / ("force-" + nonce)
-            write(state / "worker-owner.json", {"nonce": nonce})
+        # Works when this supervisor has already died and Popen is gone.
+        # The marker addresses this unique worker birth, never a reused PID.
+        nonce = uuid4().hex
+        kill = state / ("force-" + nonce)
+        write(state / "worker-owner.json", {"nonce": nonce})
 
-            def check_force():
-                while not kill.exists():
-                    time.sleep(.1)
-                os._exit(125)
+        def check_force():
+            while not kill.exists():
+                time.sleep(.1)
+            os._exit(125)
 
-            threading.Thread(target=check_force, daemon=True).start()
-            os.environ["SAU_WORKER_GENERATION"] = generation
-            sys.argv = ["cli-service", "run"]
-            from .__main__ import main
-            return main()
+        threading.Thread(target=check_force, daemon=True).start()
+        os.environ["SAU_WORKER_GENERATION"] = generation
+        sys.argv = ["cli-service", "run"]
+        from .__main__ import main
+        return main()
 
 
 def supervise(root):
     state = root / "state"
-    owner = owner_directory()
-    with lock(owner / "supervisor.lock", lifetime=True) as owns_user, lock(state / "supervisor.lock", lifetime=True) as owns_root:
-        if not owns_user or not owns_root or (state / "disabled").exists() or (state / "uninstalled").exists():
+    with lock(state / "supervisor.lock", lifetime=True) as acquired:
+        if not acquired or (state / "disabled").exists() or (state / "uninstalled").exists():
             return 0
-        previous = read(owner / "owner.json").get("root")
-        if previous and previous != str(root) and (held(owner / "claim.lock") or Children(Path(previous) / "state").count()):
-            raise ValueError("A worker or CLI under another install root is still active")
-        write(owner / "owner.json", {"root": str(root)})
         generation = uuid4().hex
         status_file = state / "supervisor.json"
         status = {"generation": generation, "pid": os.getpid(), "workerPid": None,
@@ -136,9 +118,9 @@ def supervise(root):
                         # Popen refers to this child; the CLI registry uses per-process nonces.
                         if process is not None:
                             process.kill()
-                        elif not held(owner / "claim.lock"):
+                        elif not held(state / "worker.lock"):
                             children.terminate()
-                    if process is None and not held(owner / "claim.lock") and not children.count():
+                    if process is None and not held(state / "worker.lock") and not children.count():
                         status.update(workerPid=None, nextAttempt=None)
                         write(status_file, status)
                         if changing and not action and not (state / "disabled").exists():
@@ -151,7 +133,7 @@ def supervise(root):
                             if monitor:
                                 monitor[1].set()
                             return 0
-                elif process is None and time.monotonic() >= due and not held(owner / "claim.lock"):
+                elif process is None and time.monotonic() >= due and not held(state / "worker.lock"):
                     started = time.monotonic()
                     process = subprocess.Popen([interpreter(root), "-IB", "-m", "sau_worker.desktop", "_worker",
                                                 generation], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -210,9 +192,6 @@ def start(root):
     state = root / "state"
     if (state / "disabled").exists() or (state / "uninstalled").exists():
         return local_status(root)
-    owner = owner_directory()
-    if held(owner / "supervisor.lock") and read(owner / "owner.json").get("root") not in (None, str(root)):
-        raise ValueError("A desktop worker is already running under another installation")
     retry_at = 0
     deadline = time.monotonic() + 15
     while True:

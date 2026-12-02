@@ -4,6 +4,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,6 +15,8 @@ import venv
 
 import pytest
 
+from sau_worker.login import label
+
 from desktop.tests.test_supervision import wait_for
 from desktop.tests.signing_fixture import CREDENTIALS, assert_signed
 from desktop.tests.native_login_fixture import stub_commands
@@ -21,23 +25,45 @@ from desktop.tests.native_login_fixture import stub_commands
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="native macOS launcher fixture")
 
 
+def login_registered(root):
+    service = f"gui/{os.getuid()}/{label(root)}"
+    launchctl = root.parent / "native/launchctl"
+    result = subprocess.run([launchctl, "print", service], env={"HOME": str(root.parent / "home")})
+    assert result.returncode in (0, 113)
+    return result.returncode == 0
+
+
+def test_launchctl_fixture_rejects_duplicate_plist_labels(tmp_path):
+    env = {"HOME": str(tmp_path), "PATH": stub_commands(tmp_path / "native")}
+    domain = f"gui/{os.getuid()}"
+    spec = {"Label": "test.worker", "ProgramArguments": ["/usr/bin/true"],
+            "WorkingDirectory": str(tmp_path), "StandardOutPath": str(tmp_path / "worker.log")}
+    first, second = tmp_path / "qa.plist", tmp_path / "uat.plist"
+    for plist in (first, second):
+        plist.write_bytes(plistlib.dumps(spec))
+
+    subprocess.run(["launchctl", "bootstrap", domain, first], env=env, check=True)
+    duplicate = subprocess.run(["launchctl", "bootstrap", domain, second], env=env)
+    assert duplicate.returncode != 0
+    subprocess.run(["launchctl", "print", f"{domain}/test.worker"], env=env, check=True)
+
+
 @pytest.fixture
 def installation(tmp_path):
     root = tmp_path / "Worker root"
     runtime = root / "program/runtime"
     venv.EnvBuilder(symlinks=True).create(runtime)
-    py = runtime / "bin/python"
     site = next((runtime / "lib").glob("python*/site-packages"))
     code = Path(__file__).resolve().parents[2] / "cli-service"
     site.joinpath("worker.pth").write_text(str(code) + "\n" + str(Path(pytest.__file__).resolve().parents[1]) + "\n")
-    calls = root / "calls"
     release = root / "finish"
     site.joinpath("sau_cli.py").write_text(
         "import sys,time,os\nfrom pathlib import Path\nif sys.argv[1:] == ['--version']:\n    print('sau 0.1.0')\n"
         "elif sys.argv[1] == 'media' and '--wait' in sys.argv: sys.exit(0)\n"
         "else:\n"
-        f"    with Path({str(calls)!r}).open('a') as f: print(str(os.getpid())+' '+sys.argv[2],file=f)\n"
-        f"    while not Path({str(release)!r}).exists(): time.sleep(.03)\n"
+        "    root = Path(sys.prefix).parents[1]\n"
+        "    with (root / 'calls').open('a') as f: print(str(os.getpid())+' '+sys.argv[2],file=f)\n"
+        "    while not (root / 'finish').exists(): time.sleep(.03)\n"
         "    print('TikTok video upload submitted: fixture.mp4')\n")
     (root / "program/release.json").write_text(json.dumps(dict(revision="b"*40, version="0.1.0", target="macos-arm64")))
     (root / "state").mkdir()
@@ -70,6 +96,7 @@ def installation(tmp_path):
             elif self.path == "/publish-task/claim":
                 reply = {"task": None}
                 with local.mutex:
+                    local.poll_sessions.add(data["sessionId"])
                     if local.pending:
                         local.pending = False
                         local.claims.append(data["sessionId"])
@@ -109,7 +136,7 @@ def installation(tmp_path):
                 media=[{"url": "https://media.test/demo.mp4", "role": "video"}], caption="fixture")
     from types import SimpleNamespace
     local = SimpleNamespace(ready=False, online=True, pending=False, reports=[], claims=[], starts=[],
-                            results=[], leased=False, leases=[], mutex=threading.Lock(), ack=threading.Event(),
+                            results=[], leased=False, leases=[], poll_sessions=set(), mutex=threading.Lock(), ack=threading.Event(),
                             poll_entered=threading.Event(), allow_poll=threading.Event())
     local.allow_poll.set()
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as http:
@@ -119,8 +146,9 @@ def installation(tmp_path):
         config = {"SAU_GATEWAY_URL": url, **CREDENTIALS, "BITBROWSER_API_KEY": "test",
                   "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser"}
         (root / "state/.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
-        def control(*args, wait=True):
-            p = subprocess.Popen([py, "-IB", "-m", "sau_worker.desktop", *args], env=env, cwd=root,
+        def control(*args, wait=True, install_root=root):
+            py = install_root / "program/runtime/bin/python"
+            p = subprocess.Popen([py, "-IB", "-m", "sau_worker.desktop", *args], env=env, cwd=install_root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if not wait:
                 return p
@@ -170,7 +198,7 @@ def test_stop_waits_through_authorized_publish_and_result_then_allows_next_login
                             "receipt": {"outcome": "published", "cliInvoked": True, "exitCode": 0}}]
     stopped = cli("status")
     assert stopped["enabled"] and not stopped["running"] and not stopped["activeCount"]
-    assert (Path(root.parent / "home") / "registered").exists()
+    assert login_registered(root)
     login = cli("_supervise", wait=False)
     try:
         wait_for(lambda: len(set(r["sessionId"] for r in api.reports)) == 2)
@@ -222,14 +250,14 @@ def test_idle_crash_reconnect_disable_reboot_and_enable(installation):
     assert 0 < cli("status")["nextAttempt"] - time.time() <= 10
     cli("disable")
     assert not cli("status")["enabled"] and not cli("status")["running"]
-    assert not (root.parent / "home/registered").exists()
+    assert not login_registered(root)
     cli("_supervise")
     cli("start")
     assert not cli("status")["running"]
     cli("enable")
     wait_for(lambda: cli("status")["claimReady"])
     assert cli("status")["enabled"]
-    assert (root.parent / "home/registered").exists()
+    assert login_registered(root)
 
 
 def test_force_can_recover_a_busy_worker_after_supervisor_itself_dies(installation):
@@ -263,7 +291,7 @@ def test_uninstall_waits_for_report_then_removes_owned_program_only(installation
     api.ack.set()
     assert uninstall.wait(6) == 0
     assert not launcher.exists() and not (root / "program").exists()
-    assert not (root.parent / "home/registered").exists()
+    assert not login_registered(root)
     assert (root / "state/.env").is_file() and (root / "finish").exists()
 
 
@@ -302,24 +330,39 @@ def test_wake_rechecks_profiles_and_capacity_within_the_same_login(installation)
     assert cli("status")["activeCount"] == 0 and cli("status")["capacity"] == 1
 
 
-def test_second_install_root_cannot_claim_in_same_login_session(installation):
+def test_install_roots_claim_and_stop_independently_in_the_same_login(installation):
     root, api, cli = installation
-    api.ready = True
-    cli("start")
-    wait_for(lambda: cli("status")["claimReady"])
     other = root.parent / "Other install"
-    venv.EnvBuilder(symlinks=True).create(other / "program/runtime")
-    (other / "state").mkdir()
-    (other / "state/.env").write_bytes((root / "state/.env").read_bytes())
-    (other / "program/release.json").write_bytes((root / "program/release.json").read_bytes())
-    old_site = next((root / "program/runtime/lib").glob("python*/site-packages"))
-    new_site = next((other / "program/runtime/lib").glob("python*/site-packages"))
-    (new_site / "worker.pth").write_bytes((old_site / "worker.pth").read_bytes())
-    env = {"HOME": str(root.parent / "home"), "PATH": str(root.parent / "native") + ":/usr/bin:/bin"}
-    run = subprocess.run([other / "program/runtime/bin/python", "-IB", "-m", "sau_worker.desktop", "start"],
-                         env=env, cwd=other, text=True, capture_output=True, timeout=6)
-    assert run.returncode != 0 and "another installation" in run.stderr
-    assert len({r["sessionId"] for r in api.reports}) == 1 and cli("status")["claimReady"]
+    # Copy the fresh fixture before either root generates its identity or takes a lock.
+    shutil.copytree(root, other, symlinks=True)
+    api.ready = True
+    first = cli("start")
+    try:
+        second = cli("start", install_root=other)
+        assert first["pid"] != second["pid"]
+        wait_for(lambda: len(api.poll_sessions) == 2)
+        assert cli("start") == first
+        assert cli("start", install_root=other) == second
+        survivor = cli("status", install_root=other)
+        assert survivor["claimReady"] and cli("status")["claimReady"]
+
+        assert login_registered(root) and login_registered(other)
+        cli("disable")
+        assert not cli("status")["running"]
+        assert not login_registered(root)
+        assert login_registered(other)
+        api.ack.set()
+        (other / "finish").touch()
+        api.pending = True
+        wait_for(lambda: api.results)
+        assert api.claims == [survivor["sessionId"]]
+        assert api.results[0]["receipt"]["outcome"] == "published"
+        assert cli("status", install_root=other)["workerPid"] == survivor["workerPid"]
+        assert (other / "calls").is_file() and not (root / "calls").exists()
+    finally:
+        api.ack.set()
+        (other / "finish").touch()
+        cli("stop", install_root=other)
 
 
 def test_draining_worker_keeps_original_lease_until_its_cli_finishes(installation):

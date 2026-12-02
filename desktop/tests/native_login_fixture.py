@@ -18,11 +18,23 @@ home=Path(os.environ["HOME"])
 args=sys.argv[1:]
 with (home/'commands').open('a') as f: print(json.dumps([Path(sys.argv[0]).name,*args]), file=f)
 if Path(sys.argv[0]).name == 'open': sys.exit()
-registration=home/'registered'
-if args[0]=='print': sys.exit(0 if registration.exists() else 113)
-if args[0]=='bootout': registration.unlink(missing_ok=True); sys.exit()
-if args[0]=='bootstrap': registration.write_text(args[2])
-spec=plistlib.loads(Path(registration.read_text()).read_bytes())
+if args[0] == 'bootstrap':
+    plist = Path(args[2])
+    spec = plistlib.loads(plist.read_bytes())
+    registration = home / ('registered-' + spec['Label'])
+    try:
+        registration.hardlink_to(plist)
+    except FileExistsError:
+        sys.exit(1)
+else:
+    label = args[-1].rsplit('/', 1)[-1]
+    registration = home / ('registered-' + label)
+    if args[0] == 'print':
+        sys.exit(0 if registration.exists() else 113)
+    if args[0] == 'bootout':
+        registration.unlink(missing_ok=True)
+        sys.exit()
+    spec = plistlib.loads(registration.read_bytes())
 with open(spec["StandardOutPath"],"ab") as log:
     subprocess.Popen(spec['ProgramArguments'],cwd=spec['WorkingDirectory'],stdout=log,stderr=log,
                      stdin=subprocess.DEVNULL,start_new_session=True)
