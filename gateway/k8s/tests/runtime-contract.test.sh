@@ -16,25 +16,17 @@ GATEWAY_DIR="$(cd -- "$K8S_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib/assert.sh"
 
 DOCKERFILE="$K8S_DIR/Dockerfile"
-DOCKERFILE_DEPS="$K8S_DIR/Dockerfile.deps"
 DOCKERIGNORE="$GATEWAY_DIR/.dockerignore"
 BUILD_LOCAL="$K8S_DIR/build-local.sh"
 BUILD_GATEWAY="$K8S_DIR/build-gateway.sh"
 DEPLOY="$K8S_DIR/deploy-gateway.sh"
 
 echo "Gateway image layers"
-assert_regex "Dockerfile.deps pins the Python base by digest" "$DOCKERFILE_DEPS" \
+assert_regex "Dockerfile pins the Python base by digest" "$DOCKERFILE" \
   '^ARG PYTHON_IMAGE=python:[0-9.]+-slim-bookworm@sha256:[0-9a-f]{64}$'
-assert_regex "Dockerfile.deps installs the project dependencies" "$DOCKERFILE_DEPS" \
-  'pip install --no-cache-dir \.'
-assert_contains "Dockerfile.deps discards the build tree" "$DOCKERFILE_DEPS" "&& rm -rf /build"
-assert_regex "application layer inherits DEPS_IMAGE" "$DOCKERFILE" \
-  '^FROM[[:space:]]+\$\{DEPS_IMAGE\}'
-assert_contains "application layer reinstalls only the project" "$DOCKERFILE" \
-  "pip install --no-cache-dir --no-deps --force-reinstall ."
-assert_contains "application layer removes the build source" "$DOCKERFILE" "rm -rf /build"
-assert_contains "application layer rebuilds /build from scratch" "$DOCKERFILE" \
-  "RUN rm -rf /build && mkdir -p /build"
+assert_contains "cloud dependencies are an internal stage" "$DOCKERFILE" 'ARG DEPS_IMAGE=deps'
+assert_contains "runtime gets the packaged environment" "$DOCKERFILE" 'COPY --from=package /opt/gateway /opt/gateway'
+assert_contains "application install uses the installed dependencies" "$DOCKERFILE" 'pip install --no-cache-dir --no-deps .'
 assert_contains "application layer uses the non-root UID" "$DOCKERFILE" "USER 65532:65532"
 assert_contains "application layer exposes both Gateway ports" "$DOCKERFILE" "EXPOSE 8080 8081"
 assert_contains "application layer runs the packaged entrypoint" "$DOCKERFILE" \
@@ -44,7 +36,7 @@ assert_contains "application layer records the source revision" "$DOCKERFILE" \
   "org.opencontainers.image.revision=\$SOURCE_REVISION"
 
 echo "build context"
-assert_contains ".dockerignore keeps the cached deps Dockerfile" "$DOCKERIGNORE" "!k8s/Dockerfile.deps"
+assert_contains ".dockerignore keeps the ACR task" "$DOCKERIGNORE" "!k8s/build-app.yaml"
 assert_contains ".dockerignore keeps the application Dockerfile" "$DOCKERIGNORE" "!k8s/Dockerfile"
 
 echo "action separation"
@@ -63,8 +55,8 @@ assert_contains "deploy help documents --dry-run" "$HELP_TMP" "--dry-run"
 assert_contains "deploy help documents --allow-missing-provision" "$HELP_TMP" \
   "--allow-missing-provision"
 "$BUILD_GATEWAY" --help > "$HELP_TMP" 2>&1
-assert_contains "publish help documents the platform-tagged deps cache" "$HELP_TMP" \
-  "deps-hash>-<platform>"
+assert_contains "publish help documents one final image" "$HELP_TMP" \
+  "one ACR task"
 "$K8S_DIR/publish-and-deploy.sh" --help > "$HELP_TMP" 2>&1
 assert_contains "wrapper help documents --container" "$HELP_TMP" "--container"
 assert_contains "wrapper help documents --timeout" "$HELP_TMP" "--timeout"

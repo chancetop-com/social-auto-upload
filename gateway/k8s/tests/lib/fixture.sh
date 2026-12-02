@@ -19,7 +19,7 @@ GATEWAY_FIXTURE_FILES=(
   gateway/sau_gateway/alembic/script.py.mako
   gateway/sau_gateway/alembic/versions/__init__.py
   gateway/k8s/Dockerfile
-  gateway/k8s/Dockerfile.deps
+  gateway/k8s/build-app.yaml
   gateway/k8s/build-local.sh
   gateway/k8s/build-gateway.sh
   gateway/k8s/deploy-gateway.sh

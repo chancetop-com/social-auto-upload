@@ -3,7 +3,7 @@
 # Gateway local layered image build (local Docker daemon only)
 #
 # Builds the candidate image from gateway/ using the two-layer cache chain:
-#   1. publish-task-gateway-deps:<deps-hash>-<platform>  (k8s/Dockerfile.deps)
+#   1. publish-task-gateway-deps:<deps-hash>-<platform>  (Dockerfile target deps)
 #   2. publish-task-gateway-candidate:<commit>           (k8s/Dockerfile)
 #
 # The build context is a snapshot taken after the worktree check (the resolved
@@ -136,8 +136,8 @@ DEPS_STATUS=""
 if [ "$REBUILD_CACHE" -eq 1 ]; then
   echo "[1/2] Rebuilding dependency layer: $DEPS_IMAGE"
   DEPS_STATUS="rebuilt"
-  docker build --platform "$PLATFORM" --no-cache --pull \
-    --file "$CONTEXT_DIR/k8s/Dockerfile.deps" \
+  DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" --no-cache --pull \
+    --file "$CONTEXT_DIR/k8s/Dockerfile" --target deps \
     --tag "$DEPS_IMAGE" "$CONTEXT_DIR"
 elif docker image inspect "$DEPS_IMAGE" >/dev/null 2>&1; then
   echo "[1/2] Cache HIT : $DEPS_IMAGE"
@@ -145,8 +145,8 @@ elif docker image inspect "$DEPS_IMAGE" >/dev/null 2>&1; then
 else
   echo "[1/2] Cache MISS: building $DEPS_IMAGE"
   DEPS_STATUS="built"
-  docker build --platform "$PLATFORM" \
-    --file "$CONTEXT_DIR/k8s/Dockerfile.deps" \
+  DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" \
+    --file "$CONTEXT_DIR/k8s/Dockerfile" --target deps \
     --tag "$DEPS_IMAGE" "$CONTEXT_DIR"
 fi
 
@@ -163,7 +163,7 @@ docker tag "$DEPS_IMAGE_ID" "$DEPS_REF" || exit $?
 
 echo "[2/2] Building application image: $TAG"
 IMAGE_ID_FILE="$BUILD_TMP/image-id"
-docker build --platform "$PLATFORM" \
+DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" \
   --file "$CONTEXT_DIR/k8s/Dockerfile" \
   --build-arg "DEPS_IMAGE=$DEPS_REF" \
   --build-arg "SOURCE_REVISION=$SOURCE_COMMIT" \
@@ -216,8 +216,6 @@ provenance_tmp="$(mktemp "$SCRIPT_DIR/.build-provenance.XXXXXXXX")"
   printf '  "inputs": {\n'
   printf '    "pyproject": { "path": "gateway/pyproject.toml", "sha256": "%s" },\n' \
     "$(build_cache_sha256_file "$CONTEXT_DIR/pyproject.toml")"
-  printf '    "dockerfileDeps": { "path": "gateway/k8s/Dockerfile.deps", "sha256": "%s" },\n' \
-    "$(build_cache_sha256_file "$CONTEXT_DIR/k8s/Dockerfile.deps")"
   printf '    "dockerfile": { "path": "gateway/k8s/Dockerfile", "sha256": "%s" }\n' \
     "$(build_cache_sha256_file "$CONTEXT_DIR/k8s/Dockerfile")"
   printf '  },\n'

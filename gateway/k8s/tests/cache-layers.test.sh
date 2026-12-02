@@ -52,15 +52,15 @@ else
 fi
 cp "$WORK/pyproject.orig" "$FIXTURE/gateway/pyproject.toml"
 
-cp "$FIXTURE/gateway/k8s/Dockerfile.deps" "$WORK/Dockerfile.deps.orig"
-printf '\n# mutating dependency layer\n' >> "$FIXTURE/gateway/k8s/Dockerfile.deps"
+cp "$FIXTURE/gateway/k8s/Dockerfile" "$WORK/Dockerfile.orig"
+printf '\n# mutating dependency layer\n' >> "$FIXTURE/gateway/k8s/Dockerfile"
 mutated="$("$HELPER" deps-hash --repo "$FIXTURE" 2>&1)"
 if [ "$mutated" != "$deps_hash_1" ]; then
-  ok "mutating k8s/Dockerfile.deps changes deps-hash"
+  ok "mutating k8s/Dockerfile changes deps-hash"
 else
-  no "mutating k8s/Dockerfile.deps changes deps-hash"
+  no "mutating k8s/Dockerfile changes deps-hash"
 fi
-cp "$WORK/Dockerfile.deps.orig" "$FIXTURE/gateway/k8s/Dockerfile.deps"
+cp "$WORK/Dockerfile.orig" "$FIXTURE/gateway/k8s/Dockerfile"
 
 git -C "$FIXTURE" checkout -- gateway/sau_gateway/app.py 2>/dev/null || true
 printf '\n# application source edit\n' >> "$FIXTURE/gateway/sau_gateway/app.py"
@@ -86,7 +86,7 @@ assert_eq "acr-host --offline names a non-default registry without calling az" \
   "$(BUILD_ACR=otherregistry "$HELPER" acr-host --offline)" "<login server for otherregistry>"
 
 # --- pinned toolchain metadata ---
-expected_pin="$(grep -oE 'sha256:[0-9a-f]{64}' "$FIXTURE/gateway/k8s/Dockerfile.deps" | head -n 1)"
+expected_pin="$(grep -oE 'sha256:[0-9a-f]{64}' "$FIXTURE/gateway/k8s/Dockerfile" | head -n 1)"
 assert_eq "python-pin reports the pinned Python base digest" "$("$HELPER" python-pin --repo "$FIXTURE")" "$expected_pin"
 
 expected_version="$(awk -F'"' '/^version = / { print $2; exit }' "$FIXTURE/gateway/pyproject.toml")"

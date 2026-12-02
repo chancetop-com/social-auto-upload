@@ -105,7 +105,7 @@ The POSIX process fixture builds independent wheels, installs into directories c
 
 From the paired SAU source checkout, build the Gateway candidate with `./gateway/k8s/build-local.sh --platform linux/amd64`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves both ports (8080 and 8081) from one process, and accepts SIGTERM. Idle claims return an empty response during drain. Allow at least 45 seconds of Pod termination grace for the 20-second HTTP shutdown budget and cleanup.
 
-The cached local build, ACR publish, image-only rollout and one-command pipeline live in [`k8s/`](k8s/README.md). They build `gateway/` through a dependency cache layer and patch both the server container and the `provision` initContainer to the same digest-pinned image.
+The cached local build, ACR publish, image-only rollout and one-command pipeline live in [`k8s/`](k8s/README.md). ACR builds the multi-stage Dockerfile in a single task. Deployment patches both the server container and the `provision` initContainer to the same digest-pinned image.
 
 ```sh
 ./gateway/k8s/build-local.sh                       # local candidate image + provenance

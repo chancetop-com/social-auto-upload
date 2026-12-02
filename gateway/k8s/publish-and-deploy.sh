@@ -9,11 +9,11 @@
 # additionally reads the candidate image's labels from the local Docker daemon.
 #
 # Usage:
-#   ./gateway/k8s/publish-and-deploy.sh                      # ACR layered publish only
+#   ./gateway/k8s/publish-and-deploy.sh                      # single ACR task, publish only
 #   ./gateway/k8s/publish-and-deploy.sh --deploy             # publish + deploy
 #   ./gateway/k8s/publish-and-deploy.sh <git_tag>            # explicit image tag
 #   ./gateway/k8s/publish-and-deploy.sh --allow-dirty        # allow dirty tree (-dirty tag; skips :latest)
-#   ./gateway/k8s/publish-and-deploy.sh --rebuild-cache      # force rebuild of the deps cache layer
+#   ./gateway/k8s/publish-and-deploy.sh --rebuild-cache      # build all stages with --no-cache --pull
 #   ./gateway/k8s/publish-and-deploy.sh --local <image>      # push an image built by build-local.sh
 #   ./gateway/k8s/publish-and-deploy.sh --namespace NAME     # deployment namespace (default dev)
 #   ./gateway/k8s/publish-and-deploy.sh --context CONTEXT    # kubectl context (default current)
@@ -175,16 +175,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
     GIT_TAG="$LOCAL_REV"
     if [ "$WORKTREE_STATE" = dirty ]; then GIT_TAG="$GIT_TAG-dirty"; fi
     build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
-    DEPS_REF="<deps layers baked into $LOCAL_IMAGE>"
   else
     WORKTREE_STATE="$(build_cache_check_worktree "$REPO_ROOT" "$ALLOW_DIRTY")"
     if [ -z "$GIT_TAG" ]; then GIT_TAG="$(build_cache_default_tag "$REPO_ROOT" "$ALLOW_DIRTY")"; fi
     build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
-    DEPS_REF="$BUILD_CACHE_DEPS_REPO:$(build_cache_deps_tag "$REPO_ROOT" "$PLATFORM")"
   fi
   IMAGE_REF="$ACR_HOST/$BUILD_CACHE_APP_REPO:$GIT_TAG"
   echo " publish      : $IMAGE_REF"
-  echo " deps cache   : $DEPS_REF"
+  if [ "$LOCAL_MODE" -eq 0 ]; then echo " build        : one ACR task (k8s/Dockerfile)"; fi
   echo " platform     : $PLATFORM"
   echo "would run: ${PUBLISH_CMD[*]}"
   if [ "$DO_DEPLOY" -eq 1 ]; then

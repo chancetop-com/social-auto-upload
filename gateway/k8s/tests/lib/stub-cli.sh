@@ -89,7 +89,7 @@ case "$tool" in
           case "$1" in
             --tag) tag="$2"; shift 2 ;;
             --iidfile) iid="$2"; shift 2 ;;
-            --build-arg) shift 2 ;;
+            --build-arg|--target) shift 2 ;;
             --file) file="$2"; shift 2 ;;
             --label)
               case "$2" in
@@ -279,39 +279,24 @@ case "$tool" in
             ;;
         esac
         ;;
-      "acr build")
-        images=()
-        file=""
-        context=""
+      "acr run")
+        file="" image="" context=""
         while [ $# -gt 0 ]; do
           case "$1" in
-            --image) images+=("$2"); shift 2 ;;
-            --registry|--platform|--build-arg|--timeout) shift 2 ;;
+            --set)
+              case "$2" in image=*) image="${2#image=}" ;; esac
+              shift 2 ;;
+            --registry|--platform|--query|--output|--timeout) shift 2 ;;
             --file) file="$2"; shift 2 ;;
-            --no-wait) shift ;;
-            -*)
-              echo "stub az: unknown acr build flag: $1" >&2
-              exit 2
-              ;;
-            *)
-              context="$1"
-              shift
-              ;;
+            --no-logs) shift ;;
+            -*) echo "unexpected task flag: $1" >&2; exit 2 ;;
+            *) context="$1"; shift ;;
           esac
         done
-        [ -n "$context" ] || { echo "stub az: acr build needs a context" >&2; exit 2; }
-        [ -d "$context" ] || { echo "stub az: context not found: $context" >&2; exit 2; }
-        [ -n "$file" ] || { echo "stub az: acr build needs --file" >&2; exit 2; }
-        [ -f "$context/$file" ] ||
-          { echo "stub az: Dockerfile not found: $context/$file" >&2; exit 2; }
-        [ -f "$context/pyproject.toml" ] ||
-          { echo "stub az: context has no pyproject.toml: $context" >&2; exit 2; }
+        [ -f "$context/$file" ] && [ -f "$context/pyproject.toml" ] && [ -n "$image" ] || exit 2
         printf 'acr-build-context %s\n' "$(cd -- "$context" && pwd -P)" >> "$STUB_CALLS"
-        for image in ${images[@]+"${images[@]}"}; do
-          mkdir -p "$STUB_STATE/acr/${image%:*}"
-          printf '%s\n' "sha256:$(hash_str "$image")" > "$STUB_STATE/acr/${image%:*}/${image##*:}.digest"
-        done
-        echo "Run ID: stub succeeded"
+        [ -z "${STUB_TASK_FAIL:-}" ] || exit 1
+        printf '%s\n' "${STUB_TASK_DIGEST:-sha256:$(hash_str "$image")}"
         ;;
       *)
         echo "stub az: unsupported command: $cmd $sub" >&2

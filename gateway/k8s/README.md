@@ -1,13 +1,12 @@
 # Gateway Build & Deployment (`gateway/k8s/`)
 
-This directory contains the layered Docker definitions, build/publish/deploy
+This directory contains the multi-stage Dockerfile, build/publish/deploy
 scripts, shared cache helpers (`lib/`), and offline contract tests (`tests/`)
 for the Gateway image (`publish-task-gateway-web-api`).
 
 All local builds and remote Azure Container Registry (ACR) publishes use the
 `gateway/` directory as the build context and `gateway/.dockerignore` rules.
-The scripts here build the runtime through the cached dependency layer, and
-the built-image test runs against the candidate they produce.
+The local build and ACR task use the same runtime stage.
 
 ## Actions & Manual Boundary
 
@@ -48,47 +47,23 @@ Real remote ACR publishes and live cluster rollouts are manual operator
 actions. The offline test suites never log in to ACR, push images, or mutate
 Kubernetes.
 
-## Two-Layer Cache Architecture
+## Cloud build and local cache
 
-1. **`k8s/Dockerfile.deps`** — creates `/opt/gateway` from the digest-pinned
-   `python:3.11-slim-bookworm` base and installs `gateway/pyproject.toml`
-   dependencies plus the project, then discards `/build`. The tag is a
-   16-character SHA-256 over the Python digest, `gateway/pyproject.toml`, and
-   `k8s/Dockerfile.deps`, plus the platform.
-2. **`k8s/Dockerfile`** — inherits the dependency image, deletes its entire
-   `/build` tree, and reinstalls only the project
-   (`pip install --no-deps --force-reinstall .`) from a fresh copy, then applies
-   the runtime contract (non-root UID 65532, ports 8080/8081, `serve`
-   entrypoint). Deleting the tree first matters because `COPY` merges
-   directories and setuptools reuses any `build/lib` it finds: without the
-   cleanup, modules, alembic migrations and entry points removed or renamed
-   since the dependency image was built survive and are packaged.
+`build-gateway.sh` submits one ACR task from the frozen `gateway/` context.
+The task builds `k8s/Dockerfile` and pushes `app/publish-task-gateway-web-api:<tag>`.
+Clean publishes also tag the same image as `latest`. The wrapper deploys the digest
+returned by that specific task.
 
-| Layer | Local tag | ACR repository & tag | Invalidated when |
-| --- | --- | --- | --- |
-| Python deps | `publish-task-gateway-deps:<deps-hash>-<platform>` | `ops/publish-task-gateway-web-api-deps:<deps-hash>-<platform>` | `PYTHON_IMAGE` pin, `gateway/pyproject.toml`, or `k8s/Dockerfile.deps` changes |
-| Application | `publish-task-gateway-candidate:<commit>` | `app/publish-task-gateway-web-api:<tag>` (+ `:latest` on clean tree only) | every application build; reuses the cached deps layer |
+The `deps` stage installs the Python dependencies declared in `pyproject.toml`
+into a virtual environment. The `package` stage installs the Gateway source.
+The runtime stage copies the completed environment onto the same digest-pinned
+Python base. The server and provision init container use this final image.
 
-Both dependency-cache tags carry the Docker platform suffix, so an arm64 cache
-image can never be reused for an amd64 build. Application tags are not
-platform-scoped: publishing the same commit for two architectures under one
-`--platform` setting overwrites the previous tag (and `:latest`), so publish one
-platform per tag.
-
-The local application build retags the resolved dependency image by its image
-ID (`publish-task-gateway-deps:id-<sha>-<tmp>`) and builds from that reference,
-so a concurrent `--rebuild-cache` cannot swap the parent between resolution and
-build; the temporary tag is removed afterwards (best effort).
-
-Normal `sau_gateway` source edits keep the deps layer and rebuild only the
-application layer. `--rebuild-cache` skips the ACR deps lookup and rebuilds
-the same deps tag (or rebuilds the local deps image with `--no-cache --pull`).
-It cannot be combined with `--local`; rebuild the candidate with
-`build-local.sh --rebuild-cache` first.
-
-For cache discovery, the publishing identity needs permission to list the ACR
-repository catalog and tags in the cache repositories. A failed lookup stops
-the publish. `--rebuild-cache` skips discovery and verifies each built digest.
+Locally, `build-local.sh` caches the `deps` target by dependency inputs and
+platform and pins its image ID while building the candidate. `--rebuild-cache`
+refreshes this target locally or passes `--no-cache --pull` to the single cloud
+build. Publish each target architecture under its own release tag when keeping
+multiple architectures.
 
 Set `BUILD_ACR` / `BUILD_ACR_HOST` to publish to another registry. The
 publisher looks up the login server when `BUILD_ACR` is not the default.
@@ -105,7 +80,7 @@ publisher looks up the login server when `BUILD_ACR` is not the default.
 - ACR uploads the build context asynchronously, so both build scripts freeze
   their inputs first: clean builds archive the resolved commit, and
   `--allow-dirty` builds capture tracked plus non-ignored untracked files
-  through a private Git index and object directory. The dependency cache tag is
+  through a private Git index and object directory. The local dependency cache tag is
   computed from that snapshot, so the cache key and the built content describe
   the same source, and edits made while a build is running cannot reach the
   image.
@@ -179,6 +154,8 @@ GATEWAY_TEST_IMAGE="publish-task-gateway-candidate:$(git rev-parse HEAD)" \
 ```
 
 ## Tests
+
+Run `ruby gateway/k8s/tests/acr-task.test.rb` to verify the rendered ACR task with Ruby and kubectl.
 
 These three suites are offline (temp Git fixtures, stubbed `docker`, `az` and
 `kubectl`; no registry, cluster or Docker daemon):

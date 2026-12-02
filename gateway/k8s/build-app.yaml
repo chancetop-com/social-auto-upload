@@ -1,0 +1,14 @@
+version: v1.1.0
+steps:
+  - build: >-
+      -f k8s/Dockerfile
+      --build-arg SOURCE_REVISION={{.Values.revision}}{{ if index .Values "refresh" }} --no-cache --pull{{ end }}
+      -t {{.Values.image}}{{ if index .Values "latestImage" }} -t {{.Values.latestImage}}{{ end }} .
+    timeout: 3600
+    env:
+      - DOCKER_BUILDKIT=1
+  - push:
+      - '{{.Values.image}}'
+{{ if index .Values "latestImage" }}
+      - '{{.Values.latestImage}}'
+{{ end }}

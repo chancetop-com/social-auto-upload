@@ -2,23 +2,19 @@
 # ============================================================
 # Gateway ACR publish (publish only, never deploys)
 #
-# Publishes the Gateway image to ACR using the two-layer cache chain:
-#   1. ops/publish-task-gateway-web-api-deps:<deps-hash>-<platform>
-#   2. app/publish-task-gateway-web-api:<tag> (+ :latest on clean worktree)
+# Runs one ACR task and publishes the final Gateway image.
 #
 # Usage:
-#   ./gateway/k8s/build-gateway.sh                    # ACR layered build for HEAD
+#   ./gateway/k8s/build-gateway.sh                    # single ACR build for HEAD
 #   ./gateway/k8s/build-gateway.sh <git_tag>          # explicit image tag
 #   ./gateway/k8s/build-gateway.sh --allow-dirty      # allow dirty tree (-dirty tag; skips :latest)
-#   ./gateway/k8s/build-gateway.sh --rebuild-cache    # force rebuilding the deps cache layer
+#   ./gateway/k8s/build-gateway.sh --rebuild-cache    # build all stages with --no-cache --pull
 #   ./gateway/k8s/build-gateway.sh --local <image>    # push a locally built image
 #   ./gateway/k8s/build-gateway.sh --platform linux/amd64
 #
 # Builds upload a snapshot taken after the worktree check (the resolved commit
-# for clean trees, tracked and non-ignored files for --allow-dirty), and the
-# dependency cache tag is derived from that snapshot, so the cache key and the
-# built content always describe the same source. --local and --rebuild-cache
-# cannot be combined.
+# for clean trees, tracked and non-ignored files for --allow-dirty).
+# --local and --rebuild-cache cannot be combined.
 # Set BUILD_ACR / BUILD_ACR_HOST to publish to another registry. Deployment is a
 # separate action: ./gateway/k8s/deploy-gateway.sh
 # ============================================================
@@ -113,7 +109,6 @@ build_cache_validate_platform "$PLATFORM" || exit $?
 
 ACR_NAME="${BUILD_ACR:-$BUILD_CACHE_ACR_NAME_DEFAULT}"
 IMAGE_NAME="$BUILD_CACHE_APP_REPO"
-DEPS_CACHE_REPO="$BUILD_CACHE_DEPS_REPO"
 
 # ------------------------------------------------------------
 # Resolve source state and the immutable tag before touching ACR.
@@ -167,41 +162,11 @@ trap cleanup_publish EXIT
 
 # ACR uploads the build context asynchronously, so building straight from the
 # live gateway/ tree lets edits made during the upload reach the image. Freeze
-# the inputs first, then derive the dependency cache tag from that snapshot so
-# the cache key and the built content always describe the same source.
+# the inputs once for the full task.
 if [ "$LOCAL_MODE" -eq 0 ]; then
   build_cache_snapshot "$REPO_ROOT" "$SOURCE_COMMIT" "$WORKTREE_STATE" "$BUILD_TMP" >/dev/null || exit $?
   CONTEXT_DIR="$BUILD_TMP/context/$BUILD_CACHE_GATEWAY_SUBDIR"
-  # The platform suffix keeps one architecture's cache from masking another's.
-  DEPS_TAG="$(build_cache_deps_tag "$BUILD_TMP/context" "$PLATFORM")" || exit $?
 fi
-
-manifest_digest() {
-  local ref="$1" digest
-  digest="$(az acr repository show --name "$ACR_NAME" --image "$ref" \
-    --query digest --output tsv --only-show-errors)" || return $?
-  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "build-gateway: invalid manifest digest for $ref" >&2
-    return 2
-  fi
-  printf '%s\n' "$digest"
-}
-
-# Only a successful lookup with zero matches is a cache miss.
-cache_digest() {
-  local ref="$1" matches
-  matches="$(az acr repository list --name "$ACR_NAME" \
-    --query "length([?@=='${ref%:*}'])" --output tsv --only-show-errors)" || return $?
-  if [ "$matches" = 1 ]; then
-    matches="$(az acr repository show-tags --name "$ACR_NAME" --repository "${ref%:*}" \
-      --query "length([?@=='${ref##*:}'])" --output tsv --only-show-errors)" || return $?
-  fi
-  case "$matches" in
-    0) return 0 ;;
-    1) manifest_digest "$ref" ;;
-    *) echo "build-gateway: unexpected ACR match count for $ref: $matches" >&2; return 2 ;;
-  esac
-}
 
 if [ "$LOCAL_MODE" -eq 1 ]; then
   echo "============================================"
@@ -234,41 +199,16 @@ if [ "$LOCAL_MODE" -eq 1 ]; then
   if [ "$PUSH_LATEST" -eq 1 ]; then tags+=(--tag "$ACR_HOST/$IMAGE_NAME:latest"); fi
   docker buildx imagetools create --prefer-index=false "${tags[@]}" "$ACR_HOST/$IMAGE_NAME@$PUBLISHED_DIGEST"
 else
-  # ------------------------------------------------------------
-  # Layer 1: dependency cache in ACR
-  # ------------------------------------------------------------
-  az acr login --name "$ACR_NAME"
-  DEPS_REF="$DEPS_CACHE_REPO:$DEPS_TAG"
-  DEPS_DIGEST=""
-  if [ "$REBUILD_CACHE" -eq 0 ]; then
-    DEPS_DIGEST="$(cache_digest "$DEPS_REF")" || exit $?
-  fi
-  if [ -z "$DEPS_DIGEST" ]; then
-    echo "Building dependency cache: $DEPS_REF"
-    (cd "$CONTEXT_DIR" && az acr build --registry "$ACR_NAME" --platform "$PLATFORM" \
-      --image "$DEPS_REF" --file k8s/Dockerfile.deps --timeout 3600 .) >&2
-    DEPS_DIGEST="$(manifest_digest "$DEPS_REF")" || exit $?
-  else
-    echo "Cache HIT: $DEPS_REF"
-  fi
-
-  # ------------------------------------------------------------
-  # Layer 2: application image
-  # ------------------------------------------------------------
-  latest=skip
-  if [ "$PUSH_LATEST" -eq 1 ]; then latest=publish; fi
-  echo "Building $ACR_IMAGE"
-  app_args=(az acr build --registry "$ACR_NAME" --platform "$PLATFORM" \
-    --file k8s/Dockerfile --image "$IMAGE_NAME:$GIT_TAG" \
-    --build-arg "DEPS_IMAGE=$ACR_HOST/$DEPS_CACHE_REPO@$DEPS_DIGEST" \
-    --build-arg "SOURCE_REVISION=$SOURCE_COMMIT" \
-    --timeout 3600)
+  task=(az acr run --registry "$ACR_NAME" --platform "$PLATFORM"
+    --file k8s/build-app.yaml --timeout 3600
+    --set "revision=$SOURCE_COMMIT" --set "image=$ACR_IMAGE"
+    --no-logs --query "(outputImages || properties.outputImages)[?repository=='$IMAGE_NAME' && tag=='$GIT_TAG'].digest | [0]" --output tsv)
+  if [ "$REBUILD_CACHE" -eq 1 ]; then task+=(--set refresh=force); fi
   if [ "$PUSH_LATEST" -eq 1 ]; then
-    app_args+=(--image "$IMAGE_NAME:latest")
+    task+=(--set "latestImage=$ACR_HOST/$IMAGE_NAME:latest")
   fi
-  (cd "$CONTEXT_DIR" && "${app_args[@]}" .) >&2
-  PUBLISHED_DIGEST="$(manifest_digest "$IMAGE_NAME:$GIT_TAG")" || exit $?
-  echo "latest: $latest"
+  echo "Building $ACR_IMAGE"
+  PUBLISHED_DIGEST="$(cd "$CONTEXT_DIR" && "${task[@]}" .)"
 fi
 
 if [[ ! "$PUBLISHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then

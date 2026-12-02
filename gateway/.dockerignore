@@ -1,6 +1,6 @@
 **
 !k8s/Dockerfile
-!k8s/Dockerfile.deps
+!k8s/build-app.yaml
 !pyproject.toml
 !sau_gateway/*.py
 !sau_gateway/alembic/**

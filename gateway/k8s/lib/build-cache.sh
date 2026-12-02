@@ -29,7 +29,6 @@
 BUILD_CACHE_ACR_NAME_DEFAULT="FBRDevAcr"
 BUILD_CACHE_ACR_HOST_DEFAULT="fbrdevacr.azurecr.io"
 BUILD_CACHE_APP_REPO="app/publish-task-gateway-web-api"
-BUILD_CACHE_DEPS_REPO="ops/publish-task-gateway-web-api-deps"
 
 BUILD_CACHE_LOCAL_APP_REPO="publish-task-gateway-candidate"
 BUILD_CACHE_LOCAL_DEPS_REPO="publish-task-gateway-deps"
@@ -47,7 +46,7 @@ BUILD_CACHE_REQUIRED_INPUTS=(
   gateway/sau_gateway/alembic/env.py
   gateway/sau_gateway/alembic/script.py.mako
   gateway/k8s/Dockerfile
-  gateway/k8s/Dockerfile.deps
+  gateway/k8s/build-app.yaml
 )
 
 _build_cache_default_repo_root() {
@@ -87,10 +86,10 @@ build_cache_sha256_string() {
   printf '%s' "${1:-}" | _build_cache_sha256_stdin
 }
 
-# Print the pinned Python base image reference from Dockerfile.deps.
+# Print the pinned Python base image reference from Dockerfile.
 build_cache_python_image() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
-  local dockerfile="$repo_root/$BUILD_CACHE_GATEWAY_SUBDIR/k8s/Dockerfile.deps"
+  local dockerfile="$repo_root/$BUILD_CACHE_GATEWAY_SUBDIR/k8s/Dockerfile"
   local image
   if [ ! -f "$dockerfile" ]; then
     echo "build-cache: missing $dockerfile" >&2
@@ -98,20 +97,20 @@ build_cache_python_image() {
   fi
   image="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$dockerfile" | head -n 1)"
   if [ -z "$image" ]; then
-    echo "build-cache: Dockerfile.deps does not declare ARG PYTHON_IMAGE" >&2
+    echo "build-cache: Dockerfile does not declare ARG PYTHON_IMAGE" >&2
     return 1
   fi
   printf '%s\n' "$image"
 }
 
-# Print the pinned Python base image digest (sha256:...) from Dockerfile.deps.
+# Print the pinned Python base image digest (sha256:...) from Dockerfile.
 build_cache_python_pin() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local image pin
   image="$(build_cache_python_image "$repo_root")" || return 1
   pin="$(printf '%s' "$image" | grep -oE 'sha256:[0-9a-f]{64}' | head -n 1)"
   if [ -z "$pin" ]; then
-    echo "build-cache: PYTHON_IMAGE must be pinned by digest in Dockerfile.deps" >&2
+    echo "build-cache: PYTHON_IMAGE must be pinned by digest in Dockerfile" >&2
     return 1
   fi
   printf '%s\n' "$pin"
@@ -143,7 +142,7 @@ build_cache_deps_hash() {
   local pin pyproject dockerfile payload digest
   pin="$(build_cache_python_pin "$repo_root")" || return 1
   pyproject="$(build_cache_sha256_file "$gateway/pyproject.toml")" || return 1
-  dockerfile="$(build_cache_sha256_file "$gateway/k8s/Dockerfile.deps")" || return 1
+  dockerfile="$(build_cache_sha256_file "$gateway/k8s/Dockerfile")" || return 1
   payload="gateway-deps-v1
 python=$pin
 pyproject=$pyproject

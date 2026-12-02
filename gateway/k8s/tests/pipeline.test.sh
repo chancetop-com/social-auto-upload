@@ -66,7 +66,7 @@ reset_calls() { : > "$CALLS"; }
 reset_images() { rm -rf "$STATE/images"; mkdir -p "$STATE/images"; }
 reset_acr() { rm -rf "$STATE/acr"; mkdir -p "$STATE/acr"; }
 build_count() { grep -c '^docker build ' "$CALLS" || true; }
-acr_build_count() { grep -c '^az acr build ' "$CALLS" || true; }
+acr_build_count() { grep -Ec '^az acr (build|run) ' "$CALLS" || true; }
 
 # ------------------------------------------------------------
 # build-local.sh
@@ -83,7 +83,7 @@ assert_eq "build-local cold build exits 0" "$rc" "0"
 if [ "$rc" -ne 0 ]; then sed 's/^/       | /' "$WORK/local-cold.log"; fi
 
 assert_eq "cold build runs two docker builds" "$(build_count)" "2"
-assert_contains "cold build builds the dependency layer" "$CALLS" "Dockerfile.deps"
+assert_contains "cold build builds the dependency layer" "$CALLS" "--target deps"
 assert_contains "app layer inherits the pinned deps image" "$CALLS" \
   "--build-arg DEPS_IMAGE=publish-task-gateway-deps:id-${DEPS_IMAGE_ID#sha256:}"
 assert_contains "the temporary deps pin tag is removed" "$CALLS" \
@@ -104,7 +104,7 @@ reset_calls
 run "$FIXTURE_K8S/build-local.sh" >"$WORK/local-warm.log" 2>&1
 assert_eq "warm build exits 0" "$?" "0"
 assert_eq "warm build runs only the application layer" "$(build_count)" "1"
-assert_not_contains "warm build skips Dockerfile.deps" "$CALLS" "Dockerfile.deps"
+assert_not_contains "warm build skips --target deps" "$CALLS" "--target deps"
 assert_contains "provenance records the deps cache hit" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"cacheStatus": "hit"'
 
 echo ""
@@ -163,16 +163,12 @@ rc=$?
 assert_eq "cold ACR publish exits 0" "$rc" "0"
 if [ "$rc" -ne 0 ]; then sed 's/^/       | /' "$WORK/acr-cold.log"; fi
 
-assert_contains "publish logs in to ACR" "$CALLS" "az acr login --name FBRDevAcr"
-assert_contains "publish builds the platform-tagged deps cache layer" "$CALLS" \
-  "--image ops/publish-task-gateway-web-api-deps:$DEPS_TAG"
-assert_contains "publish builds the application tag" "$CALLS" \
-  "--image app/publish-task-gateway-web-api:$HEAD"
-assert_contains "clean publish also pushes latest" "$CALLS" \
-  "--image app/publish-task-gateway-web-api:latest"
+assert_not_regex "publish skips intermediate repositories" "$CALLS" 'ops/|^az acr (build|repository) '
+assert_contains "publish builds the application tag" "$CALLS" "--set image=fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:$HEAD"
+assert_contains "clean publish also pushes latest" "$CALLS" "--set latestImage=fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:latest"
 assert_contains "publish prints the digest-pinned reference" "$WORK/acr-cold.log" \
   "Published fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:$HEAD@sha256:"
-assert_eq "cold ACR publish builds two layers" "$(acr_build_count)" "2"
+assert_eq "cold ACR publish submits one task" "$(acr_build_count)" "1"
 
 publish_context="$(awk '/^acr-build-context / { print $2; exit }' "$CALLS")"
 case "$publish_context" in
@@ -182,30 +178,22 @@ case "$publish_context" in
 esac
 
 echo ""
-echo "build-gateway.sh: warm dependency cache"
+echo "build-gateway.sh: platform and rebuild"
 reset_calls
-run "$FIXTURE_K8S/build-gateway.sh" >"$WORK/acr-warm.log" 2>&1
-assert_eq "warm ACR publish exits 0" "$?" "0"
-assert_contains "warm publish reports the deps cache hit" "$WORK/acr-warm.log" \
-  "Cache HIT: ops/publish-task-gateway-web-api-deps:$DEPS_TAG"
-assert_eq "warm ACR publish builds only the application layer" "$(acr_build_count)" "1"
+run "$FIXTURE_K8S/build-gateway.sh" --platform linux/arm64 --rebuild-cache >"$WORK/acr-rebuild.log" 2>&1
+assert_eq "forced rebuild succeeds" "$?" 0
+assert_eq "forced rebuild submits one task" "$(acr_build_count)" 1
+assert_contains "requested platform reaches ACR" "$CALLS" "--platform linux/arm64"
+assert_contains "forced rebuild reaches task" "$CALLS" "--set refresh=force"
 
-reset_calls
-run "$FIXTURE_K8S/build-gateway.sh" --platform linux/arm64 >"$WORK/acr-new-tag.log" 2>&1
-assert_eq "a missing architecture tag in an existing repository can publish" "$?" "0"
-assert_eq "the new architecture builds its deps and application" "$(acr_build_count)" "2"
-
-for action in list show-tags; do
+for failure in STUB_TASK_FAIL=1 STUB_TASK_DIGEST=invalid; do
   reset_calls
-  STUB_FAIL_ACR_QUERY="$action" run "$FIXTURE_K8S/build-gateway.sh" >"$WORK/acr-error.log" 2>&1
-  assert_eq "a failed $action query propagates its exit code" "$?" "17"
-  assert_eq "a failed $action query stops before building" "$(acr_build_count)" "0"
+  export "$failure"
+  run "$FIXTURE_K8S/publish-and-deploy.sh" --deploy >"$WORK/acr-failed.log" 2>&1
+  assert_eq "$failure fails publish" "$?" 1
+  assert_not_regex "$failure skips rollout" "$CALLS" '^kubectl '
+  unset "${failure%%=*}"
 done
-
-reset_calls
-STUB_FAIL_ACR_QUERY=show run "$FIXTURE_K8S/build-gateway.sh" --rebuild-cache >"$WORK/acr-verify.log" 2>&1
-assert_eq "reading the built dependency digest is mandatory" "$?" "17"
-assert_eq "a failed digest check stops before building the application" "$(acr_build_count)" "1"
 
 echo ""
 echo "build-gateway.sh: dirty worktree guard"
@@ -377,7 +365,7 @@ echo "publish-and-deploy.sh: publish only"
 reset_calls
 run "$FIXTURE_K8S/publish-and-deploy.sh" >"$WORK/wrapper-publish.log" 2>&1
 assert_eq "wrapper publish exits 0" "$?" "0"
-assert_contains "wrapper publishes the image" "$CALLS" "az acr build"
+assert_contains "wrapper publishes the image" "$CALLS" "az acr run"
 assert_contains "wrapper prints the follow-up deploy command" "$WORK/wrapper-publish.log" \
   "To roll out this image:"
 assert_not_regex "wrapper publish never calls kubectl" "$CALLS" '^kubectl '
@@ -428,7 +416,7 @@ run "$FIXTURE_K8S/publish-and-deploy.sh" --deploy --context FBRDevAKSCluster >"$
 rc=$?
 assert_eq "wrapper publish+deploy exits 0" "$rc" "0"
 if [ "$rc" -ne 0 ]; then sed 's/^/       | /' "$WORK/wrapper-deploy.log"; fi
-assert_contains "wrapper publishes before deploying" "$CALLS" "az acr build"
+assert_contains "wrapper publishes before deploying" "$CALLS" "az acr run"
 assert_contains "wrapper deploys the published digest" "$CALLS" \
   "kubectl --context FBRDevAKSCluster --namespace dev patch deployment/publish-task-gateway-web-api"
 

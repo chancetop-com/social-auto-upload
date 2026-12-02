@@ -35,7 +35,7 @@ CASES="$WORK/cases"
 cat > "$CASES" <<'CASES'
 yes pyproject.toml
 yes k8s/Dockerfile
-yes k8s/Dockerfile.deps
+yes k8s/build-app.yaml
 yes sau_gateway/__init__.py
 yes sau_gateway/app.py
 yes sau_gateway/alembic/env.py

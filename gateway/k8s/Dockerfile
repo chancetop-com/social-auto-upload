@@ -1,37 +1,27 @@
-# syntax=docker/dockerfile:1
-# ============================================================
-# Gateway application layer.
-#
-# DEPS_IMAGE must name the dependencies image built by
-# k8s/Dockerfile.deps (a local tag for build-local.sh, a digest-pinned ACR
-# reference for build-gateway.sh). Only the project itself is reinstalled here,
-# so application source changes never invalidate the dependency cache.
-#
-# The dependency image carries its own copy of /build (source, build/lib and an
-# egg-info directory for dependency images built before the build tree was
-# cleaned). That directory is deleted before the fresh source is copied:
-# COPY merges directories and setuptools reuses a stale build/lib, so modules,
-# alembic migrations and entry points deleted or renamed since the dependency
-# image was built would otherwise survive and be packaged by the reinstall.
-# ============================================================
-ARG DEPS_IMAGE
-FROM ${DEPS_IMAGE}
+# ACR builds all stages together. Local builds may supply a cached deps target.
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+ARG DEPS_IMAGE=deps
 
+FROM ${PYTHON_IMAGE} AS deps
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /build
+COPY pyproject.toml ./
+RUN python -m venv /opt/gateway \
+ && python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/requirements.txt \
+ && /opt/gateway/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+
+FROM ${DEPS_IMAGE} AS package
+WORKDIR /build
+COPY sau_gateway ./sau_gateway
+RUN /opt/gateway/bin/pip install --no-cache-dir --no-deps . \
+ && find /opt/gateway -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+FROM ${PYTHON_IMAGE} AS runtime
 ARG SOURCE_REVISION
-
 ENV PATH="/opt/gateway/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-
-RUN rm -rf /build && mkdir -p /build
-WORKDIR /build
-COPY pyproject.toml ./
-COPY sau_gateway ./sau_gateway
-
-RUN /opt/gateway/bin/pip install --no-cache-dir --no-deps --force-reinstall . \
- && find /opt/gateway -name '__pycache__' -type d -prune -exec rm -rf {} + \
- && rm -rf /build
-
+COPY --from=package /opt/gateway /opt/gateway
 WORKDIR /app
 USER 65532:65532
 EXPOSE 8080 8081
