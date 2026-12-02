@@ -39,6 +39,7 @@ BUILD_CACHE_GATEWAY_SUBDIR="gateway"
 # Required repository files for the Gateway build pipeline.
 BUILD_CACHE_REQUIRED_INPUTS=(
   gateway/pyproject.toml
+  gateway/.dockerignore
   gateway/sau_gateway/__init__.py
   gateway/sau_gateway/__main__.py
   gateway/sau_gateway/app.py
@@ -86,6 +87,34 @@ build_cache_sha256_string() {
   printf '%s' "${1:-}" | _build_cache_sha256_stdin
 }
 
+# Emit the starting line, stage name and base of each FROM instruction.
+# Join Dockerfile continuations before interpreting the stage header.
+_build_cache_stage_headers() {
+  awk '
+    BEGIN { escape = "\\" }
+    tolower($0) ~ /^#[[:space:]]*escape[[:space:]]*=/ {
+      directive = $0
+      gsub(/[[:space:]]/, "", directive)
+      escape = substr(directive, length(directive))
+    }
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      if (!continued) { first = NR; instruction = "" }
+      line = $0
+      sub(/[[:space:]]+$/, "", line)
+      continued = (substr(line, length(line), 1) == escape)
+      if (continued) {
+        instruction = instruction substr(line, 1, length(line) - 1)
+        next
+      }
+      $0 = instruction line
+      if (toupper($1) != "FROM") next
+      if (NF >= 4 && toupper($(NF-1)) == "AS") print first, tolower($NF), $(NF-2)
+      else print first, "-", $NF
+    }
+  ' "$1"
+}
+
 # Print the pinned Python base image reference from Dockerfile.
 build_cache_python_image() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
@@ -95,9 +124,25 @@ build_cache_python_image() {
     echo "build-cache: missing $dockerfile" >&2
     return 1
   fi
-  image="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$dockerfile" | head -n 1)"
+  image="$(awk '
+    toupper($1) == "FROM" { exit }
+    toupper($1) == "ARG" && $2 ~ /^PYTHON_IMAGE(=|$)/ {
+      image = substr($2, length("PYTHON_IMAGE=") + 1)
+    }
+    END { print image }
+  ' "$dockerfile")" || return 1
   if [ -z "$image" ]; then
     echo "build-cache: Dockerfile does not declare ARG PYTHON_IMAGE" >&2
+    return 1
+  fi
+  if ! _build_cache_stage_headers "$dockerfile" | awk -v image="$image" '
+    $2 == "deps" || $2 == "runtime" {
+      if ($3 != "${PYTHON_IMAGE}" && $3 != "$PYTHON_IMAGE" && $3 != image) exit 1
+      seen[$2]++
+    }
+    END { if (seen["deps"] != 1 || seen["runtime"] != 1) exit 1 }
+  '; then
+    echo "build-cache: deps and runtime must use the global PYTHON_IMAGE in $dockerfile" >&2
     return 1
   fi
   printf '%s\n' "$image"
@@ -106,14 +151,13 @@ build_cache_python_image() {
 # Print the pinned Python base image digest (sha256:...) from Dockerfile.
 build_cache_python_pin() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
-  local image pin
+  local image
   image="$(build_cache_python_image "$repo_root")" || return 1
-  pin="$(printf '%s' "$image" | grep -oE 'sha256:[0-9a-f]{64}' | head -n 1)"
-  if [ -z "$pin" ]; then
+  if [[ ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
     echo "build-cache: PYTHON_IMAGE must be pinned by digest in Dockerfile" >&2
     return 1
   fi
-  printf '%s\n' "$pin"
+  printf '%s\n' "${image##*@}"
 }
 
 # Print the Gateway package version from gateway/pyproject.toml.
@@ -133,20 +177,37 @@ build_cache_gateway_version() {
   printf '%s\n' "$version"
 }
 
+# Cache targets precede their consumers. Hash through the line before the
+# next named stage. Require one matching header to avoid ambiguous boundaries.
+_build_cache_digest_before_stage() {
+  local dockerfile="$1" next_stage="$2" boundary recipe
+  boundary="$(_build_cache_stage_headers "$dockerfile" | awk -v stage="$next_stage" '
+    $2 == stage { line = $1; matches++ }
+    END { if (matches != 1) exit 1; print line }
+  ')" || {
+    echo "build-cache: expected one FROM header for stage $next_stage in $dockerfile" >&2
+    return 1
+  }
+  recipe="$(head -n "$((boundary - 1))" "$dockerfile")" || return 1
+  build_cache_sha256_string "$recipe"
+}
+
 # Print a 16-character dependencies-cache tag. It changes only when the Python
 # base digest, dependency manifest, or dependency Dockerfile changes; normal
 # application source edits keep the cached layer.
 build_cache_deps_hash() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local gateway="$repo_root/$BUILD_CACHE_GATEWAY_SUBDIR"
-  local pin pyproject dockerfile payload digest
+  local pin pyproject dockerfile dockerignore payload digest
   pin="$(build_cache_python_pin "$repo_root")" || return 1
   pyproject="$(build_cache_sha256_file "$gateway/pyproject.toml")" || return 1
-  dockerfile="$(build_cache_sha256_file "$gateway/k8s/Dockerfile")" || return 1
+  dockerfile="$(_build_cache_digest_before_stage "$gateway/k8s/Dockerfile" package)" || return 1
+  dockerignore="$(build_cache_sha256_file "$gateway/.dockerignore")" || return 1
   payload="gateway-deps-v1
 python=$pin
 pyproject=$pyproject
-dockerfile=$dockerfile"
+dockerfile=$dockerfile
+dockerignore=$dockerignore"
   digest="$(build_cache_sha256_string "$payload")" || return 1
   printf '%s\n' "${digest:0:16}"
 }

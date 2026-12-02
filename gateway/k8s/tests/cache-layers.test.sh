@@ -28,6 +28,18 @@ trap 'rm -rf "$WORK"' EXIT
 FIXTURE="$WORK/repo"
 setup_gateway_fixture_repo "$FIXTURE" "cache test" "$REPO_ROOT"
 FIXTURE="$(cd "$FIXTURE" && pwd -P)"
+# Exercise escape directives, continued stage headers and heredoc contents.
+awk 'NR == 1 { print "# escape=\\" }
+     /^FROM .* AS / {
+       split($0, header, " AS ")
+       print header[1] " \\\n  AS " header[2]
+     }
+     !/^FROM .* AS / { print }
+     !inserted && /^FROM .* AS deps$/ {
+       print "COPY <<EOF /stage-example"; print "FROM scratch AS example"; print "EOF"; inserted = 1
+     }' "$FIXTURE/gateway/k8s/Dockerfile" > "$WORK/Dockerfile.syntax"
+cp "$WORK/Dockerfile.syntax" "$FIXTURE/gateway/k8s/Dockerfile"
+git -C "$FIXTURE" commit -qam "fixture: exercise Dockerfile syntax"
 FIXTURE_HEAD="$(git -C "$FIXTURE" rev-parse HEAD)"
 
 # --- deps-hash determinism and invalidation ---
@@ -53,9 +65,12 @@ fi
 cp "$WORK/pyproject.orig" "$FIXTURE/gateway/pyproject.toml"
 
 cp "$FIXTURE/gateway/k8s/Dockerfile" "$WORK/Dockerfile.orig"
-printf '\n# mutating dependency layer\n' >> "$FIXTURE/gateway/k8s/Dockerfile"
+sed 's/EXPOSE 8080 8081/EXPOSE 8081 8080/' "$WORK/Dockerfile.orig" > "$FIXTURE/gateway/k8s/Dockerfile"
+assert_eq "runtime port declaration leaves deps unchanged" "$("$HELPER" deps-hash --repo "$FIXTURE")" "$deps_hash_1"
+
+sed 's/python -m venv/python -m venv --copies/' "$WORK/Dockerfile.orig" > "$FIXTURE/gateway/k8s/Dockerfile"
 mutated="$("$HELPER" deps-hash --repo "$FIXTURE" 2>&1)"
-if [ "$mutated" != "$deps_hash_1" ]; then
+if [[ "$mutated" =~ ^[0-9a-f]{16}$ && "$mutated" != "$deps_hash_1" ]]; then
   ok "mutating k8s/Dockerfile changes deps-hash"
 else
   no "mutating k8s/Dockerfile changes deps-hash"

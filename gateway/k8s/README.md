@@ -59,7 +59,8 @@ into a virtual environment. The `package` stage installs the Gateway source.
 The runtime stage copies the completed environment onto the same digest-pinned
 Python base. The server and provision init container use this final image.
 
-Locally, `build-local.sh` caches the `deps` target by dependency inputs and
+Source publishing and dry-run validate the Python base digest.
+Locally, `build-local.sh` caches the `deps` target by its recipe, dependency inputs and
 platform and pins its image ID while building the candidate. `--rebuild-cache`
 refreshes this target locally or passes `--no-cache --pull` to the single cloud
 build. Publish each target architecture under its own release tag when keeping

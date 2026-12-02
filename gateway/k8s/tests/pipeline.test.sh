@@ -420,4 +420,27 @@ assert_contains "wrapper publishes before deploying" "$CALLS" "az acr run"
 assert_contains "wrapper deploys the published digest" "$CALLS" \
   "kubectl --context FBRDevAKSCluster --namespace dev patch deployment/publish-task-gateway-web-api"
 
+# The source publish validates the actual frozen Dockerfile before resolving
+# even a non-default ACR. A --local promotion uses the existing candidate.
+cp "$FIXTURE_K8S/Dockerfile" "$WORK/Dockerfile.pinned"
+for input in arg deps runtime; do
+  if [ "$input" = arg ]; then
+    sed 's/@sha256:[0-9a-f]*//' "$WORK/Dockerfile.pinned" > "$FIXTURE_K8S/Dockerfile"
+    reason="must be pinned by digest"
+  else
+    sed "s/^FROM .* AS $input$/FROM python:3.11-slim-bookworm AS $input/" \
+      "$WORK/Dockerfile.pinned" > "$FIXTURE_K8S/Dockerfile"
+    reason="must use the global PYTHON_IMAGE"
+  fi
+  git -C "$FIXTURE" commit -qam "fixture: unpin $input"
+  for mode in plan publish; do
+    reset_calls
+    cmd=("$FIXTURE_K8S/publish-and-deploy.sh")
+    if [ "$mode" = plan ]; then cmd+=(--dry-run); fi
+    BUILD_ACR=TestAcr BUILD_ACR_HOST="" run "${cmd[@]}" >"$WORK/unpinned.log" 2>&1
+    assert_eq "$mode rejects a mutable $input Python base" "$?" 1
+    assert_contains "$mode explains the failure" "$WORK/unpinned.log" "$reason"
+    assert_not_regex "$mode fails before external calls" "$CALLS" '^(az|docker|kubectl) '
+  done
+done
 report_and_exit "pipeline"

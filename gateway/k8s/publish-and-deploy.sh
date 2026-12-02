@@ -177,6 +177,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
   else
     WORKTREE_STATE="$(build_cache_check_worktree "$REPO_ROOT" "$ALLOW_DIRTY")"
+    build_cache_python_pin "$REPO_ROOT" >/dev/null
     if [ -z "$GIT_TAG" ]; then GIT_TAG="$(build_cache_default_tag "$REPO_ROOT" "$ALLOW_DIRTY")"; fi
     build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
   fi

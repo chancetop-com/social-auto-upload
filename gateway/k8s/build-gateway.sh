@@ -135,13 +135,6 @@ build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
 PUSH_LATEST=1
 if [ "$WORKTREE_STATE" = dirty ] || [ "$GIT_TAG" = latest ]; then PUSH_LATEST=0; fi
 
-ACR_HOST="$(build_cache_acr_host)" || exit $?
-if [[ ! "$ACR_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$ ]]; then
-  echo "build-gateway: invalid ACR login server" >&2
-  exit 2
-fi
-ACR_IMAGE="$ACR_HOST/$IMAGE_NAME:$GIT_TAG"
-
 BUILD_TMP="$(mktemp -d)"
 CONTEXT_DIR=""
 staging_tag=""
@@ -165,8 +158,16 @@ trap cleanup_publish EXIT
 # the inputs once for the full task.
 if [ "$LOCAL_MODE" -eq 0 ]; then
   build_cache_snapshot "$REPO_ROOT" "$SOURCE_COMMIT" "$WORKTREE_STATE" "$BUILD_TMP" >/dev/null || exit $?
+  build_cache_python_pin "$BUILD_TMP/context" >/dev/null
   CONTEXT_DIR="$BUILD_TMP/context/$BUILD_CACHE_GATEWAY_SUBDIR"
 fi
+
+ACR_HOST="$(build_cache_acr_host)" || exit $?
+if [[ ! "$ACR_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$ ]]; then
+  echo "build-gateway: invalid ACR login server" >&2
+  exit 2
+fi
+ACR_IMAGE="$ACR_HOST/$IMAGE_NAME:$GIT_TAG"
 
 if [ "$LOCAL_MODE" -eq 1 ]; then
   echo "============================================"
