@@ -50,7 +50,7 @@ Kubernetes.
 ## Cloud build and local cache
 
 `build-gateway.sh` submits one ACR task from the frozen `gateway/` context.
-The task builds `k8s/Dockerfile` and pushes `app/publish-task-gateway-web-api:<tag>`.
+Local and ACR builds use the classic Docker builder. The task builds `k8s/Dockerfile` and pushes `app/publish-task-gateway-web-api:<tag>`.
 Clean publishes also tag the same image as `latest`. The wrapper deploys the digest
 returned by that specific task.
 The publisher streams the build log. Press Ctrl+C to cancel this run while it

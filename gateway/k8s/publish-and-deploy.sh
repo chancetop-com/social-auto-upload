@@ -183,7 +183,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   fi
   IMAGE_REF="$ACR_HOST/$BUILD_CACHE_APP_REPO:$GIT_TAG"
   echo " publish      : $IMAGE_REF"
-  if [ "$LOCAL_MODE" -eq 0 ]; then echo " build        : one ACR task (k8s/Dockerfile)"; fi
+  if [ "$LOCAL_MODE" -eq 0 ]; then echo " build        : one ACR task (k8s/Dockerfile), classic Docker builder"; fi
   echo " platform     : $PLATFORM"
   echo "would run: ${PUBLISH_CMD[*]}"
   if [ "$DO_DEPLOY" -eq 1 ]; then

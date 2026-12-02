@@ -79,6 +79,7 @@ case "$tool" in
         echo "linux/arm64"
         ;;
       build)
+        [ "${DOCKER_BUILDKIT:-}" = 0 ] || { echo "expected classic builder" >&2; exit 1; }
         tag=""
         iid=""
         revision=""

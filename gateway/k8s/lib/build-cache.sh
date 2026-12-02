@@ -177,6 +177,20 @@ build_cache_gateway_version() {
   printf '%s\n' "$version"
 }
 
+# The classic builder executes every stage before its target. When earlier
+# stages already have pinned local images, keep the global ARGs and start at
+# the first stage this build needs.
+build_cache_local_recipe() {
+  local file="$1" stage="$2" bounds first start
+  bounds="$(_build_cache_stage_headers "$file" | awk -v stage="$stage" '
+    NR == 1 { first = $1 }
+    $2 == stage { start = $1; matches++ }
+    END { if (matches != 1) exit 1; print first, start }
+  ')" || { echo "build-cache: cannot locate stage $stage in $file" >&2; return 1; }
+  read -r first start <<< "$bounds"
+  awk -v first="$first" -v start="$start" 'NR < first || NR >= start' "$file"
+}
+
 # Cache targets precede their consumers. Hash through the line before the
 # next named stage. Require one matching header to avoid ambiguous boundaries.
 _build_cache_digest_before_stage() {

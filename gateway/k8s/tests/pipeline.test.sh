@@ -240,7 +240,7 @@ assert_contains "local promotion removes the staging tag" "$CALLS" "az acr repos
 
 echo ""
 echo "build-gateway.sh: --local requires build-local provenance labels"
-run docker build --label "org.opencontainers.image.revision=$HEAD" \
+run env DOCKER_BUILDKIT=0 docker build --label "org.opencontainers.image.revision=$HEAD" \
   --file "$FIXTURE/gateway/k8s/Dockerfile" \
   --tag gw-unlabeled:1 "$FIXTURE/gateway" >/dev/null 2>&1
 reset_calls

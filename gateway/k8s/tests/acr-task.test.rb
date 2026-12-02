@@ -28,7 +28,7 @@ Tempfile.create('gateway-acr-task') do |file|
     expected.concat(['--no-cache', '--pull']) if refresh
     tags.each { |tag| expected.concat(['-t', tag]) }
     raise 'unexpected build command' unless Shellwords.split(build.fetch('build')) == expected + ['.']
-    raise 'BuildKit must be enabled' unless build.fetch('env').include?('DOCKER_BUILDKIT=1')
+    raise 'expected the classic builder' unless build.fetch('env') == ['DOCKER_BUILDKIT=0']
     raise 'unexpected push targets' unless push.fetch('push') == tags
     puts "ACR task passed (latest=#{latest}, refresh=#{refresh})"
   end

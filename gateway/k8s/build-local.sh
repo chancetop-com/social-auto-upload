@@ -136,7 +136,7 @@ DEPS_STATUS=""
 if [ "$REBUILD_CACHE" -eq 1 ]; then
   echo "[1/2] Rebuilding dependency layer: $DEPS_IMAGE"
   DEPS_STATUS="rebuilt"
-  DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" --no-cache --pull \
+  DOCKER_BUILDKIT=0 docker build --platform "$PLATFORM" --no-cache --pull \
     --file "$CONTEXT_DIR/k8s/Dockerfile" --target deps \
     --tag "$DEPS_IMAGE" "$CONTEXT_DIR"
 elif docker image inspect "$DEPS_IMAGE" >/dev/null 2>&1; then
@@ -145,7 +145,7 @@ elif docker image inspect "$DEPS_IMAGE" >/dev/null 2>&1; then
 else
   echo "[1/2] Cache MISS: building $DEPS_IMAGE"
   DEPS_STATUS="built"
-  DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" \
+  DOCKER_BUILDKIT=0 docker build --platform "$PLATFORM" \
     --file "$CONTEXT_DIR/k8s/Dockerfile" --target deps \
     --tag "$DEPS_IMAGE" "$CONTEXT_DIR"
 fi
@@ -163,8 +163,9 @@ docker tag "$DEPS_IMAGE_ID" "$DEPS_REF" || exit $?
 
 echo "[2/2] Building application image: $TAG"
 IMAGE_ID_FILE="$BUILD_TMP/image-id"
-DOCKER_BUILDKIT=1 docker build --platform "$PLATFORM" \
-  --file "$CONTEXT_DIR/k8s/Dockerfile" \
+build_cache_local_recipe "$CONTEXT_DIR/k8s/Dockerfile" package > "$BUILD_TMP/Dockerfile.app"
+DOCKER_BUILDKIT=0 docker build --platform "$PLATFORM" \
+  --file "$BUILD_TMP/Dockerfile.app" \
   --build-arg "DEPS_IMAGE=$DEPS_REF" \
   --build-arg "SOURCE_REVISION=$SOURCE_COMMIT" \
   --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
