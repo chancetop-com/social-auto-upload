@@ -1,6 +1,29 @@
 # macOS 桌面发布节点
 
-使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和共享的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的 Git 提交（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`），在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`。
+使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和共享的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的 Git 提交（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`），在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`，见下节。
+
+## 准备 git 与 uv
+
+操作人只需安装 `git` 和 `uv` 两件工具。Python 不用预装：引导脚本执行 `uv venv --python "${SAU_PYTHON_VERSION:-3.11}"`，`uv` 在找不到对应解释器时会下载一个独立的 CPython 放进自己的目录，既不读取也不修改系统 Python 或 Homebrew 的 Python。两个项目都声明 `requires-python = ">=3.10,<3.13"`。
+
+1. 确认 `git` 可用。缺少时执行 `xcode-select --install`，或 `brew install git`。
+2. 安装 `uv`：
+
+```zsh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# 或：brew install uv
+```
+
+官方脚本装到 `~/.local/bin/uv`，不需要手动改 PATH：`bootstrap.sh` 依次查找 `SAU_UV_BIN`、`PATH`、`~/.local/bin/uv`、`/opt/homebrew/bin/uv`、`/usr/local/bin/uv`。装在其它位置时，用 `SAU_UV_BIN` 指向绝对路径。
+
+3. 核对：
+
+```zsh
+git --version
+uv --version
+```
+
+`uv` 必须在执行 `bootstrap.sh` 之前就可用：引导过程要调用它两次，一次加载 `state/.env`（`uv run --no-project --script bootstrap_env.py`），一次创建运行时虚拟环境。首次安装还需要联网，解释器从 GitHub 下载，依赖从 PyPI 取得（内网镜像用 `SAU_PIP_INDEX_URL` 指定，引导脚本会把它当作 `--default-index`）。想提前把解释器准备好，可以先执行 `uv python install 3.11`。
 
 ## 准备浏览器、窗口和安装包
 

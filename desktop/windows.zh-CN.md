@@ -1,6 +1,34 @@
 # Windows 桌面发布节点
 
-在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、共享的客户端 ID、签名密钥及目标平台的现有登录态。默认引导从 Gateway 取得本机 `windows-x86_64` 已批准的 Git 提交，在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`。
+在使用浏览器的 Windows x64 普通用户会话中运行 PowerShell 5.1 或更新版本。准备可写目录、开发环境 Gateway 的出站 HTTPS、共享的客户端 ID、签名密钥及目标平台的现有登录态。默认引导从 Gateway 取得本机 `windows-x86_64` 已批准的 Git 提交，在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`，见下节。
+
+## 准备 git 与 uv
+
+操作人只需安装 `git` 和 `uv` 两件工具，并确认是 64 位 Windows：`bootstrap.ps1` 对非 `AMD64` 的 CPU 直接报 `Unsupported Windows architecture`。Python 不用预装：引导脚本执行 `uv venv --python 3.11`（可用 `$env:SAU_PYTHON_VERSION` 覆盖），`uv` 在找不到对应解释器时会下载一个独立的 CPython 放进自己的目录，既不读取也不修改系统 Python。两个项目都声明 `requires-python = ">=3.10,<3.13"`。
+
+1. 确认 `git` 可用。缺少时执行：
+
+```powershell
+winget install --id Git.Git -e
+```
+
+2. 安装 `uv`：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# 或：winget install --id=astral-sh.uv -e
+```
+
+`uv` 默认装到 `%USERPROFILE%\.local\bin\uv.exe`，不需要手动改 PATH：`bootstrap.ps1` 依次查找 `SAU_UV_BIN`、`PATH`、`%USERPROFILE%\.local\bin\uv.exe`、`%LOCALAPPDATA%\uv\uv.exe`。装在其它位置时，用 `$env:SAU_UV_BIN` 指向绝对路径。新装好的 `uv` 只对**新开的** PowerShell 窗口生效，安装后请关掉当前窗口再重开。
+
+3. 核对：
+
+```powershell
+git --version
+uv --version
+```
+
+`uv` 必须在执行 `bootstrap.ps1` 之前就可用：引导过程要调用它两次，一次加载 `state\.env`（`uv run --no-project --script bootstrap_env.py`），一次创建运行时虚拟环境。首次安装还需要联网，解释器从 GitHub 下载，依赖从 PyPI 取得（内网镜像用 `$env:SAU_PIP_INDEX_URL` 指定，引导脚本会把它当作 `--default-index`）。想提前把解释器准备好，可以先执行 `uv python install 3.11`。
 
 ## 准备窗口和安装来源
 

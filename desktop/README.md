@@ -4,6 +4,30 @@ Managed desktops require Git, `uv`, read-only access to the `social-auto-upload`
 
 To refresh the dependency lock deliberately, export the standalone CLI's pins with `uv export --frozen --no-dev --no-emit-project --no-hashes --output-file cli-constraints.txt` and run `uv pip compile --no-config --python-version 3.11 --universal --generate-hashes --no-header --no-annotate -c cli-constraints.txt pyproject.toml cli-service/pyproject.toml -o desktop/requirements.lock`.
 
+## Prerequisites: Git and uv
+
+Operators install two tools, `git` and `uv`. Python is not one of them: the bootstrap runs `uv venv --python "${SAU_PYTHON_VERSION:-3.11}"`, and `uv` downloads a managed CPython into its own directory when no matching interpreter is present, leaving the system and Homebrew Pythons untouched. Both projects declare `requires-python = ">=3.10,<3.13"`.
+
+macOS:
+
+```sh
+xcode-select --install # if git is missing
+curl -LsSf https://astral.sh/uv/install.sh | sh # or: brew install uv
+git --version && uv --version
+```
+
+Windows (x64 only; `bootstrap.ps1` rejects a non-AMD64 CPU):
+
+```powershell
+winget install --id Git.Git -e
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex" # or: winget install --id=astral-sh.uv -e
+git --version; uv --version # in a freshly opened shell
+```
+
+Neither PATH edit is required. The bootstraps resolve `uv` from `SAU_UV_BIN`, then `PATH`, then `~/.local/bin/uv` (`%USERPROFILE%\.local\bin\uv.exe` on Windows), `/opt/homebrew/bin/uv` and `/usr/local/bin/uv`; set `SAU_UV_BIN` for any other location. A freshly installed `uv` only reaches a newly opened terminal window.
+
+`uv` must work before the bootstrap runs: it is invoked twice, once to load `state/.env` (`uv run --no-project --script bootstrap_env.py`) and once to create the runtime. The first install also needs network access for the interpreter (GitHub) and for dependencies (PyPI, or `SAU_PIP_INDEX_URL`, which the bootstrap passes as `--default-index`). Run `uv python install 3.11` to fetch the interpreter ahead of time.
+
 ```sh
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
 # or pin an explicit 40-char commit SHA:
