@@ -16,7 +16,7 @@
 
 实现说明：
 
-- `sau_cli.py` 负责组装命令和启动执行；`sau_commands/<平台>.py` 各自维护参数、请求数据和执行逻辑，`sau_commands/arguments.py` 维护共用参数规则
+- `cli/sau_cli.py` 负责组装命令和启动执行；`cli/sau_commands/<平台>.py` 各自维护参数、请求数据和执行逻辑，`cli/sau_commands/arguments.py` 维护共用参数规则
 - `sau.exe` 是安装后在 Windows 虚拟环境里自动生成的命令入口，本质上还是调用 `sau_cli.py`
 - 如果需要给 OpenClaw、Codex 等 Agent 使用，可安装仓库 `skills/` 下的总入口或任一平台入口；发布渠道和安装方式见 [Skill 分发说明](./skill-distribution.md)。
 
@@ -59,7 +59,9 @@ sau tiktok upload-note --account creator --task-id post-42 --images 'https://cdn
 
 `--wait` 返回的 `items` 与输入一一对应。成功项含绝对路径 `path`，失败项含 `reason`。整组成功退出 `0`，有项目失败退出 `1`，参数或并发配置无效退出 `2`。同一下载根目录共用后台进程和下载名额，环境变量 `SAU_DOWNLOAD_CONCURRENCY` 接受正整数，默认为 `1`，下次后台进程启动时生效。
 
-发布等待全部素材就绪后才开始计算平台的 15 分钟预算。素材下载失败时，命令指出失败项并以 `1` 退出，此时尚未提交帖子。省略 ID 时，远程文件放在本次发布的临时目录中，命令结束后清理。
+若调度器已预下载远程素材，在上传命令中传 `--task-id <原任务ID> --prepared-media-only` 并沿用完整 URL。命令只读取该任务的缓存，缺少任一远程文件时在进入平台前退出 `1`。本地文件仍按原路径读取。
+
+发布等待全部素材就绪后才开始计算平台的发布预算（默认 15 分钟）。素材下载失败时，命令指出失败项并以 `1` 退出，此时尚未提交帖子。省略 ID 时，远程文件放在本次发布的临时目录中，命令结束后清理。
 
 指定 ID 时，确认帖子已发布会清理整个 `downloads/<任务ID>/`，包括同一 ID 下未用于这次发布的文件。平台仅确认已排期或正在处理时保留指定目录。失败、中断、结果未知或使用 `--no-publish` 时也保留，之前拿到的路径仍可用于核查。
 
@@ -131,9 +133,7 @@ sau xiaohongshu upload-video --account creator --file videos/demo.mp4 --title "�
 
 ## 发布超时预算（全平台）
 
-浏览器发布平台统一与 TikTok 对齐：整条上传/发布流程共用一个 **15 分钟总预算**
-（`uploader/publish_timeout.py` 的 `PUBLISH_TIMEOUT_SECONDS = 15 * 60`）。TikTok、
-小红书与 Instagram 也使用同一 `PublishTimeoutBudget`，仅保留各自更具体的错误文案。
+浏览器上传和发布共用一个超时预算，默认为 **15 分钟**。用环境变量 `SAU_BROWSER_PUBLISH_SECONDS` 指定大于零的有限秒数，支持小数。例如 `SAU_BROWSER_PUBLISH_SECONDS=5.5` 将本次预算设为 5.5 秒。
 
 - 预算覆盖打开发布页、上传素材、填写标题/正文/正文中的 `#话题`、封面、声明、合集、定时设置、点击发布，以及等待平台确认；
 - **尚未点击发布**时超时：普通失败，CLI 退出 `1`，确定没有发布任何内容；
@@ -608,7 +608,7 @@ sau xiaohongshu upload-note --account creator --images videos/demo1.png videos/d
 
 Rednote 使用独立命令 `sau rednote`，持久化 Profile 与小红书隔离，详见 [Rednote 使用说明](./rednote.md)。旧的 `SAU_XHS_CREATOR_BASE_URL` 仍仅覆盖小红书命令的创作中心地址；Rednote 的配置名为 `SAU_REDNOTE_CREATOR_BASE_URL`。
 
-小红书 login/check/视频/图文统一使用 `browser_profiles/<chrome|chromium>/xiaohongshu/<原始别名>/`。默认系统 Chrome、有头；已有 `LOCAL_CHROME_HEADLESS=True` 仍生效。显式 `--headed` / `--headless` 优先于配置；自定义 `LOCAL_CHROME_PATH` 优先于 `--local-browser` / `LOCAL_BROWSER`，无配置默认 Chrome。只要求选定来源，失败不切换。
+小红书 login/check/视频/图文统一使用 `browser_profiles/<chrome|chromium>/xiaohongshu/<原始别名>/`。默认系统 Chrome、有头；已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 仍生效。显式 `--headed` / `--headless` 优先于配置；自定义 `LOCAL_CHROME_PATH` 优先于 `--local-browser` / `LOCAL_BROWSER`，无配置默认 Chrome。只要求选定来源，失败不切换。
 
 仅 login 创建资料并引导扫码；check 与发布缺少 Profile 或明确未登录退出 `10`，网络/页面结构故障退出 `1`，验证保留 `reason=verification`。可在同别名重新登录另一真实账号，两种浏览器各自独立。旧 Cookie JSON 不再读取、写回或自动清理。重建使用 `sau xiaohongshu reset-profile --account creator --browser-kind chrome|chromium`。
 
@@ -723,7 +723,7 @@ sau rednote upload-video --account creator \
 
 ### 小红书发布超时
 
-小红书的发布预算已与 TikTok 对齐，整条流程使用 **15 分钟总预算**（共享 `PUBLISH_TIMEOUT_SECONDS = 15 * 60`）：
+小红书的发布预算已与 TikTok 对齐，整条流程默认使用 **15 分钟总预算**（共享 `PUBLISH_TIMEOUT_SECONDS = 15 * 60`）：
 
 - 预算覆盖打开发布页、上传素材、填写标题/正文/正文中的 `#话题`、设置声明和封面、定时设置、ARM 就绪等待以及点击发布；
 - **尚未点击发布**时超时（含 ARM 就绪窗/预算耗尽）：退出 `1`，确定没有发布任何内容；
@@ -756,7 +756,7 @@ YouTube 登录需要在浏览器中完成 Google 账号登录，不使用二维�
 - 终端逐处输出形如 `YouTube 简介话题 1/2：#咖啡 保留文字（简介全文逐字回读一致）` 的结果。YouTube 只以简介全文回读为证据，不声称话题已关联。
 - 以上为受控/离线 Studio（本地 Chromium）验证，**真实 YouTube 账号未实测**。旧 `--tags` 已移除；传入时在参数解析阶段退出 `2`。
 
-YouTube 本地模式默认系统 Chrome、有头，已有 `LOCAL_CHROME_HEADLESS=True` 保留；显式 `--headed`/`--headless` 优先。`LOCAL_CHROME_PATH` 非空时优先使用并识别实际种类；否则 `--local-browser chrome|chromium` > `LOCAL_BROWSER` > `chrome`。只要求所选浏览器可用，失败不回退；完整 Chromium 可用 `uv run patchright install --no-shell chromium` 准备。
+YouTube 本地模式默认系统 Chrome、有头，已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 保留；显式 `--headed`/`--headless` 优先。`LOCAL_CHROME_PATH` 非空时优先使用并识别实际种类；否则 `--local-browser chrome|chromium` > `LOCAL_BROWSER` > `chrome`。只要求所选浏览器可用，失败不回退；完整 Chromium 可用 `uv run patchright install --no-shell chromium` 准备。
 
 登录、检查和上传只使用 `browser_profiles/<chrome|chromium>/youtube/<原始别名>/`；别名可换号，两种浏览器可分别登录不同账号，上传使用当前频道。旧 JSON 不读取、导出或删除；`YT_PROXY` 对本地三项动作一致生效。保留当前界面语言和自然窗口，不注入 stealth/UA。只有 login 等待人工登录；其他动作缺 Profile、明确未登录/验证退出 `10`，网络、权限和页面故障退出 `1`。
 
@@ -823,7 +823,7 @@ Facebook Page 的 login/check/视频/图文/verify/delete 和直接 uploader 已
 
 ## Instagram 独立网页发布
 
-Instagram 使用 Patchright 与项目专用持久化 Profile，不依赖 Facebook Page 或 Business Suite 绑定。默认系统 Chrome、有头（已有 `LOCAL_CHROME_HEADLESS=True` 保留，显式 headed/headless 优先），未配置代理时按系统网络直连；需要代理时可使用 `--proxy` 或 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。首次使用按安装指南准备所选来源：系统 Chrome、显式 `--local-browser chromium` 或 `LOCAL_CHROME_PATH` 自定义路径；只检查所选来源，失败不回退。
+Instagram 使用 Patchright 与项目专用持久化 Profile，不依赖 Facebook Page 或 Business Suite 绑定。默认系统 Chrome、有头（已有 `.env` 的 `LOCAL_CHROME_HEADLESS=true` 保留，显式 headed/headless 优先），未配置代理时按系统网络直连；需要代理时可使用 `--proxy` 或 `SAU_INSTAGRAM_PROXY`。传 `--proxy ""` 可忽略环境变量并直连。首次使用按安装指南准备所选来源：系统 Chrome、显式 `--local-browser chromium` 或 `LOCAL_CHROME_PATH` 自定义路径；只检查所选来源，失败不回退。
 
 ```powershell
 sau instagram login --account creator
@@ -923,7 +923,7 @@ sau instagram upload-video --account creator --file videos/demo.mp4 --title "视
 
 ### Instagram 发布超时
 
-Instagram 的发布预算已与 TikTok 对齐，整条流程使用 **15 分钟总预算**（共享 `PUBLISH_TIMEOUT_SECONDS = 15 * 60`）：
+Instagram 的发布预算已与 TikTok 对齐，整条流程默认使用 **15 分钟总预算**（共享 `PUBLISH_TIMEOUT_SECONDS = 15 * 60`）：
 
 - 预算覆盖打开首页、身份核验、上传素材、裁剪/编辑、填写配文、封面设置以及点击发布；
 - **尚未点击发布**时超时：退出 `1`，确定没有发布任何内容；
@@ -1022,7 +1022,7 @@ sau tiktok upload-note --account creator \
 - 别名是管理名称，可登录不同真实账号；Chrome / Chromium 隔离，同种类改路径、版本或 headless 复用资料。跨种类不复制凭据；另一个种类未登录需单独 login。
 - 本地模式持有 Profile 独占权直到业务和关闭结束；占用时立即失败，不抢占外部浏览器。正常关闭只关闭 persistent context；关闭故障独立告警，保持成功/未知/主异常，取消继续传播。重建不恢复任务或自动重发。
 - TikTok 本地持久化路径不再注入 stealth、UA、请求头、语言参数或固定 viewport。现有选择器仍依赖支持的页面布局；自动化不会切换语言。
-- 本地与托管共用 15 分钟发布预算；提交后登录/验证错误保留 `publish_attempted=true`。离线、隔离浏览器矩阵与四平台真实 login/no-publish 的证据分列于[最终验收记录](../.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。此前 Cookie 路径验收不作为当前 Profile 的登录证据。
+- 本地与托管共用发布预算（默认 15 分钟）；提交后登录/验证错误保留 `publish_attempted=true`。离线、隔离浏览器矩阵与四平台真实 login/no-publish 的证据分列于[最终验收记录](../.scratch/local-chrome-profile-implementation/research/20-final-validation.md)。此前 Cookie 路径验收不作为当前 Profile 的登录证据。
 - `--no-publish`：上传、标题/正文/话题、全部发布选项、封面与 `--schedule` 完成后，等待发布按钮可点击（`post_video_button` / `Post` / `Schedule`，窗口 `min(60s, 剩余预算)`）即停止，不点击发布，也不等待 `--not-before`；成功退出 `0`，就绪超时退出 `1`。
 - 未注册的子命令仍由 argparse 退出 `2`。
 
@@ -1112,7 +1112,7 @@ CLI 将 `debug` 和 `headless` 拆成了两个独立维度：
 补充：
 
 - `--headless` 只在确实不需要界面时显式传；默认可见窗口更便于人工处理验证码和核对发布结果
-- 正式浏览器平台的 CLI 和直接调用均读取 `conf.LOCAL_CHROME_HEADLESS`；显式参数优先，升级保留已有 True
+- 正式浏览器平台的 CLI 和直接调用均读取 `sau_config.LOCAL_CHROME_HEADLESS`；显式参数优先，升级保留已有 True
 
 ## 视频上传参数
 

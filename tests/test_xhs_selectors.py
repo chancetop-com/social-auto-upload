@@ -25,7 +25,7 @@ import unittest
 from unittest.mock import patch
 
 import uploader.xiaohongshu_uploader.main as xhs_main
-from tests.fakes_xhs_dom import FakeLocator, RecordingPage
+from tests.fakes_xhs_dom import FakeLocator, RecordingPage, RecordingTextInput
 from utils.dom import ElementUnusableError
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -330,7 +330,7 @@ class Decision05SelectorCallSiteTests(unittest.TestCase):
             publish_date=0,
             account_file="account.json",
         )
-        primary = FakeLocator(
+        primary = RecordingTextInput(
             "title", computed_style=facts(tag="input"), visible=True, enabled=True
         )
         fallback = FakeLocator(
@@ -346,9 +346,9 @@ class Decision05SelectorCallSiteTests(unittest.TestCase):
         with patch.dict(os.environ, {"HUMANIZE": "0"}):
             asyncio.run(app.fill_title(page))
 
-        self.assertEqual(primary.actions, [("focus",)])
+        self.assertEqual(primary.actions, [("focus",), ("select_text",)])
         self.assertEqual(primary.click_count, 0)
-        self.assertEqual(page.keyboard.actions, [("insert_text", "标题内容")])
+        self.assertEqual(page.keyboard.actions, [("press", "Delete"), ("insert_text", "标题内容")])
         self.assertEqual(fallback.actions, [])
 
 

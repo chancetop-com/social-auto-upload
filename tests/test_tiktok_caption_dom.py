@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from patchright.async_api import async_playwright
 
 from uploader.publish_timeout import PublishTimeoutBudget
+from uploader.tk_uploader import main_chrome as tk_main
 from uploader.tk_uploader.main_chrome import TiktokVideo
 
 
@@ -23,8 +24,10 @@ class TikTokCaptionDomTests(unittest.IsolatedAsyncioTestCase):
         self.page = await browser.new_page()
         self.page.set_default_timeout(2000)
         await self.page.set_content("""
-            <div class="public-DraftEditor-content" contenteditable="true"
-                 style="white-space: pre-wrap"></div>
+            <div class="caption-textarea">
+                <div class="public-DraftEditor-content" contenteditable="true"
+                     style="white-space: pre-wrap"></div>
+            </div>
             <button data-e2e="post_video_button" onclick="window.submitted = true">Post</button>
         """)
         self.editor = self.page.locator('[contenteditable]')
@@ -70,13 +73,33 @@ class TikTokCaptionDomTests(unittest.IsolatedAsyncioTestCase):
         await self.video.fill_caption(self.page, "caption")
         self.assertEqual(await self.page.locator('[contenteditable]').all_inner_texts(), ["other", "caption"])
 
+    async def test_fill_caption_waits_for_scoped_caption_container_instead_of_writing_other_editor(self):
+        await self.page.set_content("""
+            <div class="public-DraftEditor-content" contenteditable="true">other</div>
+            <script>
+                setTimeout(() => {
+                    const wrapper = document.createElement('div');
+                    wrapper.className = 'caption-textarea';
+                    wrapper.innerHTML = '<div class="public-DraftEditor-content" contenteditable="true">demo</div>';
+                    document.body.append(wrapper);
+                }, 200);
+            </script>
+        """)
+        await self.video.fill_caption(self.page, "caption")
+        self.assertEqual(await self.page.locator('[contenteditable]').all_inner_texts(), ["other", "caption"])
+
+    async def test_fill_caption_aborts_when_scoped_caption_container_never_mounts(self):
+        await self.page.set_content("""
+            <div class="public-DraftEditor-content" contenteditable="true">other</div>
+        """)
+        with (
+            patch.object(tk_main, "_CAPTION_MOUNT_TIMEOUT_SECONDS", 0.3),
+            self.assertRaisesRegex(RuntimeError, "配文编辑器未挂载"),
+        ):
+            await self.video.fill_caption(self.page, "caption")
+        self.assertEqual(await self.page.locator('[contenteditable]').all_inner_texts(), ["other"])
+
     async def test_new_editor_cannot_change_the_scope_of_a_verified_caption(self):
-        await self.editor.evaluate("""el => {
-            const container = document.createElement('div');
-            container.className = 'caption-textarea';
-            el.replaceWith(container);
-            container.append(el);
-        }""")
         await self.video.fill_caption(self.page, "requested")
         await self.page.evaluate("""() => document.body.insertAdjacentHTML('beforeend',
             '<div class="public-DraftEditor-content" contenteditable="true">unrelated</div>')""")

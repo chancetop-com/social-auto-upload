@@ -278,6 +278,10 @@ class _FakeInput:
     async def focus(self):
         self.humanizer.target = self
 
+    async def select_text(self, *, timeout=None):
+        self.humanizer.target = self
+        self.humanizer.select_all = True
+
     async def input_value(self):
         return self.value
 

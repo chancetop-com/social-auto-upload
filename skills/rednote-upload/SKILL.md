@@ -10,6 +10,8 @@ summary: 使用独立 Rednote Profile 完成登录、检查及发布流程。
 
 # Rednote 上传
 
+Rednote 发布预下载的视频、封面或有序图集时，在上传命令中添加 `--task-id <原任务ID> --prepared-media-only`，并沿用原素材 URL。
+
 1. 运行 `sau rednote --help` 确认安装支持此平台；命令不存在或浏览器缺失时，读取 [运行前提](references/runtime-requirements.md)。
 2. 确认内容类型、账号及发布意图。测试接入时使用 `--no-publish`，只有用户要求发布时才省略该参数。干跑仍会向平台上传素材。
 3. 本地先用 `sau rednote login --account <name> --headed` 登录，再用 `sau rednote check --account <name>` 检查。登录窗口与日常 Chrome 会话独立；等待 CLI 确认成功并关闭会话。仅 login 引导登录，业务中失效先结束本次命令。

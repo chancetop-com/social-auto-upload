@@ -61,7 +61,6 @@ from uploader.meta_uploader.insgraph_uploader.controls.location import (
 from uploader.meta_uploader.insgraph_uploader.controls.toggles import SwitchControl
 from uploader.meta_uploader.insgraph_uploader.main import (
     INSTAGRAM_CAPTION_EDITOR,
-    INSTAGRAM_CAPTION_EDITOR_FALLBACK,
     INSTAGRAM_PRIMARY_ACTION_NAME,
     InstagramUploader,
     _dismiss_optional_prompt,
@@ -343,6 +342,12 @@ class Field:
     async def scroll_into_view_if_needed(self, **kwargs) -> None:
         self.page.timeline.add("scroll", self.name)
 
+    async def select_text(self, **kwargs) -> None:
+        self.page.keyboard.focus(self)
+        self.page.keyboard._select_all = True
+        self.page.keyboard.actions.append(("select_text",))
+        self.page.timeline.add("select_text", self.name)
+
     async def focus(self, **kwargs) -> None:
         self.focus_calls += 1
         self.page.timeline.add("focus", self.name)
@@ -375,6 +380,8 @@ class Field:
 
     async def evaluate(self, expression, arg=None, **kwargs):
         self.evaluate_calls.append((expression, arg))
+        if expression == instagram_main._CAPTION_RENDERED_TEXT:
+            return await self.inner_text()
         if isinstance(expression, str):
             if "elementFromPoint" in expression:
                 self.page.timeline.add("hit-test", self.name)
@@ -501,6 +508,9 @@ class StubBudget:
     def remaining_seconds(self) -> float:
         return 60.0
 
+    async def wait_for_upload(self, probe):
+        return await probe
+
 
 def _page() -> HumanizePage:
     return HumanizePage()
@@ -574,7 +584,7 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
         await _type_caption(editor, "标题\n正文", humanizer)
 
         actions = page.keyboard.actions
-        self.assertEqual(actions[0], ("press", "ControlOrMeta+A"))
+        self.assertEqual(actions[0], ("select_text",))
         self.assertEqual(actions[1], ("press", "Delete"))
         self.assertIn(("insert_text", "标"), actions)
         self.assertIn(("insert_text", "题"), actions)
@@ -708,10 +718,10 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
 
         actions = page.keyboard.actions
         self.assertEqual(actions[0], ("press", "S"))
-        self.assertIn(("press", "ControlOrMeta+A"), actions)
+        self.assertIn(("select_text",), actions)
         self.assertIn(("press", "Backspace"), actions)
         self.assertLess(
-            actions.index(("press", "ControlOrMeta+A")),
+            actions.index(("select_text",)),
             actions.index(("press", "Backspace")),
         )
         self.assertEqual(entry.value, "Shanghai")
@@ -732,7 +742,7 @@ class InstagramHumanizeEventSequenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(field.blurs, 1)
             self.assertEqual(field.fills, [])
         self.assertEqual(
-            sum(1 for action in page.keyboard.actions if action == ("press", "ControlOrMeta+A")),
+            sum(1 for action in page.keyboard.actions if action == ("select_text",)),
             2,
         )
         self.assertEqual(
@@ -787,8 +797,6 @@ class PublishDispatchGuardTests(unittest.IsolatedAsyncioTestCase):
             )
             app._humanizer_instance = humanizer
             with patch.object(
-                instagram_main, "_caption_editor", AsyncMock(return_value=share)
-            ), patch.object(
                 instagram_main, "_type_caption", AsyncMock()
             ), patch.object(
                 instagram_main, "_read_back_caption", AsyncMock()
@@ -809,7 +817,8 @@ class PublishDispatchGuardTests(unittest.IsolatedAsyncioTestCase):
     def _scene(self):
         page = _page()
         share = page.add("share", Field("share", page=page))
-        page.add("role:dialog", Field("dialog", page=page))
+        editor = Field("editor", page=page)
+        page.add("role:dialog", Field("dialog", page=page, children={INSTAGRAM_CAPTION_EDITOR: editor}))
         return page, share
 
     async def test_share_after_mouse_down_maps_to_unknown(self):
@@ -883,12 +892,12 @@ class PublishAttemptedTests(unittest.IsolatedAsyncioTestCase):
     def _scene(self, page=None):
         page = page if page is not None else _page()
         share = page.add("share", Field("share", page=page))
-        page.add("role:dialog", Field("dialog", page=page))
+        editor = Field("editor", page=page)
+        page.add("role:dialog", Field("dialog", page=page, children={INSTAGRAM_CAPTION_EDITOR: editor}))
         return page, share
 
     def _patch_common(self, page, share):
         return (
-            patch.object(instagram_main, "_caption_editor", AsyncMock(return_value=None)),
             patch.object(instagram_main, "_type_caption", AsyncMock()),
             patch.object(instagram_main, "dismiss_suggestions", AsyncMock()),
             patch.object(
@@ -1034,15 +1043,13 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
         editor = Field("editor", page=page, text=caption)
 
         await _read_back_caption(
-            editor, caption, page=page, budget=StubBudget(30_000)
+            editor, caption, budget=StubBudget(30_000)
         )
 
-        # 首次采样即相等：不付任何轮询等待。
-        self.assertEqual(page.wait_calls, [])
+        self.assertEqual(len(editor.evaluate_calls), 1)
 
     async def test_caption_readback_polls_until_the_editor_catches_up(self):
         """单次采样不够：Lexical 落字可能晚一拍，回读必须轮询到相等或超时。"""
-        page = _page()
         caption = "标题\n正文"
 
         class _CatchingUpEditor:
@@ -1051,33 +1058,39 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self) -> None:
                 self.probes = 0
 
-            async def inner_text(self) -> str:
+            async def evaluate(self, expression, *, timeout):
                 self.probes += 1
                 return "标题" if self.probes < 3 else caption
 
         editor = _CatchingUpEditor()
 
         await _read_back_caption(
-            editor, caption, page=page, budget=StubBudget(30_000)
+            editor, caption, budget=StubBudget(30_000)
         )
 
         self.assertEqual(editor.probes, 3)
-        # 两次失败采样之间各付一次短轮询，而不是固定长眠。
-        self.assertEqual(page.wait_calls, [200, 200])
 
     async def test_caption_readback_fails_loudly_when_the_probe_errors(self):
         """探测失败不得静默通过：异常向上抛，绝不把读不到的配文当成一致。"""
-        page = _page()
 
         class _BrokenEditor:
-            async def inner_text(self) -> str:
+            async def evaluate(self, expression, *, timeout):
                 raise RuntimeError("probe failed")
 
         with self.assertRaises(RuntimeError):
             await _read_back_caption(
-                _BrokenEditor(), "标题", page=page, budget=StubBudget(30_000)
+                _BrokenEditor(), "标题", budget=StubBudget(30_000)
             )
 
+
+    async def test_caption_readback_reports_last_text_if_final_locator_wait_expires(self):
+        editor = AsyncMock()
+        editor.evaluate.side_effect = ["旧配文", instagram_main.BrowserTimeoutError("locator timed out")]
+        with (
+            patch.object(instagram_main, "CAPTION_READBACK_POLL_MS", 0),
+            self.assertRaisesRegex(AssertionError, "旧配文"),
+        ):
+            await _read_back_caption(editor, "新配文", budget=StubBudget())
 
     async def test_caption_readback_fails_on_a_single_missing_character(self):
         """丢一个字符也必须失败：只比较前缀或只比较开头会放过这种情况。"""
@@ -1085,9 +1098,9 @@ class InstagramHumanizeFieldReadbackTests(unittest.IsolatedAsyncioTestCase):
         caption = "人类化回归 Reel 1113"
         editor = Field("editor", page=page, text="人类化回归 Reel 111")
 
-        with self.assertRaises(AssertionError) as raised:
+        with patch.object(instagram_main, "CAPTION_READBACK_TIMEOUT_MS", 25), self.assertRaises(AssertionError) as raised:
             await _read_back_caption(
-                editor, caption, page=page, budget=StubBudget(1)
+                editor, caption, budget=StubBudget()
             )
 
         message = str(raised.exception)
@@ -1525,8 +1538,8 @@ class InstagramHumanizeFastPathTests(unittest.IsolatedAsyncioTestCase):
             [("insert_text", "标题\n正文")],
         )
         self.assertEqual(
-            [action for action in page.keyboard.actions if action[0] == "press"],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            [action for action in page.keyboard.actions if action[0] in ("select_text", "press")],
+            [("select_text",), ("press", "Delete")],
         )
         self.assertEqual(entry.click_count, 1)
         # 导航入口的 hover 先于 click；关闭人类化时是直通 locator.hover。
@@ -1591,7 +1604,6 @@ class InstagramSuggestionPopoverTests(unittest.IsolatedAsyncioTestCase):
             children={
                 "role:heading:level=1": heading,
                 INSTAGRAM_CAPTION_EDITOR: editor,
-                INSTAGRAM_CAPTION_EDITOR_FALLBACK: editor,
                 f"role:button:{INSTAGRAM_PRIMARY_ACTION_NAME}": share,
             },
         )
@@ -1942,7 +1954,7 @@ class InstagramCollaboratorsHumanizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.timeline.kinds().count("up"), 3)
         self.assertEqual(
             page.keyboard.actions[:2],
-            [("press", "ControlOrMeta+A"), ("press", "Backspace")],
+            [("select_text",), ("press", "Backspace")],
         )
         self.assertEqual(page.timeline.payloads("pause").count(("pause", "after_type")), 1)
 

@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from uploader.publish_timeout import (
+    PublishTimeoutBudget,
+)
+from utils.time_utils import require_schedule_window
+
+
+class BaseVideoUploader:
+    #: 客户端发布闸门：全部准备完成后，只有绝对时刻 >= 该值才点击发布。
+    #: 命令层在构造上传器后赋值；None 表示不做客户端等待。
+    publish_not_before: datetime | None = None
+    #: 发布超时预算使用的平台名；子类覆盖后错误文案会带上平台名。
+    publish_platform_label = "平台"
+    publish_timeout_seconds: float | None = None
+
+    def start_publish_budget(self) -> PublishTimeoutBudget:
+        """在整条上传/发布流程开始时创建共享 deadline。"""
+        self._publish_budget = PublishTimeoutBudget(
+            self.publish_platform_label,
+            timeout_seconds=self.publish_timeout_seconds,
+        )
+        return self._publish_budget
+
+    @property
+    def publish_budget(self) -> PublishTimeoutBudget:
+        """获取本次流程的预算；直接调用子步骤时按需创建。"""
+        budget = getattr(self, "_publish_budget", None)
+        return budget if budget is not None else self.start_publish_budget()
+
+    SUPPORTED_VIDEO_EXTENSIONS = {
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".m4v",
+        ".webm",
+        ".flv",
+        ".wmv",
+    }
+    SUPPORTED_IMAGE_EXTENSIONS = {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".bmp",
+    }
+    MIN_SCHEDULE_LEAD_TIME = timedelta(hours=2)
+
+    @classmethod
+    def validate_video_file(cls, file_path: str | Path) -> Path:
+        path = Path(file_path).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"视频文件不存在: {path}")
+        if not path.is_file():
+            raise ValueError(f"视频路径不是文件: {path}")
+        if path.suffix.lower() not in cls.SUPPORTED_VIDEO_EXTENSIONS:
+            raise ValueError(
+                f"不支持的视频格式: {path.suffix}，当前支持: {', '.join(sorted(cls.SUPPORTED_VIDEO_EXTENSIONS))}"
+            )
+
+        return path
+
+    @classmethod
+    def validate_image_file(cls, file_path: str | Path) -> Path:
+        path = Path(file_path).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"图片文件不存在: {path}")
+        if not path.is_file():
+            raise ValueError(f"图片路径不是文件: {path}")
+        if path.suffix.lower() not in cls.SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(
+                f"不支持的图片格式: {path.suffix}，当前支持: {', '.join(sorted(cls.SUPPORTED_IMAGE_EXTENSIONS))}"
+            )
+        return path
+
+    @classmethod
+    def validate_publish_date(cls, publish_date: datetime | int | None) -> datetime | int:
+        if publish_date in (None, 0):
+            return 0
+
+        if not isinstance(publish_date, datetime):
+            raise TypeError("publish_date 必须是 datetime 类型或 0")
+
+        return require_schedule_window(
+            publish_date,
+            min_lead=cls.MIN_SCHEDULE_LEAD_TIME,
+            max_lead=None,
+            label="定时发布时间",
+            min_inclusive=False,
+            too_soon="定时发布时间必须大于当前时间 2 小时",
+        )

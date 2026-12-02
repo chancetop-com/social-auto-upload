@@ -8,7 +8,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout, chdir
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import instagram
 from tests.fakes import FakeContext, FakePlaywright
@@ -78,9 +78,9 @@ class InstagramProfileCliTests(unittest.TestCase):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.stack.enter_context(chdir(self.root))
-        self.stack.enter_context(patch.object(conf, 'BASE_DIR', self.root))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_HEADLESS', True))
+        self.stack.enter_context(patch.object(sau_config, 'BASE_DIR', self.root))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN':'', 'ADSPOWER_API_KEY':'', 'HUMANIZE':'0'}))
         self.pw, self.context = FakePlaywright(), Context()
         self.pw.chromium.persistent_context = self.context
@@ -310,6 +310,46 @@ class InstagramProfileCliTests(unittest.TestCase):
                         self.assertEqual(clock.now, 0)
                 self.assertEqual(page.step, 0)
 
+    def test_managed_upload_budget_survives_wrapped_diagnostic(self):
+        from utils.browser_session import BrowserSession
+
+        class EvidencePage(ComposerPage):
+            async def screenshot(self, **kwargs): pass
+            async def content(self): return '<html></html>'
+
+        self.context.page_type = EvidencePage
+        path = self.root / 'photo.png'
+        path.touch()
+        async def exhaust(_app, page, *, budget):
+            budget.deadline = 0
+            budget.check_pre_click()
+
+        async def managed_upload(request, **kwargs):
+            app = main.InstagramUploader(title=request.title, image_files=[path], result_file=self.root / 'result.json')
+            return await app.upload(session=BrowserSession(browser=None, context=self.context, mode='adspower'))
+
+        with patch.dict(os.environ, {'SAU_BROWSER_PUBLISH_SECONDS': '30'}), patch.object(
+            instagram, 'upload_instagram_content', managed_upload
+        ), patch.object(main.InstagramUploader, '_upload_files', exhaust):
+            code, _, err = self.run_cli('upload-note', '--account', 'Creator', '--images', str(path), '--title', 'caption')
+        self.assertEqual(code, 1, err)
+        self.assertIn('Instagram upload 未完成', err)
+        self.assertIn('30 秒', err)
+        self.assertEqual(err.splitlines()[-1], 'publish_failure=upload_timeout')
+        self.assertEqual(self.context.pages[-1].share_clicks, 0)
+
+    def test_missing_requested_ai_label_fails_before_share(self):
+        self.profile()
+        self.context.page_type = ComposerPage
+        path = self.root / 'photo.png'
+        path.touch()
+        with patch.object(main, 'resolve_instagram_option_controls', return_value={}), patch.object(main, '_composer_obstruction', AsyncMock(return_value=None)):
+            code, _, err = self.run_cli('upload-note', '--account', 'Creator', '--images', str(path), '--title', 'caption', '--ai-generated')
+        self.assertEqual(code, 1, err)
+        self.assertIn('ai_generated=unsupported(entry_missing)', err)
+        self.assertEqual(err.splitlines()[-1], 'publish_attempted=false')
+        self.assertEqual(self.context.pages[-1].share_clicks, 0)
+
     def test_local_composer_uses_observed_continue_label_before_share(self):
         class ChineseLocator(ComposerLocator):
             def get_by_role(self, role, **kwargs):
@@ -400,7 +440,7 @@ class InstagramProfileCliTests(unittest.TestCase):
             logs = []
             sink = logger.add(lambda message: logs.append(str(message)), format='{message}')
             try:
-                with patch.object(instagram, 'resolve_managed_provider', return_value=provider), patch.object(conf, 'LOCAL_BROWSER', [] , create=True), patch.object(conf, 'LOCAL_CHROME_PATH', []):
+                with patch.object(instagram, 'resolve_managed_provider', return_value=provider), patch.object(sau_config, 'LOCAL_BROWSER', [] , create=True), patch.object(sau_config, 'LOCAL_CHROME_PATH', []):
                     code, _, err = self.run_cli('check', '--account', 'Creator', '--local-browser', 'ignored')
                 self.assertEqual(code, 0, err)
                 self.assertEqual(provider.start_calls, [True])
@@ -459,7 +499,7 @@ class InstagramProfileCliTests(unittest.TestCase):
     def test_config_errors_source_failure_and_reset_do_not_fallback(self):
         self.profile()
         self.profile('chromium')
-        with patch.object(conf, 'LOCAL_BROWSER', 'typo', create=True):
+        with patch.object(sau_config, 'LOCAL_BROWSER', 'typo', create=True):
             self.assertEqual(self.run_cli('check', '--account', 'Creator')[0], 2)
             self.assertEqual(self.run_cli('check', '--account', 'Creator', '--local-browser', 'chromium')[0], 0)
         self.pw.chromium.launch_error = OSError('browser missing')
@@ -468,7 +508,7 @@ class InstagramProfileCliTests(unittest.TestCase):
         self.assertIn('channel=chrome', err)
         self.assertFalse(self.pw.chromium.launch_calls)
         calls = len(self.pw.chromium.persistent_calls)
-        with patch.object(conf, 'LOCAL_CHROME_PATH', '/nonexistent'):
+        with patch.object(sau_config, 'LOCAL_CHROME_PATH', '/nonexistent'):
             code, _, err = self.run_cli('reset-profile', '--account', 'Creator', '--browser-kind', 'chrome')
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.pw.chromium.persistent_calls), calls)
@@ -489,7 +529,7 @@ class InstagramProfileCliTests(unittest.TestCase):
         executable.parent.mkdir(parents=True)
         executable.write_text('fixture'); executable.chmod(0o755)
         (executable.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.chromium.Chromium','CFBundleName':'Chromium','CFBundleExecutable':'browser','CFBundleShortVersionString':'123'}))
-        with patch.object(conf, 'LOCAL_CHROME_PATH', str(executable)), patch('utils.local_browser.sys.platform', 'darwin'):
+        with patch.object(sau_config, 'LOCAL_CHROME_PATH', str(executable)), patch('utils.local_browser.sys.platform', 'darwin'):
             code, _, err = self.run_cli('check', '--account', 'Creator', '--local-browser', 'irrelevant', '--headed')
         self.assertEqual(code, 0, err)
         custom = self.pw.chromium.persistent_calls[-1]
@@ -501,6 +541,9 @@ class InstagramProfileCliTests(unittest.TestCase):
 
 
 class ComposerLocator(Locator):
+    async def select_text(self, *, timeout=None):
+        self.page.caption_selected = True
+
     def __init__(self, page, kind, count=1):
         super().__init__(count)
         self.page, self.kind = page, kind
@@ -518,7 +561,9 @@ class ComposerLocator(Locator):
     async def is_enabled(self, **kwargs): return True
     async def is_visible(self): return True
     async def bounding_box(self): return {'x':0, 'y':0, 'width':80, 'height':30}
-    async def evaluate(self, script, *args):
+    async def evaluate(self, script, *args, **kwargs):
+        if script == main._CAPTION_RENDERED_TEXT:
+            return await self.inner_text()
         # DOM facts and hit-test boundary used by publish readiness.
         return {'isConnected':True, 'disabled':False, 'self':True}
     async def hover(self): pass
@@ -544,6 +589,7 @@ class ComposerPage(Page):
         super().__init__(context)
         self.step, self.share_clicks, self.caption, self.files = 0, 0, '', []
         self.keyboard = self
+        self.caption_selected = False
         self.listeners = {}
     def get_by_role(self, role, **kwargs): return ComposerLocator(self, role)
     def locator(self, selector):
@@ -552,7 +598,9 @@ class ComposerPage(Page):
         if 'svg[aria-label="帖子"]' in selector: return ComposerLocator(self, 'absent', 0)
         return ComposerLocator(self, 'editor' if 'contenteditable' in selector else 'entry')
     async def press(self, key):
-        if key == 'Delete': self.caption = ''
+        if key == 'Delete' and self.caption_selected:
+            self.caption = ''
+            self.caption_selected = False
     async def insert_text(self, text): self.caption += text
     async def add_locator_handler(self, *args, **kwargs): pass
     async def remove_locator_handler(self, *args): pass

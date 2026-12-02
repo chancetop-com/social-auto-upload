@@ -14,7 +14,7 @@
 ### 1. 克隆项目
 
 ```bash
-git clone https://github.com/dreammis/social-auto-upload.git
+git clone git@github.com:chancetop-com/social-auto-upload.git
 cd social-auto-upload
 ```
 
@@ -52,7 +52,7 @@ uv pip install -e .
 
 - **Chrome 路线**：用户从 [Google Chrome 官方下载页](https://www.google.com/chrome/) 安装适合系统的 Chrome；项目使用 `channel="chrome"`，不会自动安装或更新它。macOS 选择相应 Apple 芯片或 Intel 版本。
 - **Chromium 路线**：在项目 Python 环境执行 `uv run patchright install --no-shell chromium`，并使用 `--local-browser chromium`。有头和无头均使用完整 `channel="chromium"`；`--only-shell` 不能满足这一模式。普通 `uv run patchright install chromium` 同样可用，会额外安装 shell；`--no-shell` 是节省下载的可选方式。
-- **已有自定义浏览器**：在 `conf.py` 设置 `LOCAL_CHROME_PATH`。只检查该来源；启动前根据可靠产品信息识别 Chrome / Chromium，无法识别则停止。仅改文件名或传浏览器选择不能强行指定其种类。
+- **已有自定义浏览器**：在 `.env` 设置 `LOCAL_CHROME_PATH`（见第 5 节）。只检查该来源；启动前根据可靠产品信息识别 Chrome / Chromium，无法识别则停止。仅改文件名或传浏览器选择不能强行指定其种类。
 
 只需准备实际选择的来源；失败不会自动换 binary 或 headless。Linux / CI 需为所选有头浏览器提供显示服务，并按其官方要求安装系统库；可为配套 Chromium 使用 `uv run patchright install --with-deps --no-shell chromium`。仅支持无头的运行环境显式传 `--headless`。若设置 `PLAYWRIGHT_BROWSERS_PATH`，安装和运行保持同一值；不新增 CI workflow。
 
@@ -95,21 +95,28 @@ uv run patchright install --with-deps chromium
 
 已有兼容的 Chrome/Chromium binary 可通过 `LOCAL_CHROME_PATH` 复用，省去相应浏览器下载；Linux 系统库和有头显示服务仍需准备。记录产品、路径和版本，不承诺任意版本或降级兼容，不复制其他浏览器种类的账号资料。
 
-### 5. 配置 conf.py
+### 5. 配置 .env
 
-首次安装且 `conf.py` 不存在时复制示例；升级保留已有配置（包括 `LOCAL_CHROME_HEADLESS=True`）：
+用户配置统一放在 `.env`：进程环境变量优先，`.env` 只补充缺失值。`.env` 已被 gitignore，不要提交。
+
+仓库根目录的可编辑安装读取该目录的 `.env`；首次安装从完整样例复制，升级保留已有设置：
 
 ```bash
-test -f conf.py || cp conf.example.py conf.py
+test -f .env || cp .env.example .env
 ```
 
-Windows 也可以直接手动复制并重命名。
+程序只读取配置，不会改写 `.env`；安装、启用和重启时缺少必需的提供方密钥会直接报错，请把密钥写进系统环境变量或 `state/.env`。旧版 `state/settings.json`不会自动迁移，请手工把其中的设置写入 `state/.env`。
+
+`conf`模块已删除，仓库不再读取 `conf.py`；原有 `conf.py`设置需移入 `.env`。
+
+在仓库根目录执行 `uv build --wheel`，用 `uv pip install --python <目标解释器> <wheel路径>` 安装。安装后可在任意目录执行该环境的 `sau`。暂存后整体迁移的私有运行时使用其最终绝对路径调用 `python -I -m sau_cli`，以免引用生成入口时的解释器路径。
 
 当前通常还会用到这些配置项：
 
 - `LOCAL_CHROME_PATH`：非空时优先作为实际可执行文件。
 - `LOCAL_BROWSER`：无路径覆盖时，显式 `--local-browser` > 此配置 > `chrome`。
-- `LOCAL_CHROME_HEADLESS`：CLI 和直接调用采用显式 `--headed`/`--headless` 或布尔值 > 配置 > `False`。托管模式同样解析 headless，但完全忽略本地来源配置。
+- `LOCAL_CHROME_HEADLESS`：CLI 和直接调用采用显式 `--headed`/`--headless` 或布尔值 > 配置 > `False`。接受 `true`/`false`、`1`/`0`、`yes`/`no`、`on`/`off`；其他值保留为字符串，实际使用时报告用法错误。托管模式同样解析 headless，但完全忽略本地来源配置。
+- `YT_PROXY`：YouTube 本地登录、检查和上传使用的代理地址。
 
 ### 6. 验证 CLI 是否可用
 
@@ -154,7 +161,7 @@ sau xiaohongshu upload-note --account creator --images videos/demo1.png videos/d
 uv pip install -e .
 ```
 
-4. 根据任务的实际来源准备浏览器：默认系统 Chrome 由用户按 Google 官方指引安装；选择完整 Chromium 时执行 `uv run patchright install chromium`（可加 `--no-shell`）。已有兼容 binary 可配置 `LOCAL_CHROME_PATH`。托管动作跳过本地浏览器准备；Linux/CI 按上文两条独立路线处理系统依赖和 Xvfb。保留已有 `conf.py`，不覆盖 `LOCAL_CHROME_HEADLESS=True`。
+4. 根据任务的实际来源准备浏览器：默认系统 Chrome 由用户按 Google 官方指引安装；选择完整 Chromium 时执行 `uv run patchright install chromium`（可加 `--no-shell`）。已有兼容 binary 可配置 `LOCAL_CHROME_PATH`。托管动作跳过本地浏览器准备；Linux/CI 按上文两条独立路线处理系统依赖和 Xvfb。保留已有 `.env` 设置（包括 `LOCAL_CHROME_HEADLESS=true`）；旧 `conf.py` 的设置需移入 `.env`。
 
 5. 安装完成后，优先检查：
 
@@ -172,8 +179,8 @@ sau article themes
 - 当登录流程生成本地二维码图片时，不要只把图片路径发给用户
 - 这类二维码图片本身就是给用户扫码的，agent 应优先直接展示/发送本地图片给用户扫码
 - 如果环境支持查看本地图片，优先用查看图片能力把二维码展示出来；路径只作为补充信息
-- `uploader/` 是核心实现目录
-- `sau_cli.py` 是当前 CLI 主入口
+- `cli/uploader/` 是核心实现目录
+- `cli/sau_cli.py` 是当前 CLI 主入口
 
 ### Facebook Page 持久化登录
 

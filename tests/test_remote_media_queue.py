@@ -120,10 +120,11 @@ def test_unavailable_queue_reports_a_single_failure_receipt(media_cli, tmp_path,
     if failure == "storage":
         (tmp_path / "downloads").write_text("occupied")
     else:
-        # The scheduler can load its config; a newly launched Python process
-        # in the same environment cannot. This exercises a real startup failure.
-        with (tmp_path / "conf.py").open("a") as config:
-            config.write("\n(BASE_DIR / 'opened-once').touch(exist_ok=False)\n")
+        # Only the child running `python -m utils.media_queue` fails to start.
+        (tmp_path / "sitecustomize.py").write_text(
+            "import os, sys\n"
+            "if sys.argv[0] == '-m': os._exit(1)\n"
+        )
     caller = media_cli("--task-id", "post", "--urls", "http://127.0.0.1:1/video")
     stdout, stderr = caller.communicate(timeout=8)
     assert caller.returncode == 1, stderr

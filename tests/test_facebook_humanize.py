@@ -128,6 +128,10 @@ class _ComposerEditor(FakeLocator):
         return dict(EDITOR_FACTS)
 
     # -- 键盘模型：只实现正文需要的键 --------------------------------
+    async def select_text(self, *, timeout=None) -> None:
+        self.events.append(("select_text", self.name))
+        self.selected = True
+
     def _drop_selection(self) -> None:
         if self.selected:
             self.buffer = ""
@@ -334,7 +338,7 @@ def _run(app, page):
         asyncio.run(app._publish_on_page(page))
 
 
-def _typed_keyboard_actions(page, caption_keys=("ControlOrMeta+A", "Delete")):
+def _typed_keyboard_actions(page, caption_keys=("Delete",)):
     """清空键之外的键盘动作（即正文输入）。"""
     actions = list(page.keyboard.actions)
     for key in caption_keys:
@@ -430,7 +434,7 @@ class FacebookComposerReadbackTests(unittest.TestCase):
         # >1000 走整段 insert_text：除清空的两键外零按键。
         self.assertEqual(
             [a for a in page.keyboard.actions if a[0] == "press"],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            [("press", "Delete")],
         )
         humanizer = app._humanizer_instance
         self.assertEqual(humanizer.pause_count(humanizer.profile.after_type), 1)
@@ -568,7 +572,7 @@ class FacebookHumanizeDisabledTests(unittest.TestCase):
         )
         self.assertEqual(
             [a for a in page.keyboard.actions if a[0] == "press"],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            [("press", "Delete")],
         )
         self.assertEqual(editor.click_count, 1)
         self.assertEqual(publish.click_count, 1)

@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import facebook
 from tests.fakes import FakeContext, FakePlaywright
@@ -79,6 +79,9 @@ class Expect:
 
 
 class ComposerLocator(Locator):
+    async def select_text(self, *, timeout=None):
+        self.page.caption_selected = True
+
     def __init__(self, page, kind, count=1):
         super().__init__(count); self.page, self.kind = page, kind
     @property
@@ -104,6 +107,7 @@ class ComposerPage(Page):
         super().__init__(context)
         self.submit_clicks, self.caption, self.files = 0, '', []
         self.keyboard = self
+        self.caption_selected = False
     def readback(self):
         """Controlled page: expose the field value the composer would read back."""
         mode = getattr(self.context, 'caption_mutation', None)
@@ -119,7 +123,9 @@ class ComposerPage(Page):
     def get_by_text(self, text):
         return ComposerLocator(self, 'success', int(self.submit_clicks > 0 and getattr(self.context, 'outcome', 'success') == 'success'))
     async def press(self, key):
-        if key == 'Delete': self.caption = ''
+        if key == 'Delete' and self.caption_selected:
+            self.caption = ''
+            self.caption_selected = False
     async def insert_text(self, text):
         self.caption += text
         if getattr(self.context, 'expire_during_edit', False): self.url = 'https://www.facebook.com/checkpoint/'
@@ -215,9 +221,9 @@ class FacebookProfileCliTests(unittest.TestCase):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.stack.enter_context(chdir(self.root))
-        self.stack.enter_context(patch.object(conf, 'BASE_DIR', self.root))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
-        self.stack.enter_context(patch.object(conf, 'LOCAL_CHROME_HEADLESS', True))
+        self.stack.enter_context(patch.object(sau_config, 'BASE_DIR', self.root))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
+        self.stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True))
         self.stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN':'', 'ADSPOWER_API_KEY':'', 'HUMANIZE':'0'}))
         self.pw, self.context = FakePlaywright(), Context()
         self.pw.chromium.persistent_context = self.context
@@ -499,7 +505,7 @@ class FacebookProfileCliTests(unittest.TestCase):
             logs = []
             sink = logger.add(lambda message: logs.append(str(message)), format='{message}')
             try:
-                with patch.object(facebook, 'resolve_managed_provider', return_value=provider), patch.object(conf, 'LOCAL_BROWSER', [], create=True), patch.object(conf, 'LOCAL_CHROME_PATH', []):
+                with patch.object(facebook, 'resolve_managed_provider', return_value=provider), patch.object(sau_config, 'LOCAL_BROWSER', [], create=True), patch.object(sau_config, 'LOCAL_CHROME_PATH', []):
                     code, _, err = self.run_cli('check', '--account', 'Creator', '--local-browser', 'ignored')
                 self.assertEqual(code, 0, err)
                 self.assertEqual(provider.start_calls, [True])
@@ -540,7 +546,7 @@ class FacebookProfileCliTests(unittest.TestCase):
                     context.page_type = ComposerPage
                     browser = FakeBrowser([context])
                     self.pw.chromium.queue_connect_browser(browser)
-                    with patch.object(facebook,'resolve_managed_provider',return_value=provider), patch.object(conf,'LOCAL_CHROME_PATH',[]), patch.object(conf,'LOCAL_BROWSER',[],create=True):
+                    with patch.object(facebook,'resolve_managed_provider',return_value=provider), patch.object(sau_config,'LOCAL_CHROME_PATH',[]), patch.object(sau_config,'LOCAL_BROWSER',[],create=True):
                         code, _, err = self.run_cli(action,'--account','Creator',option,str(path),'--title','caption','--headed','--local-browser','ignored')
                     self.assertEqual(code,0,err)
                     self.assertEqual(provider.start_calls,[False])
@@ -556,7 +562,7 @@ class FacebookProfileCliTests(unittest.TestCase):
     def test_configuration_selection_failure_occupancy_and_reset_without_binary(self):
         self.profile()
         self.profile('chromium')
-        with patch.object(conf, 'LOCAL_BROWSER', 'bad', create=True):
+        with patch.object(sau_config, 'LOCAL_BROWSER', 'bad', create=True):
             self.assertEqual(self.run_cli('check','--account','Creator')[0], 2)
             self.assertEqual(self.run_cli('check','--account','Creator','--local-browser','chromium')[0], 0)
         self.pw.chromium.launch_error = OSError('browser missing')
@@ -568,25 +574,25 @@ class FacebookProfileCliTests(unittest.TestCase):
         with acquire_local_profile('facebook','Creator','chrome'):
             self.assertEqual(self.run_cli('check','--account','Creator')[0], 1)
             self.assertEqual(self.run_cli('reset-profile','--account','Creator','--browser-kind','chrome')[0], 1)
-        with patch.object(conf,'LOCAL_CHROME_PATH','/nonexistent'):
+        with patch.object(sau_config,'LOCAL_CHROME_PATH','/nonexistent'):
             self.assertEqual(self.run_cli('reset-profile','--account','Creator','--browser-kind','chrome')[0], 0)
         self.assertEqual(len(self.pw.chromium.persistent_calls), calls)
 
     def test_custom_product_kind_wins_and_missing_optional_setting_defaults_to_chrome(self):
         import plistlib
         self.profile(); self.profile('chromium')
-        if hasattr(conf, 'LOCAL_BROWSER'):
-            value = conf.LOCAL_BROWSER
-            del conf.LOCAL_BROWSER
-            self.addCleanup(setattr, conf, 'LOCAL_BROWSER', value)
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', False):
+        if hasattr(sau_config, 'LOCAL_BROWSER'):
+            value = sau_config.LOCAL_BROWSER
+            del sau_config.LOCAL_BROWSER
+            self.addCleanup(setattr, sau_config, 'LOCAL_BROWSER', value)
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', False):
             code, _, err = self.run_cli('check', '--account', 'Creator')
         self.assertEqual(code, 0, err)
         self.assertFalse(self.pw.chromium.persistent_calls[-1]['headless'])
         executable = self.root / 'Renamed.app/Contents/MacOS/browser'
         executable.parent.mkdir(parents=True); executable.write_text('fixture'); executable.chmod(0o755)
         (executable.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.chromium.Chromium', 'CFBundleName':'Chromium','CFBundleExecutable':'browser','CFBundleShortVersionString':'123'}))
-        with patch.object(conf,'LOCAL_CHROME_PATH',str(executable)), patch('utils.local_browser.sys.platform','darwin'):
+        with patch.object(sau_config,'LOCAL_CHROME_PATH',str(executable)), patch('utils.local_browser.sys.platform','darwin'):
             code, _, err = self.run_cli('check','--account','Creator','--local-browser','ignored','--headed')
         self.assertEqual(code, 0, err)
         custom = self.pw.chromium.persistent_calls[-1]

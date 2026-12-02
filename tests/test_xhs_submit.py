@@ -29,7 +29,7 @@ import sau_cli
 import uploader.publish_timeout as publish_timeout
 import uploader.xiaohongshu_uploader.main as xhs_main
 from tests.fakes_clock import FakeClock
-from tests.fakes_xhs_dom import FakeLocator, RecordingLocator, RecordingMouse, RecordingPage, preview_tiles
+from tests.fakes_xhs_dom import RecordingTextInput, FakeLocator, RecordingLocator, RecordingMouse, RecordingPage, preview_tiles
 from utils.errors import LoginRequiredError, PublishResultUnknownError
 from utils.humanize import Humanizer
 
@@ -180,10 +180,10 @@ def _note_page(button=None, *, url: str = PUBLISH_URL) -> RecordingPage:
         selectors={
             "div.upload-content input.upload-input": _FileInput("image-input"),
             NOTE_TILES_SELECTOR: preview_tiles(1),
-            'input[placeholder*="填写标题"]': FakeLocator(
+            'input[placeholder*="填写标题"]': RecordingTextInput(
                 "title-zh", computed_style=dict(INPUT_FACTS)
             ),
-            "div.d-input input": FakeLocator(
+            "div.d-input input": RecordingTextInput(
                 "title", computed_style=dict(INPUT_FACTS)
             ),
             'div.tiptap[role="textbox"][contenteditable="true"]': FakeLocator(
@@ -220,7 +220,7 @@ def _video_page(button=None, *, upload=None) -> RecordingPage:
             else _FileInput("video-input"),
             PUBLISH_SELECTOR: button if button is not None else _PublishButton(),
             LOGIN_BOX: FakeLocator("login-box", count=0),
-            "div.d-input input": FakeLocator(
+            "div.d-input input": RecordingTextInput(
                 "title", computed_style=dict(INPUT_FACTS)
             ),
             xhs_main.XHS_BODY_LENGTH_ERROR_SELECTOR: FakeLocator(

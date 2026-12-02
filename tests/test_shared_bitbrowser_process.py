@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -48,18 +47,7 @@ def _target_page(profile, marker):
 
 
 def _config_with_headless(root, headless):
-    """Put one ``conf.py`` ahead of the installed copy for child processes."""
-    overlay = root / ("conf-headless" if headless else "conf-headed")
-    overlay.mkdir()
-    source = (Path(__file__).resolve().parents[1] / "conf.example.py").read_text(
-        encoding="utf-8"
-    )
-    source = source.replace(
-        "LOCAL_CHROME_HEADLESS = False",
-        f"LOCAL_CHROME_HEADLESS = {headless!r}",
-    )
-    (overlay / "conf.py").write_text(source, encoding="utf-8")
-    return {"PYTHONPATH": str(overlay)}
+    return {"SAU_HOME": str(root), "LOCAL_CHROME_HEADLESS": str(headless)}
 
 
 class BitBrowserProfile(OfflineProfile):
@@ -430,7 +418,7 @@ def test_explicit_mode_uses_the_shared_record_for_the_same_connection(profile):
 )
 def test_omitted_mode_resolves_config_records_it_and_peer_joins(
         platform_profile, tmp_path, leader, peer, flag, headless, open_request):
-    """Facebook and YouTube resolve the omitted switch through conf exactly once."""
+    """Facebook and YouTube resolve the omitted switch through sau_config exactly once."""
     env = _config_with_headless(tmp_path, headless)
     first = platform_profile.command(0, leader, env=env)
     platform_profile.entered(leader, first)

@@ -115,6 +115,7 @@ class FakeLocator:
         self._evaluate_handler = evaluate_handler
         self._box = box
         self._page = page
+        self._recording_keyboard = None
 
         self.actions: list[tuple[Any, ...]] = []
         self.click_count = 0
@@ -256,8 +257,16 @@ class FakeLocator:
         if self._fill_error is not None:
             raise self._fill_error
 
+    async def input_value(self, **kwargs: Any) -> str:
+        return self._attributes.get("value", "")
+
+    async def select_text(self, **kwargs: Any) -> None:
+        self.actions.append(("select_text",))
+
     async def focus(self, **kwargs: Any) -> None:
         self.actions.append(("focus",))
+        if self._recording_keyboard is not None:
+            self._recording_keyboard.focused_input = None
 
     async def hover(self, **kwargs: Any) -> None:
         self.actions.append(("hover",))
@@ -306,6 +315,25 @@ class FakeLocator:
 
 class RecordingLocator(FakeLocator):
     """Explicitly named locator double; ``click`` counts attempts."""
+
+
+class RecordingTextInput(RecordingLocator):
+    """Single-line input that receives keyboard events until focus moves away."""
+
+    selected = False
+
+    async def focus(self, **kwargs: Any) -> None:
+        await super().focus(**kwargs)
+        self._recording_keyboard.focused_input = self
+
+    async def select_text(self, **kwargs: Any) -> None:
+        await super().select_text(**kwargs)
+        self.selected = True
+
+    def replace_selection(self, text: str) -> None:
+        previous = "" if self.selected else self._attributes.get("value", "")
+        self._attributes["value"] = previous + text
+        self.selected = False
 
 
 def preview_tiles(count: int = 1) -> FakeLocator:
@@ -376,9 +404,15 @@ class RecordingKeyboard:
 
     def __init__(self) -> None:
         self.actions: list[tuple[Any, ...]] = []
+        self.focused_input: RecordingTextInput | None = None
 
     async def press(self, key: str, **kwargs: Any) -> None:
         self.actions.append(("press", key))
+        if self.focused_input is not None:
+            if key == "Delete" and self.focused_input.selected:
+                self.focused_input.replace_selection("")
+            elif len(key) == 1:
+                self.focused_input.replace_selection(key)
 
     async def type(
         self, text: str, delay: float | None = None, **kwargs: Any
@@ -387,6 +421,8 @@ class RecordingKeyboard:
 
     async def insert_text(self, text: str, **kwargs: Any) -> None:
         self.actions.append(("insert_text", text))
+        if self.focused_input is not None:
+            self.focused_input.replace_selection(text)
 
     async def down(self, key: str, **kwargs: Any) -> None:
         self.actions.append(("down", key))
@@ -586,7 +622,9 @@ class RecordingPage(FakePage):
             self.url = self.main_frame.url = self.redirect_on_dom_read
             self.redirect_on_dom_read = None
         try:
-            return self._selectors[selector]
+            locator = self._selectors[selector]
+            locator._recording_keyboard = self.keyboard
+            return locator
         except KeyError as exc:
             raise UnscriptedSelectorError(
                 f"page: un-scripted selector {selector!r}; "

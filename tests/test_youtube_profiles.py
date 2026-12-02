@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 from sau_commands import youtube as command
 from tests.fakes import FakeContext, FakePage, FakePlaywright
@@ -53,6 +53,17 @@ class FieldLocator(RecordingLocator):
         await super().click(**kwargs)
         self.keyboard.focused = self
 
+    async def select_text(self, *, timeout=None):
+        self.keyboard.focused = self
+        self.keyboard.selected = True
+
+    async def evaluate(self, expression, arg=None, *, timeout=None):
+        if expression == uploader._STUDIO_DRAFT_WRAPPERS:
+            return 0
+        if expression == uploader._STUDIO_EDITOR_TEXT:
+            return await self.inner_text(timeout=timeout)
+        return await super().evaluate(expression, arg)
+
     async def inner_text(self, *, timeout=None):
         text = await super().inner_text(timeout=timeout)
         return self.fault(text) if self.fault else text
@@ -79,7 +90,7 @@ class FieldKeyboard(RecordingKeyboard):
         if key in ('ControlOrMeta+A', 'Control+A'):
             self.selected = True
         elif key == 'Delete':
-            if self.focused is not None:
+            if self.focused is not None and self.selected:
                 self.focused._text = ''
             self.selected = False
         elif key == 'Enter':
@@ -170,7 +181,7 @@ class YouTubeProfilesTests(unittest.TestCase):
         self.context = StudioContext()
         self.playwright.chromium.persistent_context = self.context
         for key, value in {'BASE_DIR': self.root, 'LOCAL_CHROME_PATH': '', 'LOCAL_CHROME_HEADLESS': False, 'LOCAL_BROWSER': 'chrome'}.items():
-            self.stack.enter_context(patch.object(conf, key, value, create=True))
+            self.stack.enter_context(patch.object(sau_config, key, value, create=True))
         self.stack.enter_context(patch.dict(os.environ, {'HOME': str(self.root), 'MLX_API_TOKEN': '', 'ADSPOWER_API_KEY': '', 'HUMANIZE': '0'}))
         for module in (command, uploader):
             self.stack.enter_context(patch.object(module, 'async_playwright', lambda: PlaywrightCM(self.playwright)))
@@ -344,7 +355,7 @@ class YouTubeProfilesTests(unittest.TestCase):
         self.assertEqual(submit.click_count, 1)
 
     def test_headless_defaults_explicit_overrides_proxy_and_browser_isolation(self):
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', True), patch.object(uploader, 'YT_PROXY', 'http://localhost:7890'):
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True), patch.object(uploader, 'YT_PROXY', 'http://localhost:7890'):
             self.assertEqual(self.cli('login', '--account', 'Creator', '--headed')[0], 0)
             self.assertEqual(self.cli('check', '--account', 'Creator')[0], 0)
             self.assertEqual(self.cli('check', '--account', 'Creator', '--local-browser', 'chromium')[0], 10)
@@ -362,7 +373,7 @@ class YouTubeProfilesTests(unittest.TestCase):
         executable.write_text('fixture')
         executable.chmod(0o755)
         (executable.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleName': 'Chromium', 'CFBundleIdentifier': 'org.chromium.Chromium', 'CFBundleExecutable': 'browser', 'CFBundleShortVersionString': '123.1'}))
-        with patch('utils.local_browser.sys.platform', 'darwin'), patch.object(conf, 'LOCAL_CHROME_PATH', str(executable)):
+        with patch('utils.local_browser.sys.platform', 'darwin'), patch.object(sau_config, 'LOCAL_CHROME_PATH', str(executable)):
             self.assertEqual(self.cli('login', '--account', 'Creator', '--local-browser', 'chrome')[0], 0)
             self.playwright.chromium.launch_error = RuntimeError('external browser lock')
             result = self.cli('check', '--account', 'Creator')
@@ -375,7 +386,7 @@ class YouTubeProfilesTests(unittest.TestCase):
         chrome, chromium = self.profile(), self.profile('chromium')
         history = self.root / 'result.json'
         history.write_text('history')
-        with patch.object(conf, 'LOCAL_CHROME_PATH', '/does/not/exist'):
+        with patch.object(sau_config, 'LOCAL_CHROME_PATH', '/does/not/exist'):
             with acquire_local_profile('youtube', 'Creator', 'chrome'):
                 self.assertEqual(self.cli('reset-profile', '--account', 'Creator', '--browser-kind', 'chrome')[0], 1)
             self.assertEqual(self.cli('reset-profile', '--account', 'Creator', '--browser-kind', 'chrome')[0], 0)
@@ -387,7 +398,7 @@ class YouTubeProfilesTests(unittest.TestCase):
 
     def test_direct_setup_and_uploader_use_same_alias_profile_and_explicit_false(self):
         self.context.next_page = UploadPage()
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', True):
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True):
             asyncio.run(uploader.youtube_setup(account_name='Creator', handle=True))
             app = uploader.YouTubeVideo('Title', self.video, [], self.root / 'cookies/youtube_Creator.json', headless=False)
             asyncio.run(app.main())
@@ -441,7 +452,7 @@ class YouTubeProfilesTests(unittest.TestCase):
                     self.playwright.chromium.queue_connect_browser(browser)
                     self.context.next_page = StudioPage()
                     self.context.next_page.close = FakePage.close.__get__(self.context.next_page)
-                    with patch.dict(os.environ, {token_name: 'test-only-token'}), patch.object(conf, 'LOCAL_CHROME_HEADLESS', True), patch.object(conf, 'LOCAL_CHROME_PATH', '/invalid/unused'), patch.object(conf, 'LOCAL_BROWSER', 'unused-invalid', create=True), patch('sau_commands.browser.' + client_symbol, return_value=client):
+                    with patch.dict(os.environ, {token_name: 'test-only-token'}), patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', True), patch.object(sau_config, 'LOCAL_CHROME_PATH', '/invalid/unused'), patch.object(sau_config, 'LOCAL_BROWSER', 'unused-invalid', create=True), patch('sau_commands.browser.' + client_symbol, return_value=client):
                         result = self.cli('check', '--profile-id', 'profile', '--folder-id', 'folder', '--local-browser', 'chromium', *flags)
                     self.assertEqual(result[0], 0, result)
                     self.assertEqual(client.start_calls[0][-1], expected)
@@ -480,9 +491,9 @@ class YouTubeProfilesTests(unittest.TestCase):
                 pass
 
     def test_absent_optional_settings_keep_headed_chrome(self):
-        with patch.dict(conf.__dict__):
+        with patch.dict(sau_config.__dict__):
             for name in ['LOCAL_BROWSER', 'LOCAL_CHROME_HEADLESS', 'LOCAL_CHROME_PATH']:
-                conf.__dict__.pop(name, None)
+                sau_config.__dict__.pop(name, None)
             self.assertEqual(self.cli('login', '--account', 'Creator')[0], 0)
         call = self.playwright.chromium.persistent_calls[0]
         self.assertEqual(call['channel'], 'chrome')
@@ -558,7 +569,7 @@ class YouTubeProfilesTests(unittest.TestCase):
         for args in [('--local-browser', 'firefox'), ('--account', '../escape')]:
             result = self.cli('login', '--account', 'Creator', *args)
             self.assertEqual(result[0], 2, result)
-        with patch.object(conf, 'LOCAL_CHROME_HEADLESS', 'false'):
+        with patch.object(sau_config, 'LOCAL_CHROME_HEADLESS', 'false'):
             self.assertEqual(self.cli('check', '--account', 'Creator')[0], 2)
         self.assertFalse(self.playwright.chromium.persistent_calls)
         self.assertFalse((self.root / 'browser_profiles').exists())

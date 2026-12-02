@@ -19,6 +19,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -26,6 +27,7 @@ from patchright.async_api import async_playwright
 
 from uploader.rednote_uploader import main as rednote
 from uploader.xiaohongshu_uploader import main as xhs
+from utils.errors import PreSubmitTimeout
 from utils.humanize import Humanizer
 from utils.post_location import normalise_location_name
 
@@ -122,7 +124,7 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
         self.apps = _apps()
         for module, prefix in ((xhs, "XHS"), (rednote, "REDNOTE")):
             self.enterContext(
-                patch.object(module, f"{prefix}_LOCATION_INPUT_TIMEOUT_MS", 200)
+                patch.object(module, f"{prefix}_LOCATION_INPUT_TIMEOUT_MS", 2_000)
             )
             self.enterContext(
                 patch.object(module, f"{prefix}_LOCATION_OPTION_TIMEOUT_MS", 400)
@@ -175,13 +177,14 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
             '<div class="address-card-select" id="location-entry">'
             '<div class="d-text d-select-placeholder">添加地点</div>'
             '<div class="d-select-description"></div>'
-            '<input id="location-search">'
+            '<input id="location-search" value="old query">'
             "</div>"
             if entry
             else ""
         )
         await self.page.set_content(
             f"""
+          <input id="other-field" value="keep">
           <div class="address-card-wrapper">
             {('<div class="location-notice">' + html.escape(notice) + "</div>") if notice else ""}
             {entry_html}
@@ -191,6 +194,9 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
           </div>
           <script>
           (() => {{
+            document.addEventListener('keydown', e => {{
+              if ((e.ctrlKey || e.metaKey) && e.code === 'KeyA') e.preventDefault();
+            }});
             const list = document.querySelector('#location-list');
             const description = document.querySelector('.d-select-description');
             const finalMode = {json.dumps(final)};
@@ -211,6 +217,7 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 }} else {{
                   description.textContent = name;
                 }}
+                document.body.dataset.query = document.querySelector('#location-search').value;
                 document.querySelector('#location-search').value = '';
                 if ({str(collapse).lower()}) list.style.display = 'none';
               }});
@@ -255,6 +262,10 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report.clicked_name, "People   Park")
                 self.assertEqual(report.address, "上海市黄浦区南京西路231号")
                 self.assertEqual(report.final_name, "People Park")
+                self.assertEqual(
+                    await self.page.locator("body").get_attribute("data-query"), report.requested
+                )
+                self.assertEqual(await self.page.locator("#other-field").input_value(), "keep")
                 self.assertEqual(report.status, "set")
                 self.assertEqual(
                     app.location_report,
@@ -380,48 +391,107 @@ class LocationDomTests(unittest.IsolatedAsyncioTestCase):
                     "人民公园",
                 )
 
-    async def test_self_shot_location_does_not_write_the_post_location(self):
-        """``--shoot-location`` belongs to the declaration modal, not this control."""
+    async def _open_self_shot_form(self, app, *, accept_date=True):
         await self.page.set_content("""
           <div class="address-card-wrapper"><div class="address-card-select">
             <div class="d-select-description">人民公园</div>
           </div></div>
-          <div class="d-modal self-shooting-contain">
-            <div class="address-input"><input></div>
-            <div class="date-picker"><input></div>
+          <div class="d-modal self-shooting-contain">拍摄地点
+            <div class="address-input"><input placeholder="下拉选择地点" value="旧地点"></div>
+            <div class="date-picker"><input placeholder="下拉选择日期"></div>
             <div class="dialog-footer"><button class="bg-red">确认</button></div>
           </div>
           <div class="el-autocomplete-suggestion"><ul>
             <li><div class="name">北京</div><div class="subname">北京市</div></li>
           </ul></div>
-          <div class="d-datepicker-input-filter"><input></div>
+          <div class="d-datepicker-input-filter"><input value="2021-01-01"></div>
           <script>
           document.querySelector('.el-autocomplete-suggestion li').onclick = () => {
-            document.querySelector('.address-input input').value = '北京';
+            document.body.dataset.query = document.querySelector('.address-input input').value;
           };
           document.querySelector('.d-datepicker-input-filter input')
             .addEventListener('keydown', event => {
               if (event.key !== 'Enter') return;
-              document.querySelector('.date-picker input').value =
-                event.target.value;
+              const submitted = document.body.dataset.overrideDate || event.target.value;
+              setTimeout(() => { document.querySelector('.date-picker input').value = submitted; }, 80);
             });
           document.querySelector('.dialog-footer button').onclick = () => {
             document.querySelector('.d-modal').style.display = 'none';
           };
           </script>
         """)
-        app = self.apps["rednote-note"]
+        if not accept_date:
+            await self.page.locator("body").evaluate("el => el.dataset.overrideDate = '2021-01-01'")
         app.shoot_location = "北京"
         app.shoot_date = "2026-11-20"
-        with patch.object(app, "_settle", AsyncMock()):
-            await app._fill_self_shot(self.page, humanizer=self.humanizer)
-        self.assertEqual(
-            await self.page.locator(".address-input input").input_value(), "北京"
-        )
-        self.assertEqual(
-            await self.page.locator(".d-select-description").inner_text(),
-            "人民公园",
-        )
+
+    async def test_self_shot_location_does_not_write_the_post_location(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                await self._open_self_shot_form(app)
+                with patch.object(app, "_settle", AsyncMock()):
+                    await app._fill_self_shot(self.page, humanizer=self.humanizer)
+                self.assertEqual(await self.page.locator("body").get_attribute("data-query"), "北京")
+                self.assertEqual(await self.page.locator(".date-picker input").input_value(), app.shoot_date)
+                self.assertEqual(await self.page.locator(".d-select-description").inner_text(), "人民公园")
+
+    async def test_menu_deadline_reaches_declaration_caller(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                app.content_type = "self-shot"
+                await self._open_self_shot_form(app)
+                trigger = self.page.locator("body")
+
+                async def settle_at_deadline(*args):
+                    app.publish_budget.deadline = time.monotonic() - 0.01
+
+                with (
+                    patch.object(app, "_open_content_declaration_menu", AsyncMock(return_value=trigger)),
+                    patch.object(app, "_click_declaration_option", AsyncMock(return_value=trigger)),
+                    patch.object(app, "_settle", settle_at_deadline),
+                    self.assertRaises(PreSubmitTimeout),
+                ):
+                    await app.apply_declarations(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
+
+    async def test_self_shot_date_budget_expiry_reaches_declaration_caller(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                app.content_type = "self-shot"
+                await self._open_self_shot_form(app, accept_date=False)
+                press = self.humanizer.press
+
+                async def press_with_short_budget(key):
+                    await press(key)
+                    if key == "Enter":
+                        app.publish_budget.deadline = time.monotonic() + 0.12
+
+                with (
+                    patch.object(app, "_open_content_declaration_menu", AsyncMock(return_value=self.page.locator("body"))),
+                    patch.object(app, "_click_declaration_option", AsyncMock()),
+                    patch.object(app, "_assert_declaration_menu_collapsed", AsyncMock()),
+                    patch.object(self.humanizer, "press", press_with_short_budget),
+                    self.assertRaises(PreSubmitTimeout),
+                ):
+                    await app._add_content_declaration(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
+
+    async def test_self_shot_wrong_date_stops_before_confirmation(self):
+        for platform in ("xiaohongshu-note", "rednote-note"):
+            with self.subTest(platform=platform):
+                app = self.apps[platform]
+                await self._open_self_shot_form(app, accept_date=False)
+                with (
+                    patch.object(app, "_settle", AsyncMock()),
+                    patch.object(xhs, "XHS_DECLARATION_MODAL_TIMEOUT_MS", 400),
+                    patch.object(rednote, "REDNOTE_DECLARATION_MODAL_TIMEOUT_MS", 400),
+                    self.assertRaisesRegex(RuntimeError, "拍摄日期回读不符"),
+                ):
+                    await app._fill_self_shot(self.page, humanizer=self.humanizer)
+                self.assertTrue(await self.page.locator(".d-modal").is_visible())
 
 
 if __name__ == "__main__":

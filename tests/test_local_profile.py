@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-import conf
+import sau_config
 import sau_cli
 
 
@@ -37,7 +37,7 @@ class LocalProfileTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name).resolve()
         self.root = self.base / "browser_profiles"
-        self.config = patch.object(conf, "BASE_DIR", self.base)
+        self.config = patch.object(sau_config, "BASE_DIR", self.base)
         self.config.start()
         self.addCleanup(self.config.stop)
         self.env = patch.dict(os.environ, {}, clear=True)
@@ -54,8 +54,8 @@ class LocalProfileTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_missing_profile_reset_needs_no_browser_and_does_not_create_profile(self):
-        with patch.object(conf, "LOCAL_CHROME_PATH", "/missing/browser"), \
-             patch.object(conf, "LOCAL_BROWSER", "invalid-unused-value", create=True):
+        with patch.object(sau_config, "LOCAL_CHROME_PATH", "/missing/browser"), \
+             patch.object(sau_config, "LOCAL_BROWSER", "invalid-unused-value", create=True):
             code, out, err = self.run_reset()
         self.assertEqual((code, err), (0, ""))
         self.assertIn(str(self.root / "chrome" / "tiktok" / "Creator 名"), out)

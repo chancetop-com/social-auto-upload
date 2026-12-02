@@ -21,7 +21,7 @@ from unittest.mock import patch
 import uploader.publish_timeout as publish_timeout
 import uploader.xiaohongshu_uploader.main as xhs_main
 from tests.fakes_clock import FakeClock
-from tests.fakes_xhs_dom import FakeLocator, RecordingLocator, RecordingPage, preview_tiles
+from tests.fakes_xhs_dom import RecordingTextInput, FakeLocator, RecordingLocator, RecordingPage, preview_tiles
 from utils import dom
 from utils.dom import ElementMissingError
 from utils.errors import PublishResultUnknownError
@@ -230,8 +230,8 @@ def _video_page(clock: FakeClock, *, advance_on_goto: float = 0.0, **overrides):
     selectors = {
         VIDEO_UPLOAD_SELECTOR: upload_input,
         VIDEO_FILE_INPUT_SELECTOR: _FileInput("video-file"),
-        TITLE_SELECTOR: RecordingLocator("title"),
-        TITLE_STRUCTURE_SELECTOR: FakeLocator(
+        TITLE_SELECTOR: RecordingTextInput("title"),
+        TITLE_STRUCTURE_SELECTOR: RecordingTextInput(
             "title-structure", computed_style=INPUT_FACTS
         ),
         PUBLISH_BUTTON_SELECTOR: _AdvancingClickLocator("publish", clock),
@@ -316,7 +316,7 @@ class Decision03BudgetNoteChainTests(unittest.TestCase):
     def test_note_upload_waits_are_clamped(self):
         clock = FakeClock(start=0.0)
         image_input = _FileInput("image-input")
-        title = RecordingLocator("title")
+        title = RecordingTextInput("title")
         with clock.patch(xhs_main, publish_timeout):
             page = _AdvancingPage(
                 clock,
@@ -326,7 +326,7 @@ class Decision03BudgetNoteChainTests(unittest.TestCase):
                     NOTE_IMAGE_INPUT_SELECTOR: image_input,
                     NOTE_TILES_SELECTOR: preview_tiles(1),
                     TITLE_SELECTOR: title,
-                    TITLE_STRUCTURE_SELECTOR: FakeLocator(
+                    TITLE_STRUCTURE_SELECTOR: RecordingTextInput(
                         "title-structure", computed_style=INPUT_FACTS
                     ),
                     PUBLISH_BUTTON_SELECTOR: _AdvancingClickLocator("publish", clock),

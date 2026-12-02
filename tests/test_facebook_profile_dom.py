@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from patchright.async_api import async_playwright
-import conf
+import sau_config
 import sau_cli
 from uploader.meta_uploader.facebook_uploader import main
 
@@ -25,8 +25,8 @@ class FacebookNaturalViewportTests(unittest.IsolatedAsyncioTestCase):
     async def test_video_and_note_use_natural_viewport_composer_with_overlay(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
-            stack.enter_context(patch.object(conf, 'BASE_DIR', root))
-            stack.enter_context(patch.object(conf, 'LOCAL_CHROME_PATH', ''))
+            stack.enter_context(patch.object(sau_config, 'BASE_DIR', root))
+            stack.enter_context(patch.object(sau_config, 'LOCAL_CHROME_PATH', ''))
             stack.enter_context(patch.dict(os.environ, {'MLX_API_TOKEN':'', 'ADSPOWER_API_KEY':'', 'HUMANIZE':'1'}))
             submitted, launches, contexts = [], [], []
             async with async_playwright() as real:

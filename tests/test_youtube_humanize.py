@@ -174,8 +174,10 @@ class ClickableLocator(RecordingLocator):
     async def bounding_box(self):
         return dict(self._box)
 
-    async def evaluate(self, expression, arg=None):
+    async def evaluate(self, expression, arg=None, **kwargs):
         self.evaluate_calls.append((expression, arg))
+        if expression == youtube_main._STUDIO_DRAFT_WRAPPERS:
+            return 0
         if isinstance(expression, str) and "elementFromPoint" in expression:
             if self.timeline is not None:
                 self.timeline.add("hit-test")
@@ -284,10 +286,10 @@ class YouTubeEventSequenceTests(unittest.TestCase):
             youtube_main._fill_editable(page, TITLE_INPUT, "标题 #Shorts", humanizer)
         )
 
-        # Clearing is the `sel` form: click → ControlOrMeta+A → Delete.
+        self.assertIn(("select_text",), title_box.actions)
         self.assertEqual(
-            keyboard.actions[:2],
-            [("press", "ControlOrMeta+A"), ("press", "Delete")],
+            keyboard.actions[:1],
+            [("press", "Delete")],
         )
         # Non-ASCII per character, ASCII (including `#`) through real key presses.
         self.assertIn(("insert_text", "标"), keyboard.actions)

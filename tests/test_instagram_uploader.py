@@ -1243,7 +1243,9 @@ class InstagramCaptionTopicsDomTests(unittest.TestCase):
                 finally:
                     await browser.close()
 
-        return asyncio.run(scenario())
+        # Exercise a local mismatch while the shared publish budget is still available.
+        with patch("uploader.meta_uploader.insgraph_uploader.main.CAPTION_READBACK_TIMEOUT_MS", 250):
+            return asyncio.run(scenario())
 
     def test_no_publish_reports_topics_with_ai_and_location_for_both_post_types(self):
         title = "第一行 #coffee，配 #咖啡。"

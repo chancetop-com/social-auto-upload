@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import conf
+import sau_config
 from tests.fakes import FakePlaywright
 from tests.test_mlx_tiktok import _AsyncCM
 from tests.test_tiktok_profile_cli import ProbeContext, terminal_enter
@@ -19,7 +19,7 @@ class LocalProfileHelpersTests(unittest.TestCase):
         pw = FakePlaywright()
         context = ProbeContext()
         pw.chromium.persistent_context = context
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'BASE_DIR', Path(root)), patch.object(conf, 'LOCAL_CHROME_PATH', ''), patch.object(tk_main, 'async_playwright', lambda: _AsyncCM(pw)):
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'BASE_DIR', Path(root)), patch.object(sau_config, 'LOCAL_CHROME_PATH', ''), patch.object(tk_main, 'async_playwright', lambda: _AsyncCM(pw)):
             with acquire_local_profile('tiktok', 'creator', 'chrome', create=True): pass
             self.assertTrue(asyncio.run(tk_main.cookie_auth('/does-not-exist/tiktok_creator.json', headless=False)))
             self.assertEqual(len(pw.chromium.persistent_calls), 1)
@@ -31,7 +31,7 @@ class LocalProfileHelpersTests(unittest.TestCase):
         pw = FakePlaywright()
         context = ProbeContext()
         pw.chromium.persistent_context = context
-        with tempfile.TemporaryDirectory() as root, patch.object(conf, 'BASE_DIR', Path(root)), patch.object(conf, 'LOCAL_CHROME_PATH', ''), patch.object(tk_main, 'async_playwright', lambda: _AsyncCM(pw)), terminal_enter():
+        with tempfile.TemporaryDirectory() as root, patch.object(sau_config, 'BASE_DIR', Path(root)), patch.object(sau_config, 'LOCAL_CHROME_PATH', ''), patch.object(tk_main, 'async_playwright', lambda: _AsyncCM(pw)), terminal_enter():
             self.assertTrue(asyncio.run(tk_main.tiktok_setup(account_name='creator', handle=True, headless=True, local_browser='chromium')))
             self.assertEqual(len(pw.chromium.persistent_calls), 1)
             self.assertEqual(pw.chromium.persistent_calls[0]['channel'], 'chromium')
