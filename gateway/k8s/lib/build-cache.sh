@@ -218,6 +218,7 @@ build_cache_deps_hash() {
   dockerfile="$(_build_cache_digest_before_stage "$gateway/k8s/Dockerfile" package)" || return 1
   dockerignore="$(build_cache_sha256_file "$gateway/.dockerignore")" || return 1
   payload="gateway-deps-v1
+builder=classic
 python=$pin
 pyproject=$pyproject
 dockerfile=$dockerfile
