@@ -132,6 +132,22 @@ def migrate(dsn: str) -> None:
         engine.dispose()
 
 
+def downgrade(dsn: str, revision: str) -> None:
+    # An image whose startup migration predates this revision exits before it
+    # binds a port, so rolling back the image requires walking the schema back
+    # first, while the newer code is still running.
+    engine = build_engine(dsn, null_pool=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": MIGRATION_LOCK_ID})
+            cfg = Config()
+            cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
+            cfg.attributes["connection"] = conn
+            command.downgrade(cfg, revision)
+    finally:
+        engine.dispose()
+
+
 RECORD = (
     'workflow_id AS "workflowId", state, session_id AS "sessionId", task, receipt, '
     'claim_deadline AS "claimDeadlineAt", result_deadline AS "resultDeadlineAt", '

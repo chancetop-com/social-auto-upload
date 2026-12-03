@@ -172,8 +172,15 @@ curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" | jq -e '.status == "ready"' &
   die "Gateway answered /health-check without status=ready"
 
 #6. Register. Comparing the revision catches a stale record from an earlier
-# release masquerading as success.
-(cd "$sau" && python3 desktop/release.py worker --ref "$sha") >"$response"
+# release masquerading as success. A checkout that predates the environment
+# removal still requires --env, so ask the CLI that --sau points at rather than
+# assuming which side of that change it is on.
+env_args=
+if (cd "$sau" && python3 desktop/release.py worker --help) 2>/dev/null | grep -q -- '--env'; then
+  env_args='--env dev'
+fi
+# shellcheck disable=SC2086 # The value is the fixed literal above, split on purpose.
+(cd "$sau" && python3 desktop/release.py worker $env_args --ref "$sha") >"$response"
 
 jq -e --arg sha "$sha" 'select(.revision == $sha) | {releaseId, revision, version}' "$response" ||
   die "Gateway returned a release whose revision is not $sha; see $response"
@@ -202,7 +209,7 @@ if (( close_forward )); then
 elif [[ -n $forward_pid ]]; then
   printf 'Tunnel still open on %s:%s (pid %s).\n' "127.0.0.1" "$port" "$forward_pid"
   printf 'Watch the rollout, then stop it:\n'
-  printf ' (cd %q && python3 desktop/release.py status --release-id "$RELEASE_ID" --watch)\n' "$sau"
+  printf ' (cd %q && python3 desktop/release.py status%s --release-id "$RELEASE_ID" --watch)\n' "$sau" "${env_args:+ $env_args}"
   printf ' kill %s\n' "$forward_pid"
 else
   printf 'Tunnel reused on %s:%s; the caller owns it.\n' "127.0.0.1" "$port"

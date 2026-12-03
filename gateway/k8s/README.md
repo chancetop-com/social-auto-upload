@@ -120,6 +120,37 @@ Environment defaults: `DEPLOY_NAMESPACE` (dev), `DEPLOY_DEPLOYMENT`
 A Deployment without the `provision` initContainer is rejected; pass
 `--allow-missing-provision` to update only the server container deliberately.
 
+## Rolling back across a schema release
+
+The server migrates the schema to `head` before it binds a port, and exits `1`
+when Alembic cannot find the revision it is at (`sau_gateway/__main__.py`). An
+image that predates a migration therefore cannot start against a newer database
+at all. `dev` runs one replica with `strategy: Recreate`, so rolling the image
+back on its own takes the Gateway down instead of restoring service.
+
+Walk the schema back first, while the newer image still owns it:
+
+```sh
+# 1. Downgrade with the code that owns the new revision.
+kubectl --context FBRDevAKSCluster --namespace dev exec deploy/publish-task-gateway-web-api -- \
+  python -m sau_gateway downgrade --revision 0001_initial_schema
+
+# 2. Roll the image back.
+./gateway/k8s/deploy-gateway.sh \
+  --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:... \
+  --context FBRDevAKSCluster --namespace dev
+
+# 3. Confirm the older image came up.
+kubectl --context FBRDevAKSCluster --namespace dev \
+  rollout status deploy/publish-task-gateway-web-api
+```
+
+Rows survive the downgrade: releases, batches and sessions are kept, and a
+reintroduced column is filled with the one value its constraint allowed.
+Downgrading past `0001_initial_schema` is not supported. If the Gateway is
+already down because the older image was deployed first, redeploy the newer
+image, downgrade, then roll back.
+
 ## One-command publish and deploy
 
 ```sh

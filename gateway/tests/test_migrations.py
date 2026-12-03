@@ -2,9 +2,12 @@
 import json
 import os
 import sys
+from importlib.resources import files
 from uuid import uuid4
 
+from alembic import command
 from alembic.autogenerate import compare_metadata
+from alembic.config import Config
 from alembic.migration import MigrationContext
 import psycopg
 from psycopg import sql
@@ -14,7 +17,7 @@ from sqlalchemy import text
 
 from sau_gateway import __main__ as gateway_main
 from sau_gateway import releases
-from sau_gateway.database import Store, migrate
+from sau_gateway.database import Store, downgrade, migrate
 from sau_gateway.schema import Base, build_engine, sqlalchemy_url
 
 
@@ -90,6 +93,18 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
 
 
+def _upgrade(dsn: str, revision: str) -> None:
+    engine = build_engine(dsn, null_pool=True)
+    try:
+        with engine.begin() as conn:
+            cfg = Config()
+            cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, revision)
+    finally:
+        engine.dispose()
+
+
 def _assert_schema_parity(dsn: str) -> None:
     store = Store(dsn)
     try:
@@ -109,7 +124,7 @@ def _assert_schema_parity(dsn: str) -> None:
         engine.dispose()
 
 
-def test_migrate_preserves_rows_when_already_at_initial_schema():
+def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:
         pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -118,9 +133,14 @@ def test_migrate_preserves_rows_when_already_at_initial_schema():
         conn.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
     try:
         dsn = make_conninfo(root, options="-c search_path=" + schema)
-        migrate(dsn)
+        # Stop at 0001 so the fixture data exists before the environment column
+        # is dropped; migrating to head first would only test a no-op re-run.
+        _upgrade(dsn, "0001_initial_schema")
         session_id = str(uuid4())
         client_id = str(uuid4())
+        machine_id = str(uuid4())
+        release_id = str(uuid4())
+        batch_id = str(uuid4())
         with psycopg.connect(dsn) as conn:
             conn.execute(
                 "INSERT INTO desktop_session (session_id, client_id, report) "
@@ -131,6 +151,21 @@ def test_migrate_preserves_rows_when_already_at_initial_schema():
                 "INSERT INTO occurrence (workflow_id, task, state, session_id) "
                 "VALUES ('wf-initial', %s::jsonb, 'claimed', %s)",
                 (json.dumps({"platform": "tiktok", "action": "check"}), session_id),
+            )
+            conn.execute(
+                "INSERT INTO desktop_installation (machine_id, target, revision) "
+                "VALUES (%s, 'macos-arm64', %s)",
+                (machine_id, "d" * 40),
+            )
+            conn.execute(
+                "INSERT INTO desktop_release (release_id, environment, revision, version) "
+                "VALUES (%s, 'dev', %s, '0.1.0')",
+                (release_id, "d" * 40),
+            )
+            conn.execute(
+                "INSERT INTO desktop_release_batch (batch_id, release_id, machine_id, target, phase, deadline) "
+                "VALUES (%s, %s, %s, 'macos-arm64', 'assigned', clock_timestamp() + interval '1 hour')",
+                (batch_id, release_id, machine_id),
             )
 
         migrate(dsn)
@@ -143,6 +178,62 @@ def test_migrate_preserves_rows_when_already_at_initial_schema():
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
             assert occ == ("claimed", session_id)
+            assert conn.execute(
+                "SELECT revision, superseded, pause_reason FROM desktop_release WHERE release_id = %s",
+                (release_id,),
+            ).fetchone() == ("d" * 40, False, None)
+            assert conn.execute(
+                "SELECT release_id::text, phase FROM desktop_release_batch WHERE batch_id = %s",
+                (batch_id,),
+            ).fetchone() == (release_id, "assigned")
+            assert "environment" not in {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = 'desktop_release'",
+                    (schema,),
+                )
+            }
+        _assert_schema_parity(dsn)
+    finally:
+        with psycopg.connect(root, autocommit=True) as conn:
+            conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+
+
+def test_downgrade_restores_the_schema_an_older_image_expects():
+    root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
+    if not root:
+        pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
+    schema = "alembic_rollback_" + uuid4().hex
+    with psycopg.connect(root, autocommit=True) as conn:
+        conn.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
+    try:
+        dsn = make_conninfo(root, options="-c search_path=" + schema)
+        migrate(dsn)
+        release_id = str(uuid4())
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "INSERT INTO desktop_release (release_id, revision, version) "
+                "VALUES (%s, %s, '0.1.0')",
+                (release_id, "e" * 40),
+            )
+
+        downgrade(dsn, "0001_initial_schema")
+
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_initial_schema"
+            assert conn.execute(
+                "SELECT environment, revision FROM desktop_release WHERE release_id = %s",
+                (release_id,),
+            ).fetchone() == ("dev", "e" * 40)
+
+        migrate(dsn)
+
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+            assert conn.execute(
+                "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
+            ).fetchone() == ("e" * 40,)
         _assert_schema_parity(dsn)
     finally:
         with psycopg.connect(root, autocommit=True) as conn:
