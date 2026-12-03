@@ -54,6 +54,10 @@ def _make_bin(tmp_path: Path, *, kubectl_body: str | None = None) -> Path:
         (bin_dir / tool).symlink_to(resolved)
     (bin_dir / "python3").symlink_to(sys.executable)
     if kubectl_body is not None:
+        lsof = shutil.which("lsof")
+        if not lsof:
+            pytest.skip("Opening a tunnel requires lsof")
+        (bin_dir / "lsof").symlink_to(lsof)
         stub = bin_dir / "kubectl"
         stub.write_text("#!/usr/bin/env bash\n" + textwrap.dedent(kubectl_body), encoding="utf-8")
         stub.chmod(0o755)
@@ -176,6 +180,7 @@ def _fake_kubectl_server(case_dir: Path, pid_file: Path, log_file: Path, sha: st
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            print(f"Forwarding from 127.0.0.1:{{port}} -> 8081", flush=True)
             httpd.serve_forever()
             """
         ),
@@ -201,6 +206,39 @@ def _run(bin_dir: Path, evidence: Path, *args: str) -> subprocess.CompletedProce
         text=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize("flag", ["--sau", "--ref", "--context", "--namespace", "--port", "--evidence", "--timeout"])
+def test_rejects_missing_values_before_opening_a_tunnel(tmp_path, flag):
+    called = tmp_path / "kubectl-called"
+    bin_dir = _make_bin(tmp_path, kubectl_body=f": > {shlex.quote(str(called))}\nexit 1\n")
+    for suffix in ([], [""], ["--close-forward"]):
+        res = _run(bin_dir, tmp_path / "evidence", "--watch", flag, *suffix)
+        assert res.returncode != 0
+        assert f"{flag} needs a value" in res.stderr
+        assert not called.exists()
+
+
+def test_registration_refuses_a_listener_owned_by_another_process(tmp_path):
+    # The forwarding process is alive and the listener can answer health checks.
+    # Only a check on the registration connection reveals the different owner.
+    requests = tmp_path / "requests.log"
+    server = _fake_kubectl_server(tmp_path, tmp_path / "kubectl.pid", requests, _head_sha())
+    bin_dir = _make_bin(tmp_path, kubectl_body=f"""
+        (
+            {server}
+        ) &
+        listener=$!
+        trap 'kill "$listener" && wait "$listener"' EXIT
+        trap 'exit 1' TERM
+        wait "$listener"
+    """)
+    res = _run(bin_dir, tmp_path / "evidence", "--namespace", "uat", "--context", "fixture-uat",
+               "--port", str(_free_port()), "--close-forward")
+    assert res.returncode != 0
+    assert "does not own the registration connection" in res.stderr
+    assert "GET /health-check" in requests.read_text()
+    assert "POST " not in requests.read_text()
 
 
 def test_rejects_conflicting_flags_and_invalid_ports(tmp_path):

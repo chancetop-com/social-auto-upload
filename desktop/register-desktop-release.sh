@@ -16,7 +16,6 @@ set -euo pipefail
 ok=0
 failure=1
 poll=1
-arg_count=2
 
 usage() {
   cat >&2 <<USAGE
@@ -40,6 +39,7 @@ This script only opens a tunnel with --watch or --close-forward (unless
 --reuse-forward is also given). Without either it expects a tunnel already
 listening on --port and leaves it alone. A tunnel this script opened is always
 stopped when the script exits.
+Opening a tunnel requires lsof to verify the registration connection.
 USAGE
 }
 
@@ -62,24 +62,27 @@ allow_unpushed=0
 
 while (($#)); do
   case $1 in
-  --sau) sau=$2; shift "$arg_count" ;;
-  --ref) ref=$2; shift "$arg_count" ;;
-  --context) context=$2; shift "$arg_count" ;;
-  --namespace) namespace=$2; shift "$arg_count" ;;
-  --port)
-    [[ ${2:-} =~ ^[0-9]+$ ]] || die "--port requires a numeric value"
-    port=$2
-    shift "$arg_count"
-    ;;
-  --evidence) evidence=$2; shift "$arg_count" ;;
-  --timeout) timeout=$2; shift "$arg_count" ;;
-  --close-forward) close_forward=1; shift ;;
-  --watch) watch=1; shift ;;
-  --reuse-forward) reuse_forward=1; shift ;;
-  --allow-unpushed) allow_unpushed=1; shift ;;
-  -h|--help) usage; exit "$ok" ;;
-  *) usage; die "Unknown option: $1" ;;
+    --sau|--ref|--context|--namespace|--port|--evidence|--timeout)
+      [[ -n ${2:-} && $2 != -* ]] || die "$1 needs a value"
+      case $1 in
+        --sau) sau=$2 ;;
+        --ref) ref=$2 ;;
+        --context) context=$2 ;;
+        --namespace) namespace=$2 ;;
+        --port) port=$2 ;;
+        --evidence) evidence=$2 ;;
+        --timeout) timeout=$2 ;;
+      esac
+      shift
+      ;;
+    --watch) watch=1 ;;
+    --close-forward) close_forward=1 ;;
+    --reuse-forward) reuse_forward=1 ;;
+    --allow-unpushed) allow_unpushed=1 ;;
+    -h|--help) usage; exit "$ok" ;;
+    *) usage; die "Unknown option: $1" ;;
   esac
+  shift
 done
 
 [[ $namespace =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
@@ -98,7 +101,7 @@ if [[ -z $sau ]]; then
   sau=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 fi
 [[ -d $sau ]] || die "Not a directory: $sau"
-[[ $port =~ ^[1-9][0-9]*$ ]] && (( port <= 65535 )) || die "--port must be a number between 1 and 65535"
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "--port must be a number between 1 and 65535"
 [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout must be a number"
 if (( watch && close_forward )); then
   die "--watch and --close-forward cannot be combined; --watch closes the tunnel when the watch ends"
@@ -144,7 +147,7 @@ fi
 #3. The remaining steps need the release CLI (and kubectl when opening a tunnel).
 tools=(git python3 jq curl)
 if (( open_tunnel )); then
-  tools+=(kubectl)
+  tools+=(kubectl lsof)
 fi
 for tool in "${tools[@]}"; do
   command -v "$tool" &>/dev/null || die "Required tool not found on PATH: $tool"
@@ -225,13 +228,19 @@ fi
 # The tunnel process starts before its connection exists, so poll it. A ready
 # /health-check also proves the database and the signing key are usable.
 deadline=$((SECONDS + 10#$timeout))
-until curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" &>/dev/null; do
+while true; do
   if (( open_tunnel )) && ! kill -0 "$forward_pid" &>/dev/null; then
     printf 'kubectl port-forward exited before port %s became ready\n' "$port" >&2
     if [[ -s $forward_log ]]; then
       sed -n '1,20p' "$forward_log" >&2
     fi
     die "Check that deploy/$service is Ready in $namespace on $context and that kubectl can access it."
+  fi
+  if (( ! open_tunnel )) || grep -Fxq "Forwarding from 127.0.0.1:$port -> 8081" "$forward_log" 2>/dev/null; then
+    if curl --noproxy '*' -fsS --max-time 2 "$SAU_RELEASE_GATEWAY_URL/health-check" 2>/dev/null |
+        jq -se 'length == 1 and .[0].status == "ready"' >/dev/null; then
+      break
+    fi
   fi
   if (( SECONDS >= deadline )); then
     printf 'Gateway internal port did not answer within %ss\n' "$timeout" >&2
@@ -260,8 +269,6 @@ if (( open_tunnel )) && ! kill -0 "$forward_pid" &>/dev/null; then
   fi
   die "kubectl port-forward exited unexpectedly; refusing to use an unowned listener on port $port."
 fi
-curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" | jq -e '.status == "ready"' &>/dev/null ||
-  die "Gateway answered /health-check without status=ready"
 
 #6. Register. Comparing the revision catches a stale record from an earlier
 # release masquerading as success. A checkout that predates the environment
@@ -274,8 +281,58 @@ if (cd "$sau" && python3 desktop/release.py worker --help) 2>/dev/null | grep -q
   fi
   env_args='--env dev'
 fi
-# shellcheck disable=SC2086 # The value is the fixed literal above, split on purpose.
-(cd "$sau" && python3 desktop/release.py worker $env_args --ref "$sha") >"$response"
+# Run the checkout's release CLI, including older versions that require --env.
+register_worker() (
+  cd "$sau"
+  if [[ -z $forward_pid ]]; then
+    exec python3 desktop/release.py worker "$@" --ref "$sha"
+  fi
+  python3 - "$forward_pid" desktop/release.py worker "$@" --ref "$sha" <<'PYTHON'
+import runpy
+import subprocess
+import sys
+import time
+
+pid = sys.argv.pop(1)
+sys.argv.pop(0)
+verified_socket = None
+
+
+def verify_forward(event, args):
+    global verified_socket
+    if event != "http.client.send":
+        return
+    # http.client has connected but has not written these request bytes yet.
+    # Verify the server end of this exact connection belongs to our kubectl.
+    sock = args[0].sock
+    if sock is verified_socket:
+        return
+    server, client = sock.getpeername(), sock.getsockname()
+    peer = f"n{server[0]}:{server[1]}->{client[0]}:{client[1]}"
+    deadline = time.monotonic() + 3
+    while True:
+        connections = subprocess.run(
+            ["lsof", "-nP", "-a", "-p", pid, "-iTCP", "-Fn"],
+            stdout=subprocess.PIPE, text=True, timeout=3,
+        )
+        if connections.returncode == 0 and peer in connections.stdout.splitlines():
+            verified_socket = sock
+            return
+        if time.monotonic() >= deadline:
+            raise OSError("kubectl port-forward does not own the registration connection")
+        # The TCP handshake can complete before kubectl accepts the connection.
+        time.sleep(0.05)
+
+
+sys.addaudithook(verify_forward)
+runpy.run_path(sys.argv[0], run_name="__main__")
+PYTHON
+)
+if [[ -n $env_args ]]; then
+  register_worker --env dev >"$response"
+else
+  register_worker >"$response"
+fi
 
 jq -e --arg sha "$sha" 'select(.revision == $sha) | {releaseId, revision, version}' "$response" ||
   die "Gateway returned a release whose revision is not $sha; see $response"

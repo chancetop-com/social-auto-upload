@@ -392,6 +392,24 @@ rm -f "$STATE/kubectl/init-containers"
 # publish-and-deploy.sh
 # ------------------------------------------------------------
 echo ""
+echo "Gateway deployment commands reject missing context values"
+for entry in deploy-gateway publish-and-deploy; do
+  command=("$FIXTURE_K8S/$entry.sh")
+  if [[ $entry == deploy-gateway ]]; then command+=(--image "$DEPLOY_IMAGE"); fi
+  for invalid in missing empty flag; do
+    case $invalid in
+      missing) set -- --context ;;
+      empty) set -- --context "" ;;
+      flag) set -- --context --deploy ;;
+    esac
+    reset_calls
+    run "${command[@]}" "$@" >"$WORK/invalid-context.log" 2>&1
+    assert_eq "$entry rejects $invalid context" "$?" "2"
+    assert_contains "$entry explains $invalid context" "$WORK/invalid-context.log" "--context needs a value"
+    assert_eq "$entry makes no external calls for $invalid context" "$(wc -l < "$CALLS" | tr -d ' ')" "0"
+  done
+done
+
 echo "publish-and-deploy.sh: --dry-run makes no external calls"
 reset_calls
 run "$FIXTURE_K8S/publish-and-deploy.sh" --deploy --dry-run --context FBRDevAKSCluster >"$WORK/wrapper-dry.log" 2>&1

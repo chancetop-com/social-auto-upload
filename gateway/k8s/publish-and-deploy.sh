@@ -86,7 +86,7 @@ while [ $# -gt 0 ]; do
       ;;
     --context)
       shift
-      [ $# -gt 0 ] || { echo "publish-and-deploy: --context needs a value" >&2; exit 2; }
+      [[ -n ${1:-} && $1 != -* ]] || { echo "publish-and-deploy: --context needs a value" >&2; exit 2; }
       CONTEXT="$1"
       ;;
     --container)
