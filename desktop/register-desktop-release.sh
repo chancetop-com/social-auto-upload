@@ -193,7 +193,7 @@ cat >"$evidence/release.env" <<EOF
 RELEASE_ID=$release_id
 SAU_SHA=$sha
 RELEASE_VERSION=$version
-SAU_RELEASE_GATEWAY_URL=$SAU_RELEASE_GATEWAY_URL
+export SAU_RELEASE_GATEWAY_URL=$SAU_RELEASE_GATEWAY_URL
 EOF
 
 if [[ -n $forward_pid ]] && (( ! close_forward )); then

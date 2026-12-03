@@ -200,6 +200,57 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
             conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
 
 
+@pytest.mark.parametrize("target", ["base", "-2", "head:-2", "0001_initial_schema-1", "0001", ""])
+def test_downgrade_rejects_expressions_before_connecting(target):
+    with pytest.raises(ValueError, match="full downgrade revision"):
+        downgrade("unused", target)
+
+
+def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
+    cfg = Config()
+    cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
+    release_id = uuid4()
+    with psycopg.connect(gateway_env) as conn:
+        conn.execute(
+            "INSERT INTO desktop_release (release_id, revision, version) VALUES (%s, %s, '1.0')",
+            (release_id, "f" * 40),
+        )
+    with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
+        command.downgrade(cfg, "base")
+    with psycopg.connect(gateway_env) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+        assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
+    _assert_schema_parity(gateway_env)
+
+
+@pytest.mark.parametrize("arguments", [
+    ["downgrade", "--revision", "0001_initial_schema"],
+    ["--revision", "0001_initial_schema", "downgrade"],
+])
+def test_downgrade_cli_accepts_existing_argument_orders(arguments, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gateway_main, "downgrade", lambda dsn, revision: calls.append((dsn, revision)))
+    monkeypatch.setenv("GATEWAY_DATABASE_URL", "test-db")
+    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", *arguments])
+    gateway_main.main()
+    assert calls == [("test-db", "0001_initial_schema")]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["migrate", "--revision", "0001_initial_schema"],
+    ["serve", "--revision", "0001_initial_schema"],
+    ["downgrade", "--revision", "base"],
+    ["downgrade", "--revision=-2"],
+    ["downgrade"],
+])
+def test_invalid_revision_arguments_fail_before_database_access(arguments, monkeypatch):
+    monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", *arguments])
+    with pytest.raises(SystemExit) as exc:
+        gateway_main.main()
+    assert exc.value.code == 2
+
+
 def test_downgrade_restores_the_schema_an_older_image_expects():
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:

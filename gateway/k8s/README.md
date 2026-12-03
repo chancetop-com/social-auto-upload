@@ -122,34 +122,86 @@ A Deployment without the `provision` initContainer is rejected; pass
 
 ## Rolling back across a schema release
 
-The server migrates the schema to `head` before it binds a port, and exits `1`
-when Alembic cannot find the revision it is at (`sau_gateway/__main__.py`). An
-image that predates a migration therefore cannot start against a newer database
-at all. `dev` runs one replica with `strategy: Recreate`, so rolling the image
-back on its own takes the Gateway down instead of restoring service.
+The dev Gateway has one replica and uses `Recreate`. For the 0002 → 0001
+rollback, schedule a Gateway outage and pause other deployments for the duration.
+From the repository root, set `MIGRATION_IMAGE` to the digest-pinned newer image
+that contains the downgrade command and `OLD_IMAGE` to the digest-pinned image
+that serves 0001. Use the release records for both, including when the Deployment
+has already been switched to the old image and is crash-looping.
 
-Walk the schema back first, while the newer image still owns it:
+Run the whole block in Bash. It stops the server, runs an independent Job with
+the Gateway database Secret reference, and restores the dev replica after the
+Job completes and both Deployment images have been updated.
 
-```sh
-# 1. Downgrade with the code that owns the new revision.
-kubectl --context FBRDevAKSCluster --namespace dev exec deploy/publish-task-gateway-web-api -- \
-  python -m sau_gateway downgrade --revision 0001_initial_schema
+```bash
+(
+  set -euo pipefail
+  : "${MIGRATION_IMAGE:?Set the newer image digest}" "${OLD_IMAGE:?Set the older image digest}"
+  digest='^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$'
+  [[ $MIGRATION_IMAGE =~ $digest && $OLD_IMAGE =~ $digest && ${MIGRATION_IMAGE##*@} != "${OLD_IMAGE##*@}" ]] ||
+    { echo 'Set two distinct repository@sha256:... image references' >&2; exit 1; }
+  gateway=publish-task-gateway-web-api
+  k() { kubectl --context FBRDevAKSCluster --namespace dev "$@"; }
+  wait_for_controller() {
+    local generation
+    generation=$(k get "deployment/$gateway" -o jsonpath='{.metadata.generation}') || return 1
+    k wait "deployment/$gateway" --for="jsonpath={.status.observedGeneration}=$generation" --timeout=3m
+  }
 
-# 2. Roll the image back.
-./gateway/k8s/deploy-gateway.sh \
-  --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:... \
-  --context FBRDevAKSCluster --namespace dev
+  k scale "deployment/$gateway" --replicas=0
+  wait_for_controller
+  deadline=$((SECONDS + 180))
+  while true; do
+    pods=$(k get pods -l "app.kubernetes.io/name=$gateway" -o name)
+    [[ -z $pods ]] && break
+    (( SECONDS < deadline )) || { echo 'Gateway pods still exist' >&2; exit 1; }
+    sleep 2
+  done
 
-# 3. Confirm the older image came up.
-kubectl --context FBRDevAKSCluster --namespace dev \
-  rollout status deploy/publish-task-gateway-web-api
+  job=$(k create -o name -f - <<YAML
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: gateway-downgrade-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: {envpool: app}
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: downgrade
+          image: "$MIGRATION_IMAGE"
+          args: ["downgrade", "--revision", "0001_initial_schema"]
+          env:
+            - name: GATEWAY_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: publish-task-gateway-secret, key: GATEWAY_DATABASE_URL}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+YAML
+  )
+  echo "Waiting for $job"
+  k wait --for=condition=complete --timeout=6m "$job"
+  k set image "deployment/$gateway" "$gateway=$OLD_IMAGE" "provision=$OLD_IMAGE"
+  k scale "deployment/$gateway" --replicas=1
+  wait_for_controller
+  k wait "deployment/$gateway" --for='jsonpath={.status.availableReplicas}=1' --timeout=10m
+)
 ```
 
-Rows survive the downgrade: releases, batches and sessions are kept, and a
-reintroduced column is filled with the one value its constraint allowed.
-Downgrading past `0001_initial_schema` is not supported. If the Gateway is
-already down because the older image was deployed first, redeploy the newer
-image, downgrade, then roll back.
+If a step fails, the block exits. Keep the Deployment at zero while resolving
+a migration or image-patch failure. Use `kubectl describe` and `kubectl logs`
+for the printed Job in the same context and namespace. Before retrying, wait
+for that Job to finish or terminate it and wait for its Pod to exit. The
+0002 → 0001 downgrade can be repeated at 0001 and preserves releases, batches
+and sessions. Supply a full revision ID at or above `0001_initial_schema`.
 
 ## One-command publish and deploy
 

@@ -1,9 +1,11 @@
+from contextlib import contextmanager
 from importlib.resources import files
 import os
 from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import and_, bindparam, case, cast, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.types import DateTime
@@ -23,6 +25,8 @@ class Conflict(Exception):
 
 
 MIGRATION_LOCK_ID = 893672101
+INITIAL_SCHEMA_REVISION = "0001_initial_schema"
+MIGRATION_DIRECTORY = str(files("sau_gateway").joinpath("alembic"))
 LEGACY_SQL_MIGRATIONS = frozenset(
     {
         "001_sessions_occurrences.sql",
@@ -108,7 +112,7 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
         conn.execute(text("ALTER TABLE desktop_installation DROP COLUMN IF EXISTS sha256"))
         conn.execute(text("DROP TABLE gateway_migration"))
         _ensure_auth_sessions(conn)
-        command.stamp(cfg, "0001_initial_schema")
+        command.stamp(cfg, INITIAL_SCHEMA_REVISION)
         return
     overlap = sorted(existing & set(Base.metadata.tables.keys()))
     if overlap:
@@ -118,34 +122,38 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
         )
 
 
-def migrate(dsn: str) -> None:
+@contextmanager
+def _migration_config(dsn: str):
     engine = build_engine(dsn, null_pool=True)
     try:
         with engine.begin() as conn:
             conn.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": MIGRATION_LOCK_ID})
             cfg = Config()
-            cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
+            cfg.set_main_option("script_location", MIGRATION_DIRECTORY)
             cfg.attributes["connection"] = conn
-            _adopt_legacy_sql_schema(conn, cfg)
-            command.upgrade(cfg, "head")
+            yield cfg
     finally:
         engine.dispose()
+
+
+def migrate(dsn: str) -> None:
+    with _migration_config(dsn) as cfg:
+        _adopt_legacy_sql_schema(cfg.attributes["connection"], cfg)
+        command.upgrade(cfg, "head")
+
+
+def downgrade_revisions() -> tuple[str, ...]:
+    scripts = ScriptDirectory(MIGRATION_DIRECTORY)
+    return tuple(step.revision for step in scripts.walk_revisions(base=INITIAL_SCHEMA_REVISION))
 
 
 def downgrade(dsn: str, revision: str) -> None:
-    # An image whose startup migration predates this revision exits before it
-    # binds a port, so rolling back the image requires walking the schema back
-    # first, while the newer code is still running.
-    engine = build_engine(dsn, null_pool=True)
-    try:
-        with engine.begin() as conn:
-            conn.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": MIGRATION_LOCK_ID})
-            cfg = Config()
-            cfg.set_main_option("script_location", str(files("sau_gateway").joinpath("alembic")))
-            cfg.attributes["connection"] = conn
-            command.downgrade(cfg, revision)
-    finally:
-        engine.dispose()
+    # Only full revision IDs at or above the floor are valid operator targets.
+    # Alembic also accepts expressions such as "base" and "-2" which can drop every table.
+    if revision not in downgrade_revisions():
+        raise ValueError(f"Expected a full downgrade revision at or above {INITIAL_SCHEMA_REVISION}")
+    with _migration_config(dsn) as cfg:
+        command.downgrade(cfg, revision)
 
 
 RECORD = (

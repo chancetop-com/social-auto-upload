@@ -7,7 +7,7 @@ import sys
 import uvicorn
 
 from .app import create_apps
-from .database import downgrade, migrate
+from .database import downgrade, downgrade_revisions, migrate
 
 
 class GatewayServer(uvicorn.Server):
@@ -51,12 +51,18 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", default=8080, type=int)
     parser.add_argument("--internal-port", default=8081, type=int)
-    parser.add_argument("--revision", help="Alembic revision to downgrade to")
+    rollback = parser.add_argument_group("downgrade options")
+    rollback.add_argument("--revision", help="Full Alembic revision ID (downgrade only)")
     args = parser.parse_args()
+    if args.command == "downgrade":
+        allowed = downgrade_revisions()
+        if args.revision not in allowed:
+            parser.error("downgrade requires --revision with a full ID from: " + ", ".join(allowed))
+    elif args.revision is not None:
+        parser.error("--revision is only valid with downgrade")
+
     dsn = os.environ["GATEWAY_DATABASE_URL"]
     if args.command == "downgrade":
-        if not args.revision:
-            parser.error("downgrade needs --revision")
         downgrade(dsn, args.revision)
         return
     if args.command == "migrate":

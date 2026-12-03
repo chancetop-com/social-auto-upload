@@ -264,42 +264,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("sessions_device_id", table_name="sessions")
-    op.drop_table("sessions")
-    op.drop_table("desktop_release_late_report")
-    op.drop_index("desktop_machine_batches", table_name="desktop_release_batch")
-    op.drop_index(
-        "desktop_one_active_batch",
-        table_name="desktop_release_batch",
-        postgresql_where=sa.text("phase IN ('assigned', 'draining', 'staging', 'switched')"),
-    )
-    op.drop_table("desktop_release_batch")
-    op.drop_table("desktop_installation")
-    op.drop_index("desktop_release_current", table_name="desktop_release", postgresql_where=sa.text("NOT superseded"))
-    op.drop_table("desktop_release")
-    op.drop_table("profile_lease")
-    op.drop_index(
-        "media_preparation_available",
-        table_name="media_preparation",
-        postgresql_where=sa.text("offered_at IS NULL"),
-    )
-    op.drop_table("media_preparation")
-    op.drop_index(
-        "occurrence_live_grant",
-        table_name="occurrence",
-        postgresql_where=sa.text("lease_grant_id IS NOT NULL AND command_ended_at IS NULL"),
-    )
-    op.drop_index(
-        "occurrence_result_due",
-        table_name="occurrence",
-        postgresql_where=sa.text("state IN ('claimed', 'started')"),
-    )
-    op.drop_index(
-        "occurrence_active_target",
-        table_name="occurrence",
-        postgresql_where=sa.text("state IN ('claimed', 'started')"),
-    )
-    op.drop_index("occurrence_claimant", table_name="occurrence", postgresql_where=sa.text("state = 'claimed'"))
-    op.drop_index("occurrence_pending", table_name="occurrence", postgresql_where=sa.text("state = 'pending'"))
-    op.drop_table("occurrence")
-    op.drop_table("desktop_session")
+    raise RuntimeError("Cannot downgrade below 0001_initial_schema: it contains the Gateway data")
