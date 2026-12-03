@@ -173,7 +173,7 @@ curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" | jq -e '.status == "ready"' &
 
 #6. Register. Comparing the revision catches a stale record from an earlier
 # release masquerading as success.
-(cd "$sau" && python3 desktop/release.py worker --env dev --ref "$sha") >"$response"
+(cd "$sau" && python3 desktop/release.py worker --ref "$sha") >"$response"
 
 jq -e --arg sha "$sha" 'select(.revision == $sha) | {releaseId, revision, version}' "$response" ||
   die "Gateway returned a release whose revision is not $sha; see $response"
@@ -202,7 +202,7 @@ if (( close_forward )); then
 elif [[ -n $forward_pid ]]; then
   printf 'Tunnel still open on %s:%s (pid %s).\n' "127.0.0.1" "$port" "$forward_pid"
   printf 'Watch the rollout, then stop it:\n'
-  printf ' (cd %q && python3 desktop/release.py status --env dev --release-id "$RELEASE_ID" --watch)\n' "$sau"
+  printf ' (cd %q && python3 desktop/release.py status --release-id "$RELEASE_ID" --watch)\n' "$sau"
   printf ' kill %s\n' "$forward_pid"
 else
   printf 'Tunnel reused on %s:%s; the caller owns it.\n' "127.0.0.1" "$port"

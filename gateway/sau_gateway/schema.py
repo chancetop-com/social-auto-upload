@@ -6,7 +6,6 @@ from uuid import UUID
 from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy import (
     Boolean,
-    CheckConstraint,
     Column,
     DateTime,
     Engine,
@@ -202,7 +201,6 @@ class DesktopRelease(Base):
     __tablename__ = "desktop_release"
 
     release_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
-    environment: Mapped[str] = mapped_column(Text, nullable=False)
     revision: Mapped[str] = mapped_column(Text, nullable=False)
     version: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -212,11 +210,10 @@ class DesktopRelease(Base):
     superseded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
 
     __table_args__ = (
-        CheckConstraint("environment = 'dev'", name="desktop_release_environment_check"),
-        UniqueConstraint("environment", "revision", name="desktop_release_environment_revision_key"),
+        UniqueConstraint("revision", name="desktop_release_revision_key"),
         Index(
             "desktop_release_current",
-            "environment",
+            "superseded",
             unique=True,
             postgresql_where=text("NOT superseded"),
         ),

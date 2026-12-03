@@ -21,7 +21,6 @@ RELEASE_LOCK = 138904038
 
 class NewRelease(WireModel):
     model_config = ConfigDict(extra="ignore")  # tolerate release CLIs that still send retired fields
-    environment: Literal["dev"]
     revision: Sha
     version: Identifier
 
@@ -317,7 +316,6 @@ def details(db, release_id):
         db.execute(
             select(
                 DesktopRelease.release_id.label("releaseId"),
-                DesktopRelease.environment,
                 DesktopRelease.revision,
                 DesktopRelease.version,
                 DesktopRelease.pause_reason.label("pauseReason"),
@@ -392,7 +390,6 @@ def register(desktop, internal, store):
                         DesktopRelease.release_id,
                         DesktopRelease.version,
                     ).where(
-                        DesktopRelease.environment == release.environment,
                         DesktopRelease.revision == release.revision,
                     )
                 )
@@ -415,7 +412,6 @@ def register(desktop, internal, store):
             db.execute(
                 pg_insert(DesktopRelease).values(
                     release_id=release_id,
-                    environment=release.environment,
                     revision=release.revision,
                     version=release.version,
                 )

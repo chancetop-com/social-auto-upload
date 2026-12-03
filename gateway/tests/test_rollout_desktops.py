@@ -145,7 +145,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
 
         def release(revision):
             result = subprocess.run(
-                [os.sys.executable, fixture_repo / "desktop/release.py", "worker", "--env", "dev", "--ref", revision],
+                [os.sys.executable, fixture_repo / "desktop/release.py", "worker", "--ref", revision],
                 env=operator,
                 text=True,
                 capture_output=True,
@@ -243,7 +243,7 @@ def test_two_installed_workers_drain_report_validate_and_pause(tmp_path, gateway
                 ).json()["state"]
                 == "succeeded"
             )
-        status_cli = run(operator, "status", "--env", "dev", "--release-id", second)
+        status_cli = run(operator, "status", "--release-id", second)
         completed = json.loads(status_cli.stdout)
         assert completed["onlineReady"] and all(b["checkWorkflowId"] for b in completed["batches"])
         defective = release(revisions[-1])

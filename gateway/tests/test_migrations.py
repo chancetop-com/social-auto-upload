@@ -72,7 +72,7 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert len(Base.metadata.tables) == 9
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0001_initial_schema"
+            assert version == "0002_release_without_environment"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -138,7 +138,7 @@ def test_migrate_preserves_rows_when_already_at_initial_schema():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0001_initial_schema"
+            assert version == "0002_release_without_environment"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -392,7 +392,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_initial_schema"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
             release_columns = {
                 row[0]
                 for row in conn.execute(
@@ -402,6 +402,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
                 )
             }
             assert "contract_version" not in release_columns
+            assert "environment" not in release_columns
             occ = conn.execute(
                 "SELECT state, receipt, receipt_history, lease_grant_id::text FROM occurrence WHERE workflow_id = 'wf-legacy'"
             ).fetchone()
@@ -424,8 +425,8 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
         new_machine_id = uuid4()
         with psycopg.connect(dsn) as conn:
             conn.execute(
-                "INSERT INTO desktop_release (release_id, environment, revision, version) "
-                "VALUES (%s, 'dev', %s, '0.1.0')",
+                "INSERT INTO desktop_release (release_id, revision, version) "
+                "VALUES (%s, %s, '0.1.0')",
                 (new_release_id, "b" * 40),
             )
             conn.execute(

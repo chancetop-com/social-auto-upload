@@ -11,15 +11,12 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI = [sys.executable, ROOT / "desktop/release.py"]
 
 
-def test_environment_is_checked_before_contacting_gateway():
-    for args, reason in (
-        ([], "--env"),
-        (["--env", "uat"], "disabled"),
-        (["--env", "prod"], "disabled"),
-        (["--env", "qa"], "invalid choice"),
-    ):
-        attempt = subprocess.run([*CLI, "worker", *args], capture_output=True, text=True, env={"PATH": os.defpath})
-        assert attempt.returncode and reason in attempt.stderr
+def test_retired_environment_flag_is_rejected():
+    attempt = subprocess.run(
+        [*CLI, "worker", "--env", "dev"], capture_output=True, text=True, env={"PATH": os.defpath}
+    )
+    assert attempt.returncode
+    assert "unrecognized arguments: --env dev" in attempt.stderr
 
 
 def run(env, *args):
@@ -29,7 +26,7 @@ def run(env, *args):
 def test_selected_commit_registration_and_status_after_terminal_exit(gateway_env):
     revision = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
     env = {"PATH": os.environ["PATH"]}
-    command = ["worker", "--env", "dev", "--ref", revision]
+    command = ["worker", "--ref", revision]
     with live_gateway() as gateway:
         env["SAU_RELEASE_GATEWAY_URL"] = str(gateway.internal.base_url)
         completed = run(env, *command)
@@ -39,6 +36,6 @@ def test_selected_commit_registration_and_status_after_terminal_exit(gateway_env
         assert "packages" not in summary
     with live_gateway() as gateway:
         env["SAU_RELEASE_GATEWAY_URL"] = str(gateway.internal.base_url)
-        again = run(env, "status", "--env", "dev", "--release-id", summary["releaseId"])
+        again = run(env, "status", "--release-id", summary["releaseId"])
         assert again.returncode == 0, again.stderr
         assert json.loads(again.stdout)["revision"] == summary["revision"]

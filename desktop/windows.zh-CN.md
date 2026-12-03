@@ -102,9 +102,9 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例），直接向网关登记 Git 提交：
 
 ```powershell
-py -3 .\desktop\release.py worker --env dev --ref main --watch
+py -3 .\desktop\release.py worker --ref main --watch
 $ReleaseId = '第一条输出中的 releaseId'
-py -3 .\desktop\release.py status --env dev --release-id $ReleaseId --watch
+py -3 .\desktop\release.py status --release-id $ReleaseId --watch
 ```
 
 可关闭原发布终端并用第二条续查。输出包括 `revision`、每台机器实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超时后由下一台排空接替，迟到回执记在原批次。确认包本身损坏时，`pauseReason` 说明原因，修复后发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。

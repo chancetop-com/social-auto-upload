@@ -97,20 +97,16 @@ def main():
     worker = commands.add_parser("worker")
     status = commands.add_parser("status")
     for command in (worker, status):
-        command.add_argument("--env", choices=["dev", "uat", "prod"], required=True)
         command.add_argument("--watch", action="store_true", help="print changed progress until validated or paused")
     worker.add_argument("--ref", default="main")
     status.add_argument("--release-id", type=UUID, required=True)
     args = parser.parse_args()
-    if args.env != "dev":
-        parser.error(f"The {args.env} desktop release environment is disabled")
     try:
         gateway = Gateway()
         if args.command == "worker":
             revision = commit(args.ref)
             version = release_version(revision)
             manifest = {
-                "environment": args.env,
                 "revision": revision,
                 "version": version,
             }

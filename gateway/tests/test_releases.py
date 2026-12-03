@@ -8,7 +8,7 @@ TARGET = "macos-arm64"
 
 
 def manifest(revision="1" * 40):
-    return {"environment": "dev", "revision": revision, "version": "0.1.0"}
+    return {"revision": revision, "version": "0.1.0"}
 
 
 def test_operator_registers_pinned_revision_and_finds_same_release_after_restart(gateway):
@@ -18,7 +18,11 @@ def test_operator_registers_pinned_revision_and_finds_same_release_after_restart
     assert release["revision"] == body["revision"]
     assert gateway.internal.post("/internal/releases", json=body).json()["releaseId"] == release["releaseId"]
     assert gateway.internal.post("/internal/releases", json={**body, "version": "0.2.0"}).status_code == 409
-    assert gateway.internal.post("/internal/releases", json={**body, "environment": "uat"}).status_code == 422
+    # A release CLI that still sends the retired field must not fail. The field is
+    # ignored, so the registration lands on the same revision.
+    retired = gateway.internal.post("/internal/releases", json={**body, "environment": "uat"})
+    assert retired.status_code == 200
+    assert retired.json()["releaseId"] == release["releaseId"]
     with live_gateway() as restarted:
         status = restarted.internal.get("/internal/releases/" + release["releaseId"]).json()
         assert status["revision"] == body["revision"]

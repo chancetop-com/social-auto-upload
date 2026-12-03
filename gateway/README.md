@@ -142,11 +142,11 @@ The paired CLI accepts positive numbers of seconds in `SAU_DOWNLOAD_CONNECT_SECO
 Run `alembic upgrade head` (automatically executed by `publish-task-gateway-web-api serve` or via `publish-task-gateway-web-api migrate`) to apply the bundled Gateway schema. PostgreSQL stores only release metadata, batches and validation receipts (no binary packages). From the canonical `chancetop-com/social-auto-upload` checkout, push the target commit and register its SHA through the private port (8081):
 
 ```sh
-python3 desktop/release.py worker --env dev --ref main --watch
-python3 desktop/release.py status --env dev --release-id "$RELEASE_ID" --watch
+python3 desktop/release.py worker --ref main --watch
+python3 desktop/release.py status --release-id "$RELEASE_ID" --watch
 ```
 
-The first JSON object includes `releaseId` and `revision`. Repeating registration with the same `(environment, revision)` and version returns the existing release; a different version for the same revision returns HTTP 409.
+The first JSON object includes `releaseId` and `revision`. Repeating registration with the same revision and version returns the existing release; a different version for the same revision returns HTTP 409. The target Gateway is the one behind `SAU_RELEASE_GATEWAY_URL`, so an environment is chosen by which Gateway you tunnel to, not by the release payload.
 
 Desktops pull the pinned Git commit directly into an isolated `uv` virtual environment using `desktop/requirements.lock` (`--require-hashes`) and `--no-deps` for `social-auto-upload` and `social-media-worker`, then run `_verify` and `release-host` atomic directory switching. `GATEWAY_RELEASE_DISCONNECT_SECONDS` defaults to 300 and `GATEWAY_RELEASE_ONLINE_SECONDS` defaults to 90. A confirmed defect pauses that release revision and fences restarted workers running that revision. Register a fixed commit to start another rollout batch.
 

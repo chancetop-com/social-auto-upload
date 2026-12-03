@@ -118,8 +118,8 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例），直接向网关登记 Git 提交：
 
 ```zsh
-python3 desktop/release.py worker --env dev --ref main --watch
-python3 desktop/release.py status --env dev --release-id "$RELEASE_ID" --watch
+python3 desktop/release.py worker --ref main --watch
+python3 desktop/release.py status --release-id "$RELEASE_ID" --watch
 ```
 
 把第一条输出的 `releaseId` 保存为 `RELEASE_ID`。关闭终端后第二条仍能查到目标 `revision`、各节点实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超过期限后，即使只剩一台忙机，也先排空再接替。迟到回执进入原批次。包内 CLI 不能运行时，查看 `pauseReason`，修复并发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
