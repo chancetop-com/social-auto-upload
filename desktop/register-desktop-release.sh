@@ -66,7 +66,11 @@ while (($#)); do
   --ref) ref=$2; shift "$arg_count" ;;
   --context) context=$2; shift "$arg_count" ;;
   --namespace) namespace=$2; shift "$arg_count" ;;
-  --port) port=$2; shift "$arg_count" ;;
+  --port)
+    [[ ${2:-} =~ ^[0-9]+$ ]] || die "--port requires a numeric value"
+    port=$2
+    shift "$arg_count"
+    ;;
   --evidence) evidence=$2; shift "$arg_count" ;;
   --timeout) timeout=$2; shift "$arg_count" ;;
   --close-forward) close_forward=1; shift ;;

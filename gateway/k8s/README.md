@@ -99,9 +99,10 @@ The Deployment, ConfigMap, public Ingress, private Service port, NetworkPolicy
 and SOPS secrets live in `fbr-env-project`
 (`azure/dev/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` for dev,
 `azure/uat/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` for uat).
-Apply those once for a first deployment; see the handoff runbooks
-`.scratch/postiz-sau-gateway/dev-apply.md` and `.scratch/postiz-sau-gateway/uat-apply.md`
-in the home repository.
+For the first deployment, follow `.scratch/postiz-sau-gateway/dev-apply.md` or
+`.scratch/postiz-sau-gateway/uat-apply.md` in the home repository. In UAT,
+apply the runbook's rendered manifests so the first database migration runs
+with the selected release digest.
 
 For routine image releases, the deploy script patches both containers so the
 `provision` initContainer and the server always run the same revision. It
