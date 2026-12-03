@@ -137,8 +137,9 @@ that serves 0001. Use the release records for both, including when the Deploymen
 has already been switched to the old image and is crash-looping.
 
 Run the whole block in Bash. It stops the server, runs an independent Job with
-the Gateway database Secret reference, and restores the dev replica after the
-Job completes and both Deployment images have been updated.
+the Gateway database Secret reference, and restores the target replica after the
+Job completes and both Deployment images have been updated. Set
+`DEPLOY_NAMESPACE=uat` and `DEPLOY_ENVPOOL=uatapp` when rolling back UAT.
 
 ```bash
 (
@@ -148,7 +149,9 @@ Job completes and both Deployment images have been updated.
   [[ $MIGRATION_IMAGE =~ $digest && $OLD_IMAGE =~ $digest && ${MIGRATION_IMAGE##*@} != "${OLD_IMAGE##*@}" ]] ||
     { echo 'Set two distinct repository@sha256:... image references' >&2; exit 1; }
   gateway=publish-task-gateway-web-api
-  k() { kubectl --context FBRDevAKSCluster --namespace dev "$@"; }
+  namespace=${DEPLOY_NAMESPACE:-dev}
+  envpool=${DEPLOY_ENVPOOL:-app}
+  k() { kubectl --context FBRDevAKSCluster --namespace "$namespace" "$@"; }
   wait_for_controller() {
     local generation
     generation=$(k get "deployment/$gateway" -o jsonpath='{.metadata.generation}') || return 1
@@ -177,7 +180,7 @@ spec:
   template:
     spec:
       restartPolicy: Never
-      nodeSelector: {envpool: app}
+      nodeSelector: {envpool: "$envpool"}
       automountServiceAccountToken: false
       securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
       containers:

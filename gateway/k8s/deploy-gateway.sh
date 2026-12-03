@@ -9,9 +9,10 @@
 #
 # The Deployment must already exist, and it must already contain the server
 # container this script targets: the script fails instead of letting a
-# strategic-merge patch append a second container. Apply the FBR dev manifests
-# on first deployment (see .scratch/postiz-sau-gateway/dev-apply.md in the
-# handoff repo); routine image-only releases can use this script.
+# strategic-merge patch append a second container. Apply the FBR manifests for
+# the target namespace on first deployment (see .scratch/postiz-sau-gateway/
+# dev-apply.md or uat-apply.md in the handoff repo); routine image-only releases
+# can use this script.
 #
 # Usage:
 #   ./gateway/k8s/deploy-gateway.sh --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:...

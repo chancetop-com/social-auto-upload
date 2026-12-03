@@ -27,7 +27,7 @@ Options:
  --ref REF revision to register (default: HEAD)
  --context NAME kubectl context (default: FBRDevAKSCluster)
  --namespace NAME namespace (default: dev)
- --port PORT loopback port for the tunnel (default: ${port})
+ --port PORT loopback port for the tunnel (default: 18081 for dev, 18082 otherwise)
  --evidence DIR directory for logs and JSON (default: \$sau/.release-evidence for dev, \$sau/.release-evidence/<namespace> otherwise)
  --timeout SECONDS wait for the tunnel and /health-check (default: ${timeout})
  --close-forward open the tunnel for registration and stop it on exit (incompatible with --watch/--reuse-forward)
@@ -52,9 +52,8 @@ sau=
 ref=HEAD
 context=FBRDevAKSCluster
 namespace=dev
-port=18081
+port=
 evidence=
-evidence_dir='$sau/.release-evidence'
 timeout=30
 close_forward=0
 watch=0
@@ -78,6 +77,17 @@ while (($#)); do
   *) usage; die "Unknown option: $1" ;;
   esac
 done
+
+[[ $namespace =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
+  die "Invalid --namespace (expected Kubernetes DNS label): $namespace"
+[[ -n $context ]] || die "--context must not be empty"
+if [[ -z $port ]]; then
+  if [[ $namespace == dev ]]; then
+    port=18081
+  else
+    port=18082
+  fi
+fi
 
 # The checkout is the parent of desktop/, matching ROOT in desktop/release.py.
 if [[ -z $sau ]]; then
@@ -270,14 +280,14 @@ release_id=$(jq -er '.releaseId' "$response")
 version=$(jq -er '.version' "$response")
 
 #7. Persist the handle so later steps and reopened shells can find it.
-cat >"$evidence/release.env" <<EOF
-RELEASE_ID=$release_id
-SAU_SHA=$sha
-RELEASE_VERSION=$version
-SAU_RELEASE_NAMESPACE=$namespace
-SAU_RELEASE_CONTEXT=$context
-export SAU_RELEASE_GATEWAY_URL=$SAU_RELEASE_GATEWAY_URL
-EOF
+{
+  printf 'RELEASE_ID=%q\n' "$release_id"
+  printf 'SAU_SHA=%q\n' "$sha"
+  printf 'RELEASE_VERSION=%q\n' "$version"
+  printf 'SAU_RELEASE_NAMESPACE=%q\n' "$namespace"
+  printf 'SAU_RELEASE_CONTEXT=%q\n' "$context"
+  printf 'export SAU_RELEASE_GATEWAY_URL=%q\n' "$SAU_RELEASE_GATEWAY_URL"
+} >"$evidence/release.env"
 
 printf '\nRegistered %s version %s\n' "${sha:0:10}" "$version"
 printf 'RELEASE_ID=%s\n' "$release_id"
