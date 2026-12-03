@@ -328,6 +328,22 @@ STUB_KUBECTL_MISSING=1 run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMA
 assert_eq "deploy fails clearly when the deployment is absent" "$?" "2"
 assert_contains "deploy points at the first-deployment manifests" "$WORK/deploy-missing.log" \
   "apply the FBR dev Gateway manifests first"
+STUB_KUBECTL_MISSING=1 run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" --namespace uat >"$WORK/deploy-missing-uat.log" 2>&1
+assert_eq "deploy fails clearly when the uat deployment is absent" "$?" "2"
+assert_contains "deploy points at the uat first-deployment manifests" "$WORK/deploy-missing-uat.log" \
+  "apply the FBR uat Gateway manifests first"
+
+echo ""
+echo "deploy-gateway.sh: patch both containers and wait for rollout in uat"
+reset_calls
+run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" \
+  --namespace uat --context FBRDevAKSCluster --timeout 60 >"$WORK/deploy-uat.log" 2>&1
+rc=$?
+assert_eq "deploy uat exits 0" "$rc" "0"
+assert_contains "deploy uat uses the requested context and namespace" "$CALLS" \
+  "kubectl --context FBRDevAKSCluster --namespace uat patch deployment/publish-task-gateway-web-api --type=strategic"
+assert_contains "deploy uat waits for rollout" "$CALLS" \
+  "rollout status deployment/publish-task-gateway-web-api --timeout=60s"
 
 echo ""
 echo "deploy-gateway.sh: unknown container is never added by the patch"
@@ -385,6 +401,12 @@ assert_eq "wrapper dry-run makes no docker/az/kubectl calls" "$(wc -l < "$CALLS"
 assert_contains "wrapper dry-run prints the publish plan" "$WORK/wrapper-dry.log" "would run:"
 assert_contains "wrapper dry-run names the deploy target" "$WORK/wrapper-dry.log" \
   "deploy-gateway.sh --namespace dev --timeout 600 --context FBRDevAKSCluster"
+
+reset_calls
+run "$FIXTURE_K8S/publish-and-deploy.sh" --deploy --dry-run --namespace uat --context FBRDevAKSCluster >"$WORK/wrapper-dry-uat.log" 2>&1
+assert_eq "wrapper uat dry-run exits 0" "$?" "0"
+assert_contains "wrapper uat dry-run names the uat deploy target" "$WORK/wrapper-dry-uat.log" \
+  "deploy-gateway.sh --namespace uat --timeout 600 --context FBRDevAKSCluster"
 
 echo ""
 echo "publish-and-deploy.sh: dry-run validates the platform"

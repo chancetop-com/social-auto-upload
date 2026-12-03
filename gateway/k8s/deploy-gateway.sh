@@ -16,6 +16,7 @@
 # Usage:
 #   ./gateway/k8s/deploy-gateway.sh --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:...
 #   ./gateway/k8s/deploy-gateway.sh --image <ref> --namespace dev --context FBRDevAKSCluster
+#   ./gateway/k8s/deploy-gateway.sh --image <ref> --namespace uat --context FBRDevAKSCluster
 #   ./gateway/k8s/deploy-gateway.sh --image <ref> --deployment NAME --container NAME
 #   ./gateway/k8s/deploy-gateway.sh --image <ref> --dry-run
 #
@@ -137,7 +138,7 @@ fi
 
 if ! "${KUBECTL[@]}" get "deployment/$DEPLOYMENT" -o name >/dev/null 2>&1; then
   echo "deploy-gateway: deployment ${NAMESPACE}/${DEPLOYMENT} not found." >&2
-  echo "deploy-gateway: apply the FBR dev Gateway manifests first; see gateway/k8s/README.md." >&2
+  echo "deploy-gateway: apply the FBR ${NAMESPACE} Gateway manifests first; see gateway/k8s/README.md." >&2
   exit 2
 fi
 

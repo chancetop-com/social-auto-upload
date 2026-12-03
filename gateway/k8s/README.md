@@ -97,9 +97,11 @@ publisher looks up the login server when `BUILD_ACR` is not the default.
 
 The Deployment, ConfigMap, public Ingress, private Service port, NetworkPolicy
 and SOPS secrets live in `fbr-env-project`
-(`azure/dev/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml`).
-Apply those once for a first deployment; see the handoff runbook
-`.scratch/postiz-sau-gateway/dev-apply.md` in the home repository.
+(`azure/dev/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` for dev,
+`azure/uat/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` for uat).
+Apply those once for a first deployment; see the handoff runbooks
+`.scratch/postiz-sau-gateway/dev-apply.md` and `.scratch/postiz-sau-gateway/uat-apply.md`
+in the home repository.
 
 For routine image releases, the deploy script patches both containers so the
 `provision` initContainer and the server always run the same revision. It
@@ -111,6 +113,11 @@ verifies the Deployment and the named server container exist first; pass
   --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:... \
   --context FBRDevAKSCluster \
   --namespace dev
+
+./gateway/k8s/deploy-gateway.sh \
+  --image fbrdevacr.azurecr.io/app/publish-task-gateway-web-api@sha256:... \
+  --context FBRDevAKSCluster \
+  --namespace uat
 ```
 
 Environment defaults: `DEPLOY_NAMESPACE` (dev), `DEPLOY_DEPLOYMENT`

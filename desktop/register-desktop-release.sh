@@ -28,7 +28,7 @@ Options:
  --context NAME kubectl context (default: FBRDevAKSCluster)
  --namespace NAME namespace (default: dev)
  --port PORT loopback port for the tunnel (default: ${port})
- --evidence DIR directory for logs and JSON (default: ${evidence_dir})
+ --evidence DIR directory for logs and JSON (default: \$sau/.release-evidence for dev, \$sau/.release-evidence/<namespace> otherwise)
  --timeout SECONDS wait for the tunnel and /health-check (default: ${timeout})
  --close-forward open the tunnel for registration and stop it on exit (incompatible with --watch/--reuse-forward)
  --watch open the tunnel, watch the rollout until ready, paused or superseded, then stop it
@@ -143,7 +143,11 @@ service=publish-task-gateway-web-api
 # checkout but is ignored by git, so evidence survives reboots and stays out of
 # `git status`.
 if [[ -z $evidence ]]; then
- evidence=$sau/.release-evidence
+  if [[ $namespace == dev ]]; then
+    evidence=$sau/.release-evidence
+  else
+    evidence=$sau/.release-evidence/$namespace
+  fi
 fi
 mkdir -p "$evidence"
 evidence=$(cd "$evidence" && pwd -P)
@@ -251,6 +255,9 @@ curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" | jq -e '.status == "ready"' &
 # assuming which side of that change it is on.
 env_args=
 if (cd "$sau" && python3 desktop/release.py worker --help) 2>/dev/null | grep -q -- '--env'; then
+  if [[ $namespace != dev ]]; then
+    die "Commit/checkout $sau still requires --env (dev-only) and cannot register releases for namespace $namespace"
+  fi
   env_args='--env dev'
 fi
 # shellcheck disable=SC2086 # The value is the fixed literal above, split on purpose.
@@ -267,6 +274,8 @@ cat >"$evidence/release.env" <<EOF
 RELEASE_ID=$release_id
 SAU_SHA=$sha
 RELEASE_VERSION=$version
+SAU_RELEASE_NAMESPACE=$namespace
+SAU_RELEASE_CONTEXT=$context
 export SAU_RELEASE_GATEWAY_URL=$SAU_RELEASE_GATEWAY_URL
 EOF
 
