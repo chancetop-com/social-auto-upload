@@ -212,43 +212,48 @@ def evidence(db, batch, release, body):
         "batchId": str(batch["batch_id"]),
         "revision": release["revision"],
     }
-    # Bind both observations to this batch. Include the immutable session birth and
-    # occurrence creation time, so an earlier session/receipt cannot certify a switch.
+    # Every confirmation needs the new paired worker. Only an explicit false
+    # from that session can waive the batch-bound browser receipt.
     return db.execute(
         text(
             """
-            SELECT o.workflow_id FROM desktop_session worker
-            JOIN occurrence o ON o.workflow_id = :check_workflow_id
-            JOIN desktop_session probe ON probe.session_id = o.target_session AND probe.session_id = o.session_id
+            SELECT worker.session_id FROM desktop_session worker
+            CROSS JOIN LATERAL jsonb_array_elements(worker.report->'capabilities') cap
             WHERE worker.session_id = :worker_session_id
               AND worker.session_id IS DISTINCT FROM :prior_session
-              AND worker.session_id <> probe.session_id
               AND worker.first_seen_at >= :batch_created_at
-              AND probe.first_seen_at >= :switched_at
-              AND o.created_at >= :switched_at
               AND worker.last_contact_at > clock_timestamp() - make_interval(secs => :online_seconds)
-              AND worker.client_id = :machine_id AND probe.client_id = worker.client_id
-              AND worker.report->>'mode' = 'worker' AND probe.report->>'mode' = 'self-check'
-              AND worker.report->'installation' = :expected AND probe.report->'installation' = :expected
+              AND worker.client_id = :machine_id AND worker.report->>'mode' = 'worker'
+              AND worker.report->'installation' = :expected
               AND worker.report->>'release' = :version AND worker.report->>'cliRelease' = :version
-              AND probe.report->>'release' = :version AND probe.report->>'cliRelease' = :version
               AND EXISTS (SELECT 1 FROM desktop_installation m
                           WHERE m.machine_id = :machine_id AND m.worker_session = worker.session_id)
               AND worker.report @> jsonb_build_object('preparedStarts', true)
+              AND cap->>'action' = 'check'
               AND worker.report->'capabilities' @> jsonb_build_array(
-                  jsonb_build_object('platform', o.task->'platform', 'action', 'check'),
-                  jsonb_build_object('platform', o.task->'platform', 'action', 'upload-video'),
-                  jsonb_build_object('platform', o.task->'platform', 'action', 'upload-note'))
-              AND worker.report->'providers' @> jsonb_build_array(jsonb_build_object(
-                  'provider', o.task->'provider', 'available', true, 'profiles', jsonb_build_array(
-                  jsonb_build_object('profileId', o.task->'profileId'))))
-              AND o.task->>'action' = 'check' AND o.state = 'succeeded'
-              AND o.receipt @> jsonb_build_object(
-                  'platformLogin', 'valid', 'cliInvoked', true, 'profileVisible', true,
-                  'cloudConnected', true, 'exitCode', 0)
+                  jsonb_build_object('platform', cap->'platform', 'action', 'upload-video'),
+                  jsonb_build_object('platform', cap->'platform', 'action', 'upload-note'))
+              AND ((:skip_requested AND worker.report @> jsonb_build_object('releaseCheckConfigured', false))
+                   OR EXISTS (
+                       SELECT 1 FROM occurrence o
+                       JOIN desktop_session probe ON probe.session_id = o.target_session AND probe.session_id = o.session_id
+                       WHERE o.workflow_id = :check_workflow_id AND o.task->'platform' = cap->'platform'
+                         AND o.task->>'action' = 'check' AND o.state = 'succeeded'
+                         AND o.created_at >= :switched_at AND probe.first_seen_at >= :switched_at
+                         AND probe.client_id = worker.client_id AND probe.session_id <> worker.session_id
+                         AND probe.report->>'mode' = 'self-check' AND probe.report->'installation' = :expected
+                         AND probe.report->>'release' = :version AND probe.report->>'cliRelease' = :version
+                         AND worker.report->'providers' @> jsonb_build_array(jsonb_build_object(
+                             'provider', o.task->'provider', 'available', true, 'profiles', jsonb_build_array(
+                             jsonb_build_object('profileId', o.task->'profileId'))))
+                         AND o.receipt @> jsonb_build_object('platformLogin', 'valid', 'cliInvoked', true,
+                             'profileVisible', true, 'cloudConnected', true, 'exitCode', 0)
+                   ))
+            LIMIT 1
             """
         ).bindparams(bindparam("expected", type_=JSONB)),
         {
+            "skip_requested": body.checkWorkflowId is None,
             "check_workflow_id": body.checkWorkflowId,
             "worker_session_id": body.sessionId,
             "prior_session": batch["prior_session"],
@@ -336,6 +341,7 @@ def details(db, release_id):
                 DesktopReleaseBatch.late_at.label("lateAt"),
                 DesktopReleaseBatch.late_reason.label("lateReason"),
                 DesktopReleaseBatch.check_workflow.label("checkWorkflowId"),
+                ((DesktopReleaseBatch.phase == "ready") & DesktopReleaseBatch.check_workflow.is_(None)).label("checkSkipped"),
             )
             .where(DesktopReleaseBatch.release_id == release_id)
             .order_by(DesktopReleaseBatch.created_at)

@@ -142,6 +142,13 @@ class Worker:
     def paired(self):
         return self.cli_release == __version__
 
+    def release_check_target(self):
+        saved = read(self.state / "release-check-target.json")
+        provider = os.environ.get("SAU_RELEASE_CHECK_PROVIDER") or saved.get("provider")
+        profile = os.environ.get("SAU_RELEASE_CHECK_PROFILE") or saved.get("profile")
+        platform = os.environ.get("SAU_RELEASE_CHECK_PLATFORM") or saved.get("platform")
+        return (provider, profile, platform) if provider and profile and platform else None
+
     async def post(self, path, body):
         response = await self.client.post(self.settings.gateway + path, json=body,
                                           auth=self.settings.auth, follow_redirects=False, timeout=40)
@@ -217,7 +224,7 @@ class Worker:
                                            "profiles": [{"profileId": alias, "name": alias}
                                                         for alias in self.settings.dev_aliases]})
             capabilities = CAPABILITIES if self.self_check else [*CAPABILITIES, *PUBLISH_CAPABILITIES]
-            reply = await self.post("/session/report", {
+            report = {
                 **({"installation": self.installation} if self.installation else {}),
                 "sessionId": self.session_id, "mode": "self-check" if self.self_check else "worker",
                 "release": __version__, "cliRelease": self.cli_release,
@@ -225,8 +232,10 @@ class Worker:
                 "capacity": self.settings.capacity,
                 "freeSlots": self.free_slots,
                 "capabilities": capabilities if self.paired else [], "providers": self.providers,
-            })
-
+            }
+            if not self.self_check and self.upgrade.get("step") == "validating":
+                report["releaseCheckConfigured"] = self.release_check_target() is not None
+            reply = await self.post("/session/report", report)
             self.save_status()
             return reply
 
@@ -380,24 +389,26 @@ class Worker:
             return True
         response = await self.post("/session/release/progress", progress_body(
             self.state.parent, batch, "switched", sessionId=self.session_id))
-        receipt = read(self.state / "release-check-result.json")
-        if not response["active"] or (
-            receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id
-        ):
+        if not response["active"] or not self.paired:
             return True
-        saved = read(self.state / "release-check-target.json")
-        provider = os.environ.get("SAU_RELEASE_CHECK_PROVIDER") or saved.get("provider")
-        profile = os.environ.get("SAU_RELEASE_CHECK_PROFILE") or saved.get("profile")
-        platform = os.environ.get("SAU_RELEASE_CHECK_PLATFORM") or saved.get("platform")
-        if provider and profile and platform and self.paired:
+        receipt = read(self.state / "release-check-result.json")
+        target = self.release_check_target()
+        if (receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id
+                and (receipt.get("checkWorkflowId") or target is None)):
+            return True
+        workflow_id = None
+        if target:
             checker = Worker(self.settings, self.client, self_check=True)
             try:
-                result = await checker.check(provider, profile, platform)
+                result = await checker.check(*target)
             except RuntimeError:
                 return True
-            if result["state"] == "succeeded":
-                write(self.state / "release-check-result.json", {"batchId": batch["batchId"],
-                      "sessionId": self.session_id, "checkWorkflowId": result["workflowId"]})
+            if result["state"] != "succeeded":
+                return True
+            workflow_id = result["workflowId"]
+        write(self.state / "release-check-result.json", {
+            "batchId": batch["batchId"], "sessionId": self.session_id, "checkWorkflowId": workflow_id,
+        })
         return True
 
     async def run(self):

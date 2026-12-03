@@ -57,6 +57,7 @@ class Session(WireModel):
     cliRelease: Identifier | None = None
     release: Identifier
     preparedStarts: StrictBool = False
+    releaseCheckConfigured: StrictBool | None = None
     capabilities: list[Capability]
     capacity: Annotated[int, Field(ge=1)]
     freeSlots: Annotated[int, Field(ge=0)]

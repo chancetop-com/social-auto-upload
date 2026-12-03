@@ -261,6 +261,8 @@ class Store:
             payload = session.model_dump(mode="json")
             if not session.installation:
                 payload.pop("installation")
+            if session.releaseCheckConfigured is None:
+                payload.pop("releaseCheckConfigured")
             stmt = pg_insert(DesktopSession).values(
                 session_id=session.sessionId,
                 client_id=client_id,

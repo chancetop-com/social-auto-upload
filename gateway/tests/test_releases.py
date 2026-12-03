@@ -1,5 +1,7 @@
 from uuid import uuid4
 
+import pytest
+
 from gateway_fixture import MACHINES, desktop_auth, live_gateway
 
 TARGET = "macos-arm64"
@@ -106,6 +108,10 @@ def test_one_at_a_time_requires_new_observed_worker_and_check_receipt(gateway):
     assert poll(gateway, b, **old)["assignment"] is None
     for phase in ("draining", "staging", "switched"):
         assert progress(gateway, a, first, phase)["active"]
+    for report in ({}, {"releaseCheckConfigured": True}, {"releaseCheckConfigured": False, "cliRelease": None},
+                   {"releaseCheckConfigured": False, "capabilities": []}):
+        sid = session(gateway, a, first, "worker", **report)
+        assert not progress(gateway, a, first, "ready", sessionId=sid)["confirmed"]
     evidence = validate(gateway, a, first)
     check = {"platform": "tiktok", "action": "check"}
     for missing in (
@@ -279,7 +285,10 @@ def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(
     assert poll(gateway, a, **good_pins)["assignment"] is None
 
 
-def test_real_worker_validate_release_reports_switched_and_completes_ready(gateway, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("target_source", "check_exit"), [
+    ("configured", 0), ("saved", 0), ("incomplete", 0), ("absent", 0), ("configured", 10),
+])
+def test_real_worker_release_validation(gateway, tmp_path, monkeypatch, target_source, check_exit):
     import asyncio
     import json
     import sys
@@ -315,6 +324,7 @@ def test_real_worker_validate_release_reports_switched_and_completes_ready(gatew
         )
     )
     cli = tmp_path / "stub_sau_cli.py"
+    login_message = "valid" if check_exit == 0 else "login required"
     cli.write_text(
         f"#!{sys.executable}\n"
         "import os\n"
@@ -323,9 +333,11 @@ def test_real_worker_validate_release_reports_switched_and_completes_ready(gatew
         "if sys.argv[1:] == ['--version']:\n"
         f"    print('sau {__version__}')\n"
         "else:\n"
+        "    (Path(os.environ['SAU_INSTALL_ROOT']) / 'check-called').touch()\n"
         "    if marker := os.environ.get('SAU_WINDOW_CLOSED_FILE'):\n"
         "        Path(marker).touch()\n"
-        "    print('valid')\n",
+        f"    print({login_message!r})\n"
+        f"    sys.exit({check_exit})\n",
         encoding="utf-8",
     )
     cli.chmod(0o755)
@@ -338,10 +350,15 @@ def test_real_worker_validate_release_reports_switched_and_completes_ready(gatew
         "SAU_INSTALL_ROOT": str(tmp_path),
         "SAU_CLI_PATH": str(cli),
         "SAU_DEV_CHROME_ALIASES": "fixture",
-        "SAU_RELEASE_CHECK_PROVIDER": "local-chrome",
-        "SAU_RELEASE_CHECK_PROFILE": "fixture",
-        "SAU_RELEASE_CHECK_PLATFORM": "tiktok",
     }
+    target = {"provider": "local-chrome", "profile": "fixture", "platform": "tiktok"}
+    for name, value in target.items():
+        key = "SAU_RELEASE_CHECK_" + name.upper()
+        monkeypatch.delenv(key, raising=False)
+        if target_source == "configured" or (target_source == "incomplete" and name == "provider"):
+            env[key] = value
+    if target_source == "saved":
+        (tmp_path / "state/release-check-target.json").write_text(json.dumps(target))
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
@@ -354,13 +371,26 @@ def test_real_worker_validate_release_reports_switched_and_completes_ready(gatew
             return worker.session_id
 
     worker_session_id = asyncio.run(validate_with_worker())
+    skipped = target_source in {"absent", "incomplete"}
+    assert (tmp_path / "check-called").exists() is (not skipped)
+    agent = ReleaseAgent(tmp_path, gateway.public, desktop_auth(machine))
+    if check_exit:
+        agent.discover()
+        assert not (tmp_path / "state/release-check-result.json").exists()
+        assert (tmp_path / "state/upgrade.json").exists()
+        info = gateway.internal.get("/internal/releases/" + release["releaseId"]).json()
+        assert info["batches"][0]["phase"] == "switched"
+        assert not info["batches"][0]["checkSkipped"]
+        return
     receipt = json.loads((tmp_path / "state/release-check-result.json").read_text())
     assert receipt["batchId"] == assignment["batchId"]
     assert receipt["sessionId"] == worker_session_id
 
-    agent = ReleaseAgent(tmp_path, gateway.public, desktop_auth(machine))
     agent.discover()
     info = gateway.internal.get("/internal/releases/" + release["releaseId"]).json()
     assert info["onlineReady"] is True
     assert info["batches"][0]["phase"] == "ready"
+    assert info["batches"][0]["checkSkipped"] is skipped
+    assert info["batches"][0]["checkWorkflowId"] == receipt["checkWorkflowId"]
+    assert (receipt["checkWorkflowId"] is None) is skipped
     assert not (tmp_path / "state/upgrade.json").exists()

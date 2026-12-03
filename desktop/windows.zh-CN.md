@@ -81,11 +81,13 @@ $Ctl = Join-Path $InstallRoot 'cli-service.cmd'
 
 空闲 worker 崩溃第一次立即重启，连续故障依次退避 10、20、40、80、160 秒，之后每次 300 秒。稳定运行满 10 分钟后重置。忙时崩溃仍在执行的可识别 CLI 继续占用一个名额。新 worker 创建新会话，既不重跑旧发布，也不重发旧回执。云端未确认时，请先到目标平台核对账号和内容。浏览器或网络暂时不可用时，worker 保持运行，恢复后重新上报。
 
-根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\.env` 存放该用户的私有设置（程序只读取，不改写；旧版 `state\settings.json`需手工移入 `state\.env`，不会自动迁移），`state\cli` 存放工作资料。相同提交可重复安装。跨版本升级由发布负责人分批安排，排空后切换安装目录，执行不发布自检并等待 Gateway 确认。非迁移安装会拒绝在已占用的目录覆盖其他提交；从旧 ZIP 版本升级时使用 `-Migrate`。单独安装的 CLI 使用自己的路径。
+根目录的 `program\runtime` 是配套 Python、worker 及 CLI，`program\release.json` 记录版本，`state\worker.log` 记录运行日志，`state\.env` 存放该用户的私有设置（程序只读取，不改写；旧版 `state\settings.json`需手工移入 `state\.env`，不会自动迁移），`state\cli` 存放工作资料。相同提交可重复安装。跨版本升级由发布负责人分批安排，排空后切换安装目录并等待 Gateway 确认。非迁移安装会拒绝在已占用的目录覆盖其他提交；从旧 ZIP 版本升级时使用 `-Migrate`。单独安装的 CLI 使用自己的路径。
 
 ### 从 Gateway 安装、升级和处理断电
 
-选定已登录、允许运维自检的窗口。首次安装前设置以下目标，也可在现有安装成功执行前文的 `check` 命令，保存该窗口和平台。安装时保存原有 Gateway、提供方和容量设置。
+升级时的浏览器登录态检查可选。worker 会用上次成功执行 `check` 保存的目标补全未设置的提供方、窗口 ID 和平台。能确定完整目标时，Gateway 要求该窗口的成功回执。如果仍缺少任一项，worker 会跳过浏览器检查，Gateway 仍会核实新会话、目标提交、配套 CLI 版本和发布能力。此时发布进度显示 `phase=ready`、`checkSkipped=true`、`checkWorkflowId=null`。
+
+如需在升级时确认登录态，首次安装前可按下例指定一个已登录、允许运维自检的窗口。
 
 ```powershell
 $env:SAU_RELEASE_CHECK_PROVIDER = 'bitbrowser'
@@ -95,7 +97,7 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 & (Join-Path $InstallRoot 'cli-service.cmd') status
 ```
 
-引导程序从配置的 Gateway 查询已批准的 Windows x64 版本，直接从 GitHub 拉取对应 commit 并在本地 `uv` 虚拟环境中安装。全新环境可以由首台参加验证。`state\machine-id` 与 `state\session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话、上报实际版本和能力并执行指定窗口的检查。
+引导程序从配置的 Gateway 查询已批准的 Windows x64 版本，直接从 GitHub 拉取对应 commit 并在本地 `uv` 虚拟环境中安装。全新环境可以由首台参加验证。`state\machine-id` 与 `state\session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话，上报实际版本和能力。
 
 发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例），直接向网关登记 Git 提交：
 
@@ -107,4 +109,4 @@ py -3 .\desktop\release.py status --env dev --release-id $ReleaseId --watch
 
 可关闭原发布终端并用第二条续查。输出包括 `revision`、每台机器实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超时后由下一台排空接替，迟到回执记在原批次。确认包本身损坏时，`pauseReason` 说明原因，修复后发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
 
-下载断网时节点重试。切换中断电后用原用户重新登录；任务计划程序运行固定的 PowerShell 启动脚本，读 `.versions` 的提交记录恢复完整镜像。已激活程序不能启动时回到上一套并报告失败。保留安装根目录，查看 `status`、`state\worker.log` 和发布进度。目标版本的检查回执获 Gateway 确认后，`upgrade` 为空，旧程序和 `.versions` 均会清除。若自检提示登录失效，先人工恢复选定账号。对原发布按原工作流核对，避免重复发送。
+下载断网时节点重试。切换中断电后用原用户重新登录；任务计划程序运行固定的 PowerShell 启动脚本，读 `.versions` 的提交记录恢复完整镜像。已激活程序不能启动时回到上一套并报告失败。保留安装根目录，查看 `status`、`state\worker.log` 和发布进度。目标批次获 Gateway 确认后，`upgrade` 为空，旧程序和 `.versions` 均会清除。若自检提示登录失效，先人工恢复选定账号。对原发布按原工作流核对，避免重复发送。
