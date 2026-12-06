@@ -20,22 +20,15 @@ def desktop(api, providers, machine=MACHINES[0], mode='worker', free=0):
     return session
 
 
-def touch(dsn, session_id, age, *, reported=True):
-    """Move one session's last contact (and optionally inventory report) `age` into the past."""
+def touch(dsn, session_id, age):
+    """Move one session's last contact and inventory report `age` into the past."""
     with psycopg.connect(dsn) as conn:
-        if reported:
-            conn.execute(
-                'UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
-                'CAST(%s AS interval), reported_at = clock_timestamp() - '
-                'CAST(%s AS interval) WHERE session_id = %s',
-                (age, age, session_id),
-            )
-        else:
-            conn.execute(
-                'UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
-                'CAST(%s AS interval) WHERE session_id = %s',
-                (age, session_id),
-            )
+        conn.execute(
+            'UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
+            'CAST(%s AS interval), reported_at = clock_timestamp() - '
+            'CAST(%s AS interval) WHERE session_id = %s',
+            (age, age, session_id),
+        )
 
 
 def windows(api):
