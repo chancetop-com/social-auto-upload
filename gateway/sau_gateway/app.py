@@ -71,6 +71,10 @@ def create_apps(stopping: asyncio.Event):
     def get_session(session_id: UUID):
         return store.session(session_id)
 
+    @internal.get("/internal/browser-windows")
+    def browser_windows():
+        return store.browser_windows()
+
     @desktop.post("/session/{session_id}/self-check")
     async def self_check(session_id: UUID, target: CheckTarget, request: Request):
         await asyncio.to_thread(store.require_owner, session_id, request.state.client_id)
