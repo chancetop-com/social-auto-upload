@@ -296,6 +296,7 @@ class Store:
                 index_elements=[DesktopSession.session_id],
                 set_={
                     "report": stmt.excluded.report,
+                    "reported_at": func.clock_timestamp(),
                     "last_contact_at": func.clock_timestamp(),
                 },
                 where=and_(
@@ -347,8 +348,7 @@ class Store:
                             SELECT DISTINCT ON (p->>'provider', profile->>'profileId')
                                 p->>'provider' AS provider,
                                 profile->>'profileId' AS "profileId",
-                                coalesce(profile->>'name', '') AS name,
-                                s.last_contact_at AS contacted
+                                coalesce(profile->>'name', '') AS name
                             FROM desktop_session s
                             CROSS JOIN LATERAL jsonb_array_elements(s.report->'providers') AS p
                             CROSS JOIN LATERAL jsonb_array_elements(p->'profiles') AS profile
@@ -357,7 +357,7 @@ class Store:
                              AND s.last_contact_at > clock_timestamp()
                                  - make_interval(secs => :online_seconds)
                             ORDER BY p->>'provider', profile->>'profileId',
-                                s.last_contact_at DESC, s.session_id
+                                s.reported_at DESC, s.last_contact_at DESC, s.session_id
                         ) visible
                         ORDER BY provider, name, "profileId"
                         """

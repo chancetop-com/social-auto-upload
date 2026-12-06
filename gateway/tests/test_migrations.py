@@ -75,7 +75,7 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert len(Base.metadata.tables) == 9
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0002_release_without_environment"
+            assert version == "0003_desktop_session_reported_at"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -173,7 +173,7 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0002_release_without_environment"
+            assert version == "0003_desktop_session_reported_at"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -218,7 +218,7 @@ def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
     with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
         command.downgrade(cfg, "base")
     with psycopg.connect(gateway_env) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_desktop_session_reported_at"
         assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
     _assert_schema_parity(gateway_env)
 
@@ -281,10 +281,60 @@ def test_downgrade_restores_the_schema_an_older_image_expects():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_desktop_session_reported_at"
             assert conn.execute(
                 "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
             ).fetchone() == ("e" * 40,)
+        _assert_schema_parity(dsn)
+    finally:
+        with psycopg.connect(root, autocommit=True) as conn:
+            conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+
+
+def test_migrate_from_0002_backfills_reported_at_and_downgrade_drops_it():
+    root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
+    if not root:
+        pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
+    schema = "alembic_0002_to_0003_" + uuid4().hex
+    with psycopg.connect(root, autocommit=True) as conn:
+        conn.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
+    try:
+        dsn = make_conninfo(root, options="-c search_path=" + schema)
+        _upgrade(dsn, "0002_release_without_environment")
+        session_id = str(uuid4())
+        client_id = str(uuid4())
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "INSERT INTO desktop_session (session_id, client_id, report, last_contact_at) "
+                "VALUES (%s, %s, %s::jsonb, TIMESTAMPTZ '2026-01-01T00:00:00Z')",
+                (session_id, client_id, json.dumps({"mode": "worker"})),
+            )
+
+        migrate(dsn)
+
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_desktop_session_reported_at"
+            contacted, reported = conn.execute(
+                "SELECT last_contact_at, reported_at FROM desktop_session WHERE session_id = %s",
+                (session_id,),
+            ).fetchone()
+            assert reported == contacted
+        _assert_schema_parity(dsn)
+
+        downgrade(dsn, "0002_release_without_environment")
+
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+            assert "reported_at" not in {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = 'desktop_session'",
+                    (schema,),
+                )
+            }
+
+        migrate(dsn)
         _assert_schema_parity(dsn)
     finally:
         with psycopg.connect(root, autocommit=True) as conn:
@@ -534,7 +584,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_release_without_environment"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_desktop_session_reported_at"
             release_columns = {
                 row[0]
                 for row in conn.execute(

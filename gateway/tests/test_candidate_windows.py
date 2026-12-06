@@ -20,11 +20,22 @@ def desktop(api, providers, machine=MACHINES[0], mode='worker', free=0):
     return session
 
 
-def touch(dsn, session_id, age):
-    """Move one session's last contact `age` into the past."""
+def touch(dsn, session_id, age, *, reported=True):
+    """Move one session's last contact (and optionally inventory report) `age` into the past."""
     with psycopg.connect(dsn) as conn:
-        conn.execute('UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
-            'CAST(%s AS interval) WHERE session_id = %s', (age, session_id))
+        if reported:
+            conn.execute(
+                'UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
+                'CAST(%s AS interval), reported_at = clock_timestamp() - '
+                'CAST(%s AS interval) WHERE session_id = %s',
+                (age, age, session_id),
+            )
+        else:
+            conn.execute(
+                'UPDATE desktop_session SET last_contact_at = clock_timestamp() - '
+                'CAST(%s AS interval) WHERE session_id = %s',
+                (age, session_id),
+            )
 
 
 def windows(api):
@@ -42,7 +53,7 @@ def test_dedupe_cross_provider_and_exclusions(gateway, gateway_env):
     desktop(gateway, [provider('bitbrowser', 'probe', 'Probe')], machine=MACHINES[3], mode='self-check')
     desktop(gateway, [provider('adspower', 'off', 'Off', available=False)], machine=MACHINES[4])
     expired = desktop(gateway, [provider('adspower', 'stale', 'Stale')], machine=MACHINES[5])
-    touch(gateway_env, older, '2 minutes')
+    touch(gateway_env, older, '30 seconds')
     touch(gateway_env, expired, '10 minutes')
 
     body = windows(gateway)
@@ -51,6 +62,29 @@ def test_dedupe_cross_provider_and_exclusions(gateway, gateway_env):
         ('adspower', 'shared', 'Shop A'),
         ('bitbrowser', 'busy', 'Busy'),
         ('bitbrowser', 'shared', 'New name'),
+    ]
+
+
+def test_claim_poll_does_not_overwrite_newer_window_name(gateway):
+    older = desktop(gateway, [provider('bitbrowser', label='Original name')], machine=MACHINES[0], free=1)
+    desktop(gateway, [provider('bitbrowser', label='Renamed')], machine=MACHINES[1], free=1)
+
+    gateway.public.post('/publish-task/claim', json={'sessionId': older, 'waitSeconds': 0},
+        auth=desktop_auth(MACHINES[0])).raise_for_status()
+
+    assert [(w['provider'], w['profileId'], w['name']) for w in windows(gateway)['windows']] == [
+        ('bitbrowser', 'shared', 'Renamed'),
+    ]
+
+    # Re-reporting inventory updates the window name even after a claim poll.
+    gateway.public.post('/session/report', json=dict(
+        sessionId=older, mode='worker', release='0.1.0', capacity=1, freeSlots=1,
+        capabilities=[{'platform': 'tiktok', 'action': 'check'}],
+        providers=[provider('bitbrowser', label='Updated again')]),
+        auth=desktop_auth(MACHINES[0])).raise_for_status()
+
+    assert [(w['provider'], w['profileId'], w['name']) for w in windows(gateway)['windows']] == [
+        ('bitbrowser', 'shared', 'Updated again'),
     ]
 
 
