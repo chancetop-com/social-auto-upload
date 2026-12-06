@@ -38,6 +38,7 @@ Desktop requests use the Kiosk / Location Hub headers `x-timestamp` (epoch milli
 | Internal | `GET /internal/occurrences/{workflowId}` | Return the occurrence, including its original claimant and receipt. URL-encode the workflow ID. |
 | Internal | `POST /internal/occurrences/revoke` | Send `workflowId`, `organizationId` and `postId` after revoking an unstarted occurrence. Repeated delivery returns the stored record. An upload already in progress keeps its actual result. |
 | Internal | `GET /internal/sessions/{sessionId}` | Return the latest full report, including the observed CLI version, provider availability and last contact. |
+| Internal | `GET /internal/browser-windows` | Return `{count, windows}` where each window is `{provider, profileId, name}`: the freshest report per provider and profile ID from worker sessions inside the online window. Self-check sessions and unavailable providers are excluded; a busy worker still contributes. |
 
 A normal session uses `mode="worker"`. The operator command uses `mode="self-check"`. Reconnection preserves the process’s UUID. A new process creates a different one. A report contains `sessionId`, `mode`, `release`, `cliRelease`, `preparedStarts`, `capacity`, `freeSlots`, `capabilities` and `providers`. Each capability is a `{platform,action}` pair. Each provider is `{provider,available,profiles:[{profileId,name}]}`. An unavailable provider has an empty list. The four check platforms are `rednote`, `xiaohongshu`, `tiktok` and `instagram`.
 

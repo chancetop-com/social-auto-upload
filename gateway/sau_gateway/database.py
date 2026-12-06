@@ -336,6 +336,37 @@ class Store:
                 raise Missing()
             return {**row["report"], "lastContactAt": row["lastContactAt"]}
 
+    def browser_windows(self):
+        """Every window reported by an online worker, freshest name per key."""
+        with self.connect() as db:
+            rows = all_rows(
+                db.execute(
+                    text(
+                        """
+                        SELECT provider, "profileId", name FROM (
+                            SELECT DISTINCT ON (p->>'provider', profile->>'profileId')
+                                p->>'provider' AS provider,
+                                profile->>'profileId' AS "profileId",
+                                coalesce(profile->>'name', '') AS name,
+                                s.last_contact_at AS contacted
+                            FROM desktop_session s
+                            CROSS JOIN LATERAL jsonb_array_elements(s.report->'providers') AS p
+                            CROSS JOIN LATERAL jsonb_array_elements(p->'profiles') AS profile
+                            WHERE s.report->>'mode' = 'worker'
+                             AND (p->>'available')::boolean
+                             AND s.last_contact_at > clock_timestamp()
+                                 - make_interval(secs => :online_seconds)
+                            ORDER BY p->>'provider', profile->>'profileId',
+                                s.last_contact_at DESC, s.session_id
+                        ) visible
+                        ORDER BY provider, name, "profileId"
+                        """
+                    ),
+                    {"online_seconds": releases.online_seconds()},
+                )
+            )
+        return {"count": len(rows), "windows": rows}
+
     def enqueue(self, task, target_session=None):
         with self.connect() as db:
             payload = task.model_dump(mode="json", exclude_unset=True)
