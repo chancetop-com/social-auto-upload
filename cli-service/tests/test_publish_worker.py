@@ -45,6 +45,10 @@ sys.exit(result["code"])
     return script
 
 
+def bitbrowser_profiles(report):
+    return next(p["profiles"] for p in report["providers"] if p["provider"] == "bitbrowser")
+
+
 async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
                   output="TikTok video upload submitted: video.mp4", error="", start_status=200,
                   options=None, lost_start=False, aliases="operator-selected", selection=None, latest_edit=None,
@@ -92,11 +96,11 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
         if path == "/publish-task/claim":
             return httpx.Response(200, json={"task": {"workflowId": workflow, "task": task}})
         if path == "/publish-task/start":
-            if remove_after_download and not reports[-1]["providers"][0]["profiles"]:
+            starts.append(body)
+            if remove_after_download and not bitbrowser_profiles(reports[-1]):
                 return httpx.Response(409)  # Gateway declines an ineligible desktop before starting.
             if start_status == 200 and not lost_start and body["preparedMedia"] != latest["media"]:
                 return httpx.Response(200, json={"prepare": latest})
-            starts.append({key: body[key] for key in ("workflowId", "sessionId")})
             if lost_start:
                 raise httpx.ReadError("connection interrupted")
             return httpx.Response(start_status, json={"task": latest})
@@ -130,10 +134,12 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
 @pytest.mark.parametrize("download", [1, 2])
 async def test_publish_rechecks_target_after_each_media_download(child, download):
     reports, starts, receipts, calls = await desktop(child, provider="bitbrowser", remove_after_download=download)
-    assert reports[0]["providers"][0]["profiles"]
+    assert bitbrowser_profiles(reports[0])
     assert len((child.parent / "prepared").read_text().splitlines()) == download
-    assert reports[-1]["providers"][0]["profiles"] == []
-    assert not starts and not receipts and not calls
+    assert bitbrowser_profiles(reports[-1]) == []
+    # The last start request must be refused using the refreshed inventory.
+    assert len(starts) == download
+    assert not receipts and not calls
 
 
 @pytest.mark.asyncio
@@ -145,7 +151,9 @@ async def test_desktop_uses_one_fresh_authorization_and_complete_argv(child, mon
     assert {"provider": "local-chrome", "available": True, "profiles": [
         {"profileId": "operator-selected", "name": "operator-selected"}]} in reports[0]["providers"]
     identity = {"workflowId": "scheduled/shop|first", "sessionId": reports[0]["sessionId"]}
-    assert starts == [identity]
+    assert len(starts) == 2
+    assert all(identity.items() <= request.items() and not request["mediaFailed"] for request in starts)
+    assert [[item["id"] for item in request["preparedMedia"]] for request in starts] == [["v"], ["c", "v2"]]
     assert receipts == [{**identity, "receipt": {"outcome": "published", "cliInvoked": True, "exitCode": 0}}]
     assert len(calls) == 1 and calls[0]["credentials"] == []
     argv = calls[0]["argv"]

@@ -68,6 +68,32 @@ reset_acr() { rm -rf "$STATE/acr"; mkdir -p "$STATE/acr"; }
 build_count() { grep -c '^docker build ' "$CALLS" || true; }
 acr_build_count() { grep -Ec '^az acr (build|run) ' "$CALLS" || true; }
 
+assert_provenance() {
+  if python3 -I - "$FIXTURE_K8S/BUILD_PROVENANCE.json" "$HEAD" "$DEPS_HASH" "$1" "$2" <<'PY'
+import json
+import re
+import sys
+
+path, commit, deps_hash, state, cache = sys.argv[1:]
+with open(path, encoding="utf-8") as stream:
+    build = json.load(stream)
+assert build["schemaVersion"] == 2 and build["published"] is False
+source = build["source"]
+assert source["commit"] == commit and source["worktreeState"] == state
+if state == "dirty":
+    assert re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", source["worktreeDigest"])
+else:
+    assert source["worktreeDigest"] is None
+assert build["cacheLayers"]["depsHash"] == deps_hash
+assert build["cacheLayers"]["deps"]["cacheStatus"] == cache
+PY
+  then
+    ok "local build provenance ($1, $2)"
+  else
+    no "local build provenance ($1, $2)"
+  fi
+}
+
 # ------------------------------------------------------------
 # build-local.sh
 # ------------------------------------------------------------
@@ -91,12 +117,8 @@ assert_contains "the temporary deps pin tag is removed" "$CALLS" \
 assert_contains "default candidate tag uses the full commit" "$CALLS" \
   "--tag publish-task-gateway-candidate:$HEAD"
 
-assert_file "$FIXTURE_K8S/BUILD_PROVENANCE.json" "build-local writes k8s/BUILD_PROVENANCE.json"
-assert_contains "provenance marks the image unpublished" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"published": false'
-assert_contains "provenance records the clean worktree" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"worktreeState": "clean"'
-assert_contains "provenance records the deps hash" "$FIXTURE_K8S/BUILD_PROVENANCE.json" "\"depsHash\": \"$DEPS_HASH\""
-assert_contains "provenance records the built deps layer" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"cacheStatus": "built"'
-assert_contains "provenance records the source commit" "$FIXTURE_K8S/BUILD_PROVENANCE.json" "\"commit\": \"$HEAD\""
+assert_not_regex "local build never publishes or deploys" "$CALLS" '^(az |kubectl |docker (login|push|image push) )'
+assert_provenance clean built
 
 echo ""
 echo "build-local.sh: warm local cache hit"
@@ -105,7 +127,7 @@ run "$FIXTURE_K8S/build-local.sh" >"$WORK/local-warm.log" 2>&1
 assert_eq "warm build exits 0" "$?" "0"
 assert_eq "warm build runs only the application layer" "$(build_count)" "1"
 assert_not_contains "warm build skips --target deps" "$CALLS" "--target deps"
-assert_contains "provenance records the deps cache hit" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"cacheStatus": "hit"'
+assert_provenance clean hit
 
 echo ""
 echo "build-local.sh: --rebuild-cache"
@@ -124,9 +146,7 @@ reset_calls
 run "$FIXTURE_K8S/build-local.sh" --allow-dirty >"$WORK/local-dirty-allowed.log" 2>&1
 assert_eq "dirty build exits 0 with --allow-dirty" "$?" "0"
 assert_contains "dirty build appends -dirty to the tag" "$CALLS" "$HEAD-dirty"
-assert_contains "dirty provenance records the worktree state" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"worktreeState": "dirty"'
-assert_contains "provenance uses schema 2" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"schemaVersion": 2'
-assert_not_contains "dirty provenance records a worktree digest" "$FIXTURE_K8S/BUILD_PROVENANCE.json" '"worktreeDigest": null'
+assert_provenance dirty hit
 git -C "$FIXTURE" checkout -- gateway/sau_gateway/app.py
 
 echo ""
@@ -169,6 +189,7 @@ assert_contains "clean publish also pushes latest" "$CALLS" "--set latestImage=f
 assert_contains "publish prints the digest-pinned reference" "$WORK/acr-cold.log" \
   "Published fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:$HEAD@sha256:"
 assert_eq "cold ACR publish submits one task" "$(acr_build_count)" "1"
+assert_not_regex "publish never deploys" "$CALLS" '^kubectl '
 
 publish_context="$(awk '/^acr-build-context / { print $2; exit }' "$CALLS")"
 case "$publish_context" in
@@ -290,6 +311,7 @@ run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" \
   --namespace dev --context FBRDevAKSCluster --timeout 60 >"$WORK/deploy.log" 2>&1
 rc=$?
 assert_eq "deploy exits 0" "$rc" "0"
+assert_not_regex "deploy never builds or publishes" "$CALLS" '^(docker |az acr (build|run|login) )'
 if [ "$rc" -ne 0 ]; then sed 's/^/       | /' "$WORK/deploy.log"; fi
 assert_contains "deploy uses the requested context and namespace" "$CALLS" \
   "kubectl --context FBRDevAKSCluster --namespace dev patch deployment/publish-task-gateway-web-api --type=strategic"

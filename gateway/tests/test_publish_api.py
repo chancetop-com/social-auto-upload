@@ -22,15 +22,19 @@ def video(workflow):
     }
 
 
-def register(gateway, actions=("upload-video",), prepared=True, machine=MACHINES[0]):
-    session = str(uuid4())
-    report = {
+def session_report(session, actions=("upload-video",), prepared=True, provider="local-chrome"):
+    return {
         "sessionId": session, "mode": "worker", "release": "0.1.0", "cliRelease": "0.1.0",
         "preparedStarts": prepared, "capacity": 1, "freeSlots": 1,
         "capabilities": [{"platform": "tiktok", "action": action} for action in actions],
-        "providers": [{"provider": "local-chrome", "available": True,
+        "providers": [{"provider": provider, "available": True,
                        "profiles": [{"profileId": "operator-approved", "name": "operator-approved"}]}],
     }
+
+
+def register(gateway, actions=("upload-video",), prepared=True, machine=MACHINES[0]):
+    session = str(uuid4())
+    report = session_report(session, actions, prepared)
     gateway.public.post("/session/report", json=report, auth=desktop_auth(machine)).raise_for_status()
     return session
 
@@ -44,6 +48,8 @@ def postiz(monkeypatch):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers.get("Authorization"), body))
+            if on_authorize := reply.get("on_authorize"):
+                on_authorize()
             status, data = reply["status"], reply["task"]
             if status == 200 and body.get("preparedMedia") != data["media"]:
                 status, data = 412, {"task": data}
@@ -78,29 +84,23 @@ def start_upload(gateway, identity, task, machine=MACHINES[0]):
 
 
 @pytest.mark.parametrize("state, expected", [("pending", 200), ("removed", 409), ("different", 409)])
-def test_only_a_reserved_start_survives_a_pending_inventory_recheck(postiz, gateway, state, expected, monkeypatch):
-    from sau_gateway.database import Store
-
+def test_only_a_reserved_start_survives_a_pending_inventory_recheck(postiz, gateway, state, expected):
     task = {**video("recheck"), "provider": "bitbrowser"}
-    session = register(gateway)
-    report = gateway.internal.get("/internal/sessions/" + session).json()
-    report["providers"][0]["provider"] = "bitbrowser"
+    session = str(uuid4())
+    report = session_report(session, provider="bitbrowser")
     gateway.public.post("/session/report", json=report).raise_for_status()
     gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
     assert claim(gateway, session)["task"] == task
-    postiz[1]["task"] = task
-    original = Store.start
 
-    def during_authorization(store, body, latest, **kwargs):
+    def during_authorization():
         pending = ["other"] if state == "different" else ["recheck"]
         if state == "removed":
             report["providers"][0]["profiles"] = []
         else:
             report["providers"] = []
         gateway.public.post("/session/report", json={**report, "recheckingStarts": pending}).raise_for_status()
-        return original(store, body, latest, **kwargs)
 
-    monkeypatch.setattr(Store, "start", during_authorization)
+    postiz[1].update(task=task, on_authorize=during_authorization)
     identity = {"sessionId": session, "workflowId": task["workflowId"]}
     assert start_upload(gateway, identity, task).status_code == expected
     assert start_upload(gateway, identity, task).status_code == 409
@@ -108,9 +108,8 @@ def test_only_a_reserved_start_survives_a_pending_inventory_recheck(postiz, gate
 
 def test_pending_inventory_cannot_replace_the_initial_reservation_check(postiz, gateway):
     task = {**video("not-reserved"), "provider": "bitbrowser"}
-    session = register(gateway)
-    report = gateway.internal.get("/internal/sessions/" + session).json()
-    report["providers"][0]["provider"] = "bitbrowser"
+    session = str(uuid4())
+    report = session_report(session, provider="bitbrowser")
     gateway.public.post("/session/report", json=report).raise_for_status()
     gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
     assert claim(gateway, session)["task"] == task

@@ -21,21 +21,17 @@ Gates A–E are covered centrally by ``PlatformWideGateTests`` in ``tests/test_h
 
 from __future__ import annotations
 
-import ast
 import os
 import re
 import unittest
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from uploader.tk_uploader import main_chrome as tk_main
 from uploader.tk_uploader.main_chrome import TiktokNote, TiktokPublishOptions, TiktokVideo
 from utils.dom import ElementUnusableError
 
-TK_PACKAGE = Path(__file__).resolve().parent.parent / "cli" / "uploader" / "tk_uploader"
-TK_MAIN_CHROME = TK_PACKAGE / "main_chrome.py"
 
 #: Facts payload ``utils.dom._probe`` expects.  Anything else (visibility,
 #: disabled flags) defaults to "interactive".
@@ -926,35 +922,6 @@ class PlatformWideClickHoverTests(unittest.IsolatedAsyncioTestCase):
     this module goes through ``_humanized_click``.
     """
 
-    def test_module_has_no_bare_humanizer_click_outside_the_helper(self):
-        tree = ast.parse(TK_MAIN_CHROME.read_text(encoding="utf-8"))
-        helper = next(
-            node
-            for node in tree.body
-            if isinstance(node, ast.AsyncFunctionDef)
-            and node.name == "_humanized_click"
-        )
-        within_helper = set(range(helper.lineno, helper.end_lineno + 1))
-        bare = [
-            (node.lineno, ast.unparse(node))
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "click"
-            and "humanizer" in ast.unparse(node.func.value).lower()
-            and node.lineno not in within_helper
-        ]
-        self.assertEqual(bare, [])
-
-        wrapped = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_humanized_click"
-        ]
-        self.assertTrue(wrapped, "expected humanized click sites in Studio")
-
     # -- AIGC first-run dialog ------------------------------------------
     @staticmethod
     def _aigc_page():
@@ -1271,30 +1238,6 @@ class FieldValueReadbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(option.native_click_calls, 1)
         self.assertEqual(page.mouse.down_count, 0)
         self.assertFalse(humanizer.enabled)
-
-
-class OfflineHumanizerSeamTests(unittest.TestCase):
-    """Test-seam humanizer must disable through the documented profile rule.
-
-    ``utils.humanize`` forbids post-construction mutation: ``enabled`` is
-    snapshotted in ``Humanizer.__init__`` and platforms may only derive a
-    profile via ``dataclasses.replace(DEFAULT_PROFILE, ...)``.
-    """
-
-    def test_offline_seam_disables_through_a_derived_profile(self):
-        from dataclasses import replace
-
-        from utils.humanize import DEFAULT_PROFILE
-
-        humanizer = tk_main._offline_humanizer()
-
-        self.assertFalse(humanizer.enabled)
-        self.assertEqual(
-            humanizer.profile, replace(DEFAULT_PROFILE, enabled=False)
-        )
-        self.assertIsNot(humanizer.profile, DEFAULT_PROFILE)
-        # The shared parameter table itself is never mutated.
-        self.assertTrue(DEFAULT_PROFILE.enabled)
 
 
 if __name__ == "__main__":

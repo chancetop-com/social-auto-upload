@@ -366,11 +366,20 @@ def test_real_worker_release_validation(gateway, tmp_path, monkeypatch, target_s
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
+    if target_source == "configured" and check_exit == 0:
+        # A restarted worker must validate this batch under its own session.
+        (tmp_path / "state/release-check-result.json").write_text(json.dumps({
+            "batchId": assignment["batchId"], "sessionId": str(uuid4()), "checkWorkflowId": "prior-process",
+        }))
+
     async def validate_with_worker():
         settings = Settings.from_env(env)
         async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
             worker = Worker(settings, client)
             await worker.report()
+            session = gateway.internal.get("/internal/sessions/" + worker.session_id).json()
+            assert session["installation"]["batchId"] == assignment["batchId"]
+            assert session["freeSlots"] == 0
             assert await worker.validate_release()
             return worker.session_id
 
@@ -389,6 +398,7 @@ def test_real_worker_release_validation(gateway, tmp_path, monkeypatch, target_s
     receipt = json.loads((tmp_path / "state/release-check-result.json").read_text())
     assert receipt["batchId"] == assignment["batchId"]
     assert receipt["sessionId"] == worker_session_id
+    assert receipt["checkWorkflowId"] != "prior-process"
 
     agent.discover()
     info = gateway.internal.get("/internal/releases/" + release["releaseId"]).json()

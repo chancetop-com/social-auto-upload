@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import unittest
-from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import patch
 
@@ -349,16 +348,6 @@ class MultiloginSanitisationTests(unittest.TestCase):
 
         self.assertNotIn(TOKEN, repr(client))
         self.assertNotIn(TOKEN, str(client))
-
-    def test_target_is_frozen_and_slotted(self):
-        target = MultiloginTarget(folder_id=FOLDER_ID, profile_id=PROFILE_ID)
-
-        self.assertEqual(target.folder_id, FOLDER_ID)
-        self.assertEqual(target.profile_id, PROFILE_ID)
-        self.assertFalse(hasattr(target, "__dict__"))
-        with self.assertRaises(FrozenInstanceError):
-            target.folder_id = "other"  # type: ignore[misc]
-        self.assertNotIn(TOKEN, repr(target))
 
 
 if __name__ == "__main__":

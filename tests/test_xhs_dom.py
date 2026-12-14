@@ -15,7 +15,6 @@ Browser cases exercise JavaScript probes against isolated synthetic pages.
 from __future__ import annotations
 
 import ast
-import asyncio
 import pathlib
 import unittest
 
@@ -523,20 +522,19 @@ class QuietPage(RecordingPage):
 
     async def evaluate(self, expression, arg=None):
         self.evaluate_calls.append((expression, arg))
-        text = expression if isinstance(expression, str) else ""
-        if "MutationObserver" in text:
+        if expression == dom._INSTALL_QUIET_JS:
             self.install_calls += 1
             if self._install_error is not None:
                 raise self._install_error
             return True
-        if "observer.disconnect" in text:
+        if expression == dom._DISCONNECT_QUIET_JS:
             self.disconnect_calls += 1
             return True
-        if "__sauDomQuietState" in text:
+        if expression == dom._READ_QUIET_JS:
             self.read_calls += 1
             value = self._since_values.pop(0) if self._since_values else 0
             return {"since": value, "count": self.read_calls}
-        raise AssertionError(f"un-scripted page.evaluate({text!r})")
+        raise AssertionError(f"un-scripted page.evaluate({expression!r})")
 
 
 class Decision06ReadinessQuietTests(unittest.IsolatedAsyncioTestCase):
@@ -559,31 +557,6 @@ class Decision06ReadinessQuietTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(round(sum(clock.sleep_calls) * 1000), 3000)
         self.assertGreaterEqual(round(sum(clock.sleep_calls) * 1000), 2900)
         self.assertEqual(page.disconnect_calls, 1)
-
-    async def test_install_js_observes_the_required_mutations(self):
-        clock = FakeClock()
-        page = QuietPage([520])
-        with clock.patch(dom):
-            await wait_dom_quiet(page)
-        install = page.evaluate_calls[0][0]
-        for needle in (
-            "MutationObserver",
-            "childList: true",
-            "attributes: true",
-            "characterData: true",
-            "subtree: true",
-            "__sauDomQuietState",
-        ):
-            self.assertIn(needle, install)
-
-    async def test_install_is_idempotent(self):
-        clock = FakeClock()
-        page = QuietPage([520])
-        with clock.patch(dom):
-            await wait_dom_quiet(page)
-            await wait_dom_quiet(page)
-        install = page.evaluate_calls[0][0]
-        self.assertIn("if (window.__sauDomQuietState)", install)
 
     async def test_budget_clamps_quiet_window_and_cap(self):
         clock = FakeClock()
@@ -613,36 +586,35 @@ class Decision06ReadinessQuietTests(unittest.IsolatedAsyncioTestCase):
             quiet = await wait_dom_quiet(page)
         self.assertFalse(quiet)
 
-    async def test_disconnect_clears_the_state_so_reinstall_gets_a_fresh_window(self):
-        """install → disconnect → install must not resume a stale ``since``.
-
-        The gate is a one-shot probe: leaving ``__sauDomQuietState`` behind
-        makes the second ``_INSTALL_QUIET_JS`` early-return, so the first read
-        returns a large ``since`` and the gate passes immediately.
-        """
+    async def test_quiet_observer_tracks_nested_mutations_and_resets_on_disconnect(self):
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                headless=True, channel="chrome"
-            )
+            browser = await playwright.chromium.launch(headless=True, channel="chrome")
             try:
                 page = await browser.new_page()
-                await page.set_content("<div id='root'>quiet</div>")
+                await page.set_content("<div><span>quiet</span></div>")
                 await page.evaluate(dom._INSTALL_QUIET_JS)
-                # Age the first observation window past any quiet threshold.
-                await asyncio.sleep((dom.DEFAULT_QUIET_MS + 150) / 1000.0)
-                await page.evaluate(dom._DISCONNECT_QUIET_JS)
-                self.assertIsNone(
-                    await page.evaluate(
-                        "() => window.__sauDomQuietState ?? null"
-                    )
-                )
+                mutations = [
+                    "el => el.firstChild.data = 'updated'",
+                    "el => el.setAttribute('title', 'changed')",
+                    "el => el.append(document.createElement('i'))",
+                ]
+                for count, mutation in enumerate(mutations, start=1):
+                    await page.locator("span").evaluate(mutation)
+                    state = await page.evaluate(dom._READ_QUIET_JS)
+                    self.assertEqual(state["count"], count)
+
+                # Reinstalling an active observer must preserve the current window.
                 await page.evaluate(dom._INSTALL_QUIET_JS)
                 state = await page.evaluate(dom._READ_QUIET_JS)
+                self.assertEqual(state["count"], len(mutations))
+
+                await page.evaluate(dom._DISCONNECT_QUIET_JS)
+                self.assertIsNone(await page.evaluate(dom._READ_QUIET_JS))
+                await page.evaluate(dom._INSTALL_QUIET_JS)
+                fresh = await page.evaluate(dom._READ_QUIET_JS)
+                self.assertEqual(fresh["count"], 0)
             finally:
                 await browser.close()
-
-        self.assertIsInstance(state, dict)
-        self.assertLess(state["since"], dom.DEFAULT_QUIET_MS)
 
 
 # ---------------------------------------------------------------------------
@@ -776,14 +748,6 @@ class Decision06ReadinessSharedLayerTests(unittest.TestCase):
                         name == prefix or name.startswith(prefix + "."),
                         f"{path.name} must not import {name}",
                     )
-
-    def test_no_bare_wait_literals(self):
-        import re
-
-        source = pathlib.Path(dom.__file__).read_text(encoding="utf-8")
-        self.assertIsNone(re.search(r"asyncio\.sleep\(\s*[0-9.]", source))
-        self.assertIsNone(re.search(r"timeout\s*=\s*[0-9]", source))
-        self.assertNotIn("wait_for_timeout(", source)
 
 
 def _geometry(

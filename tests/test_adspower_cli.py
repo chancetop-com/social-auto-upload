@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import io
 import os
 import tempfile
@@ -16,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import sau_cli
 from sau_commands import browser as browser_command
 from sau_commands import youtube as youtube_command
+from utils.base_social_media import get_supported_social_media
 from tests.fakes import (
     FakeAdspowerClient,
     FakeBrowser,
@@ -69,31 +69,6 @@ def _run(argv, *, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str | None = None):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            if platform in item.choices:
-                platform_parser = item.choices[platform]
-                if action is None:
-                    return platform_parser
-                for nested in platform_parser._actions:
-                    if isinstance(nested, argparse._SubParsersAction):
-                        return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
-
-
-def _action_names(platform: str) -> list[str]:
-    platform_parser = _subparser(sau_cli.build_parser(), platform)
-    for item in platform_parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            return list(item.choices)
-    return []
-
-
-def _option_strings(parser: argparse.ArgumentParser) -> set[str]:
-    return set(parser._option_string_actions)
-
-
 def _real_seam(fake, *, logged_in=True):
     """Exercise the real AdsPower lifecycle through a YouTube check."""
     playwright = FakePlaywright()
@@ -142,13 +117,15 @@ class ActivationTests(unittest.TestCase):
 
 
 class ConflictTests(unittest.TestCase):
-    def test_dual_credentials_exit_1_with_exact_message(self):
+    def test_dual_credentials_report_the_conflict_without_secrets(self):
         code, _, err = _run(
             ["youtube", "check", "--profile-id", PROFILE],
             env={"MLX_API_TOKEN": "mlx-sentinel", "ADSPOWER_API_KEY": KEY},
         )
         self.assertEqual(code, 1)
         self.assertIn(CONFLICT_MESSAGE, err)
+        self.assertNotIn(KEY, err)
+        self.assertNotIn("mlx-sentinel", err)
 
     def test_conflict_takes_precedence_over_login_rejection(self):
         code, _, err = _run(
@@ -158,27 +135,6 @@ class ConflictTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(CONFLICT_MESSAGE, err)
         self.assertNotIn("不支持 CLI 登录", err)
-
-    def test_help_keeps_argparse_semantics_with_both_credentials(self):
-        with _env(MLX_API_TOKEN="mlx-sentinel", ADSPOWER_API_KEY=KEY):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["--help"])
-        self.assertEqual(ctx.exception.code, 0)
-
-    def test_unknown_subcommand_keeps_argparse_semantics_with_both_credentials(self):
-        with _env(MLX_API_TOKEN="mlx-sentinel", ADSPOWER_API_KEY=KEY):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["not-a-platform"])
-        self.assertEqual(ctx.exception.code, 2)
-
-    def test_missing_required_argument_keeps_argparse_semantics(self):
-        with _env(MLX_API_TOKEN="mlx-sentinel", ADSPOWER_API_KEY=KEY):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["youtube", "upload-video"])
-        self.assertEqual(ctx.exception.code, 2)
 
 
 class BaseValidationTests(unittest.TestCase):
@@ -370,21 +326,6 @@ class ParameterMatrixTests(unittest.TestCase):
             (),
         )
 
-    def test_headed_maps_to_headless_false_and_default_is_false(self):
-        parser = sau_cli.build_parser()
-        default_args = parser.parse_args(
-            ["youtube", "check", "--profile-id", PROFILE]
-        )
-        headed_args = parser.parse_args(
-            ["youtube", "check", "--profile-id", PROFILE, "--headed"]
-        )
-        headless_args = parser.parse_args(
-            ["youtube", "check", "--profile-id", PROFILE, "--headless"]
-        )
-        self.assertFalse(default_args.headless)
-        self.assertFalse(headed_args.headless)
-        self.assertTrue(headless_args.headless)
-
     def test_headed_is_forwarded_to_provider_start(self):
         fake = FakeAdspowerClient()
         playwright = FakePlaywright()
@@ -409,28 +350,8 @@ class ParameterMatrixTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(fake.start_calls, [(PROFILE, False)])
 
-    def test_registration_scope_matches_the_shared_matrix(self):
-        parser = sau_cli.build_parser()
-        for platform in sau_cli.PLATFORMS:
-            for action in _action_names(platform):
-                options = _option_strings(_subparser(parser, platform, action))
-                is_managed_action = action == "check" or action.startswith("upload-")
-                with self.subTest(platform=platform, action=action):
-                    if not is_managed_action:
-                        self.assertNotIn("--folder-id", options)
-                        self.assertNotIn("--profile-id", options)
-                    else:
-                        self.assertIn("--folder-id", options)
-                        self.assertIn("--profile-id", options)
-
     def test_login_is_rejected_with_adspower_wording_and_placeholder(self):
-        platforms = [
-            platform
-            for platform in sau_cli.PLATFORMS
-            if "login" in _action_names(platform)
-        ]
-        self.assertIn("youtube", platforms)
-        for platform in platforms:
+        for platform in get_supported_social_media():
             with self.subTest(platform=platform):
                 code, _, err = _run(
                     [platform, "login"], env={"ADSPOWER_API_KEY": KEY}
@@ -438,13 +359,6 @@ class ParameterMatrixTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("AdsPower 模式不支持 CLI 登录", err)
                 self.assertIn("指定 Profile", err)
-
-    def test_login_with_explicit_profile_is_an_argparse_error(self):
-        with _env(ADSPOWER_API_KEY=KEY):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["youtube", "login", "--profile-id", PROFILE])
-        self.assertEqual(ctx.exception.code, 2)
 
     def test_local_only_actions_still_require_account_in_adspower_mode(self):
         platforms = {
@@ -459,12 +373,7 @@ class ParameterMatrixTests(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertIn("--account", err)
 
-    def test_article_stays_local_and_accepts_no_browser_flags(self):
-        parser = sau_cli.build_parser()
-        for action in _action_names("article"):
-            options = _option_strings(_subparser(parser, "article", action))
-            self.assertNotIn("--profile-id", options)
-            self.assertNotIn("--folder-id", options)
+    def test_article_stays_local_with_adspower_credentials(self):
         code, out, _ = _run(
             ["article", "themes"], env={"ADSPOWER_API_KEY": KEY}
         )

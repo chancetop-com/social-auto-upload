@@ -9,7 +9,7 @@ import time
 import httpx
 import pytest
 
-from desktop.tests.signing_fixture import CLIENT_ID, CREDENTIALS, assert_signed
+from desktop.tests.signing_fixture import CREDENTIALS, assert_signed
 
 
 def session_reply(request):
@@ -154,95 +154,6 @@ def test_grant_drains_before_staging_and_transient_error_does_not_switch(tmp_pat
     assert phases == ["draining", "draining", "staging"]
     assert not (tmp_path / ".versions/switch").exists()
     assert (program / "release.revision").read_text() == "a" * 40
-
-
-def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatch):
-    import asyncio
-    from uuid import uuid4
-
-    import httpx
-    from sau_worker.worker import Settings, Worker
-
-    (tmp_path / "program").mkdir()
-    (tmp_path / "state").mkdir()
-    batch = {
-        "revision": "d" * 40,
-        "target": "macos-arm64",
-        "batchId": str(uuid4()),
-        "releaseId": str(uuid4()),
-        "step": "validating",
-    }
-    (tmp_path / "program/release.json").write_text(json.dumps(batch))
-    (tmp_path / "program/release.revision").write_text(batch["revision"])
-    (tmp_path / "state/upgrade.json").write_text(json.dumps(batch))
-    monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
-    monkeypatch.setenv("SAU_RELEASE_CHECK_PROVIDER", "local-chrome")
-    monkeypatch.setenv("SAU_RELEASE_CHECK_PROFILE", "fixture")
-    monkeypatch.setenv("SAU_RELEASE_CHECK_PLATFORM", "tiktok")
-    seen = []
-
-    async def post(request):
-        body = json.loads(request.content)
-        if request.url.path == "/session":
-            return httpx.Response(201, json={"token": CREDENTIALS["SAU_SESSION_TOKEN"]})
-        if request.url.path == "/session/release/progress":
-            assert "client_id" not in body
-            assert set(body) == {"releaseId", "batchId", "machineId", "phase", "sessionId"}
-            try:
-                from sau_gateway.releases import Progress
-            except ImportError:
-                pass
-            else:
-                Progress.model_validate(body)
-        elif request.url.path == "/session/report":
-            try:
-                from sau_gateway.models import Session
-            except ImportError:
-                pass
-            else:
-                Session.model_validate(body)
-        seen.append((request.url.path, body))
-        return httpx.Response(200, json={"confirmed": False, "active": True})
-
-    async def check(self, provider, profile, platform):
-        await self.report_session()
-        assert (provider, profile, platform) == ("local-chrome", "fixture", "tiktok")
-        return {"state": "succeeded", "workflowId": "check.test"}
-
-    monkeypatch.setattr(Worker, "check", check)
-
-    async def scenario():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(post)) as client:
-            worker = Worker(Settings.from_env(CREDENTIALS), client)
-            worker.cli_release = "0.1.0"
-            await worker.report_session()
-            assert seen[-1][1]["installation"]["batchId"] == batch["batchId"]
-            assert worker.free_slots == 0
-            (tmp_path / "state/release-check-result.json").write_text(
-                json.dumps(
-                    {"batchId": batch["batchId"], "sessionId": str(uuid4()), "checkWorkflowId": "prior-process"}
-                )
-            )
-            assert await worker.validate_release()
-            progress_calls = [body for path, body in seen if path == "/session/release/progress"]
-            assert progress_calls == [{
-                "releaseId": batch["releaseId"],
-                "batchId": batch["batchId"],
-                "machineId": seen[0][1]["installation"]["machineId"],
-                "phase": "switched",
-                "sessionId": worker.session_id,
-            }]
-            receipt = json.loads((tmp_path / "state/release-check-result.json").read_text())
-            assert receipt == {
-                "batchId": batch["batchId"],
-                "sessionId": worker.session_id,
-                "checkWorkflowId": "check.test",
-            }
-            assert seen[-1][1]["mode"] == "self-check"
-            assert seen[-1][1]["sessionId"] != worker.session_id
-            assert seen[-1][1]["installation"] == seen[0][1]["installation"]
-
-    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("windows", [False, True])

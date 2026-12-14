@@ -8,7 +8,6 @@ option steps are driven through the small async control seam in
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import io
 import os
@@ -30,19 +29,6 @@ from uploader.tk_uploader.main_chrome import (
 from utils.time_utils import require_minute_step
 
 TOKEN = "SENTINEL-MLX-TOKEN-ticket12"
-
-
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str | None = None):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            if platform in item.choices:
-                platform_parser = item.choices[platform]
-                if action is None:
-                    return platform_parser
-                for nested in platform_parser._actions:
-                    if isinstance(nested, argparse._SubParsersAction):
-                        return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
 
 
 def _run(argv, token=TOKEN):
@@ -86,12 +72,15 @@ class TiktokOptionsParserTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("not allowed with", err.getvalue())
 
-    def test_privacy_accepts_only_four_choices(self):
-        parser = _subparser(sau_cli.build_parser(), "tiktok", "upload-video")
-        action = parser._option_string_actions["--privacy"]
-        self.assertEqual(
-            set(action.choices), {"public", "friends", "followers", "only-me"}
-        )
+    def test_supported_privacy_choices_are_preserved(self):
+        parser = sau_cli.build_parser()
+        for privacy in ("public", "friends", "followers", "only-me"):
+            with self.subTest(privacy=privacy):
+                args = parser.parse_args([
+                    "tiktok", "upload-video", "--file", "https://media.example/demo.mp4",
+                    "--title", "demo", "--privacy", privacy,
+                ])
+                self.assertEqual(args.privacy, privacy)
 
     def test_privacy_rejects_bad_value_before_browser(self):
         playwright = MagicMock()
@@ -127,8 +116,10 @@ class TiktokOptionsParserTests(unittest.TestCase):
         session.assert_not_called()
 
     def test_disable_reuse_help_names_every_affected_feature(self):
-        parser = _subparser(sau_cli.build_parser(), "tiktok", "upload-video")
-        help_text = parser._option_string_actions["--disable-reuse"].help or ""
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exc:
+            sau_cli.main(["tiktok", "upload-video", "--help"])
+        self.assertEqual(exc.exception.code, 0)
+        help_text = out.getvalue()
         for feature in ("Duet", "Stitch", "Stickers", "Story"):
             with self.subTest(feature=feature):
                 self.assertIn(feature, help_text)

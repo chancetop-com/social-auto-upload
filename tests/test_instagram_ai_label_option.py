@@ -7,7 +7,6 @@ A 层零浏览器：两个上传命令都注册互斥组，同传由 argparse �
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import io
@@ -42,19 +41,6 @@ from uploader.meta_uploader.insgraph_uploader.options import (
 )
 
 
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction) and platform in item.choices:
-            for nested in item.choices[platform]._actions:
-                if isinstance(nested, argparse._SubParsersAction):
-                    return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
-
-
-def _option_strings(parser: argparse.ArgumentParser) -> set[str]:
-    return set(parser._option_string_actions)
-
-
 class InstagramAiLabelParserTests(unittest.TestCase):
     """A 层：两个上传命令都注册互斥组，未传保持 None。"""
 
@@ -82,16 +68,13 @@ class InstagramAiLabelParserTests(unittest.TestCase):
     def _parse(self, argv):
         return sau_cli.build_parser().parse_args(["instagram", *argv])
 
-    def test_both_upload_commands_register_both_flags(self):
-        for action in ("upload-video", "upload-note"):
-            with self.subTest(action=action):
-                options = _option_strings(
-                    _subparser(sau_cli.build_parser(), "instagram", action)
-                )
-                self.assertIn("--ai-generated", options)
-                self.assertIn("--no-ai-generated", options)
-                # 明确不引入 TikTok 的 --aigc 别名。
-                self.assertNotIn("--aigc", options)
+    def test_tiktok_aigc_alias_is_rejected(self):
+        for argv in (self._note_argv("--aigc"), self._video_argv("--aigc")):
+            with self.subTest(command=argv[0]), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    self._parse(argv)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("--aigc", err.getvalue())
 
     def test_ai_generated_flag_maps_to_true(self):
         for argv in (self._note_argv("--ai-generated"), self._video_argv("--ai-generated")):

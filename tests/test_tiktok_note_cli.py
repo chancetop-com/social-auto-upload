@@ -8,7 +8,6 @@ fakes expose only the handful of Playwright calls the uploader makes.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import io
 import os
@@ -17,13 +16,12 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import sau_cli
 from sau_commands import tiktok as tiktok_command
 from uploader.tk_uploader import main_chrome as tk_main
 from uploader.tk_uploader.main_chrome import (
-    TIKTOK_LAUNCH_KWARGS,
     TiktokBaseUploader,
     TiktokNote,
     TiktokPublishOptions,
@@ -42,21 +40,6 @@ ITEM_ID = "7412345678901234567"
 # ---------------------------------------------------------------------------
 # Parser helpers
 # ---------------------------------------------------------------------------
-
-
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            if platform in item.choices:
-                platform_parser = item.choices[platform]
-                for nested in platform_parser._actions:
-                    if isinstance(nested, argparse._SubParsersAction):
-                        return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
-
-
-def _option_strings(parser: argparse.ArgumentParser) -> set[str]:
-    return set(parser._option_string_actions)
 
 
 def _run(argv, token=TOKEN):
@@ -360,26 +343,33 @@ class _StudioContext:
 
 class UploadNoteParserTests(unittest.TestCase):
     def test_images_accepts_multiple_local_files_and_direct_urls(self):
-        parser = _subparser(sau_cli.build_parser(), "tiktok", "upload-note")
-        action = parser._option_string_actions["--images"]
-        self.assertTrue(action.required)
-        self.assertEqual(action.nargs, "+")
+        parser = sau_cli.build_parser()
         url = "https://cdn.example/photo?signature=1"
-        args = parser.parse_args(["--images", __file__, url, __file__])
-        self.assertEqual(args.images, [Path(__file__), url, Path(__file__)])
+        with tempfile.TemporaryDirectory() as tmp:
+            first, last = Path(tmp) / "first.png", Path(tmp) / "last.jpg"
+            first.touch()
+            last.touch()
+            args = parser.parse_args(["tiktok", "upload-note", "--images", str(first), url, str(last)])
+            self.assertEqual(args.images, [first, url, last])
 
-    def test_cover_and_reuse_options_are_still_absent(self):
-        options = _option_strings(
-            _subparser(sau_cli.build_parser(), "tiktok", "upload-note")
-        )
-        for forbidden in (
-            "--disable-reuse",
-            "--thumbnail",
-            "--cover-index",
-            "--bgm",
-        ):
-            with self.subTest(option=forbidden):
-                self.assertNotIn(forbidden, options)
+    def test_images_requires_at_least_one_source(self):
+        parser = sau_cli.build_parser()
+        for argv in ([], ["--images"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    parser.parse_args(["tiktok", "upload-note", *argv])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("--images", err.getvalue())
+
+    def test_photo_posts_reject_unsupported_options(self):
+        parser = sau_cli.build_parser()
+        image = "https://media.example/demo.png"
+        for flags in (["--disable-reuse"], ["--thumbnail", image], ["--cover-index", "1"], ["--bgm", "title"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    parser.parse_args(["tiktok", "upload-note", "--images", image, *flags])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(flags[0], err.getvalue())
 
     def test_note_and_notef_are_mutually_exclusive(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

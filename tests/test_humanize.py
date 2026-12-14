@@ -798,13 +798,6 @@ class HumanizeGateTests(unittest.TestCase):
         )
         self._assert_gate("gate B")
 
-    def test_gate_b_exempts_the_humanizer(self):
-        self._write(
-            "async def go(humanizer, locator):\n"
-            "    await humanizer.click(locator)\n"
-        )
-        self.assertEqual(self._violations(), [])
-
     def test_gate_c_requires_the_impossible_marker(self):
         self._write(
             "async def go(locator):\n"

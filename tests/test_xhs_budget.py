@@ -299,7 +299,7 @@ class Decision03BudgetVideoChainTests(unittest.TestCase):
 
         self.assertEqual(str(ctx.exception), str(app._publish_budget.timeout_error(True)))
         self.assertIn("禁止自动重发", str(ctx.exception))
-        publish.assert_clicked_once()
+        self.assertEqual(publish.click_count, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -403,7 +403,7 @@ class Decision03BudgetNotBeforeTests(unittest.TestCase):
             remaining = app._publish_budget.remaining_seconds()
 
         self.assertAlmostEqual(remaining, 600.0)
-        publish.assert_clicked_once()
+        self.assertEqual(publish.click_count, 1)
 
 
 if __name__ == "__main__":

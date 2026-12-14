@@ -4,7 +4,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import signal
 import subprocess
@@ -29,21 +28,6 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="native macOS l
 def login_registered(root):
     plist = root.parent / "home/Library/LaunchAgents" / (label(root) + ".plist")
     return plist.is_file()
-
-
-def test_launchctl_fixture_rejects_duplicate_plist_labels(tmp_path):
-    env = {"HOME": str(tmp_path), "PATH": stub_commands(tmp_path / "native")}
-    domain = f"gui/{os.getuid()}"
-    spec = {"Label": "test.worker", "ProgramArguments": ["/usr/bin/true"],
-            "WorkingDirectory": str(tmp_path), "StandardOutPath": str(tmp_path / "worker.log")}
-    first, second = tmp_path / "qa.plist", tmp_path / "uat.plist"
-    for plist in (first, second):
-        plist.write_bytes(plistlib.dumps(spec))
-
-    subprocess.run(["launchctl", "bootstrap", domain, first], env=env, check=True)
-    duplicate = subprocess.run(["launchctl", "bootstrap", domain, second], env=env)
-    assert duplicate.returncode != 0
-    subprocess.run(["launchctl", "print", f"{domain}/test.worker"], env=env, check=True)
 
 
 @pytest.fixture

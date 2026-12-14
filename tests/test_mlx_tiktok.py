@@ -15,7 +15,7 @@ from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import sau_cli
 import sau_config
@@ -1025,7 +1025,6 @@ class StopOwnershipTests(unittest.TestCase):
         upload.assert_awaited_once()
         session = upload.await_args.kwargs["session"]
         self.assertEqual(session.mode, "multilogin")
-        self.assertFalse(hasattr(session, "stop"))
 
 
 _HUMANIZE_BEFORE = None

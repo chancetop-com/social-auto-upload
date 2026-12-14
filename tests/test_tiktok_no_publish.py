@@ -6,25 +6,20 @@ All tests are offline: in-memory page/locator doubles, no browser, no network.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import sau_cli
 from sau_commands.tiktok import (
     TiktokNoteUploadRequest,
     TiktokVideoUploadRequest,
     _build_note_uploader,
     _build_video_uploader,
 )
-from tests.fakes import FakePlaywright
 from uploader.tk_uploader import main_chrome as tk_main
 from uploader.tk_uploader.main_chrome import (
-    TIKTOK_LAUNCH_KWARGS,
     TiktokNote,
     TiktokVideo,
 )
@@ -101,74 +96,6 @@ def _note(**kwargs) -> TiktokNote:
     return TiktokNote(
         ["/tmp/cover.png"], "", [], 0, None, title=None, **kwargs
     )
-
-
-class NoPublishArgumentTests(unittest.TestCase):
-    def test_both_upload_actions_accept_the_flag(self):
-        parser = sau_cli.build_parser()
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            video = Path(tmp_dir) / "demo.mp4"
-            video.write_bytes(b"video")
-            image = Path(tmp_dir) / "cover.png"
-            image.write_bytes(b"image")
-
-            video_args = parser.parse_args(
-                [
-                    "tiktok",
-                    "upload-video",
-                    "--file",
-                    str(video),
-                    "--title",
-                    "hello",
-                    "--no-publish",
-                ]
-            )
-            note_args = parser.parse_args(
-                [
-                    "tiktok",
-                    "upload-note",
-                    "--images",
-                    str(image),
-                    "--no-publish",
-                ]
-            )
-
-        self.assertTrue(video_args.no_publish)
-        self.assertTrue(note_args.no_publish)
-
-    def test_flag_defaults_to_false(self):
-        parser = sau_cli.build_parser()
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            video = Path(tmp_dir) / "demo.mp4"
-            video.write_bytes(b"video")
-            args = parser.parse_args(
-                [
-                    "tiktok",
-                    "upload-video",
-                    "--file",
-                    str(video),
-                    "--title",
-                    "hello",
-                ]
-            )
-        self.assertFalse(args.no_publish)
-
-    def test_help_text_matches_the_dry_run_contract(self):
-        parser = sau_cli.build_parser()
-        tiktok = parser._subparsers._group_actions[0].choices["tiktok"]
-        action = next(
-            choice
-            for choice in tiktok._subparsers._group_actions[0].choices.values()
-            if choice.prog == "sau tiktok upload-note"
-        )
-        option = next(
-            action
-            for action in action._actions
-            if "--no-publish" in action.option_strings
-        )
-        self.assertEqual(
-            option.help, "跑到发布就绪点即停止，不点击发布（回归测试用）"
-        )
 
 
 class NoPublishPlumbingTests(unittest.TestCase):

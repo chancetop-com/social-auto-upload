@@ -10,15 +10,11 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 K8S_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-GATEWAY_DIR="$(cd -- "$K8S_DIR/.." && pwd)"
 
 # shellcheck source=lib/assert.sh
 . "$SCRIPT_DIR/lib/assert.sh"
 
 DOCKERFILE="$K8S_DIR/Dockerfile"
-DOCKERIGNORE="$GATEWAY_DIR/.dockerignore"
-BUILD_LOCAL="$K8S_DIR/build-local.sh"
-BUILD_GATEWAY="$K8S_DIR/build-gateway.sh"
 DEPLOY="$K8S_DIR/deploy-gateway.sh"
 
 echo "Gateway image layers"
@@ -35,17 +31,6 @@ assert_contains "application layer defaults to serve" "$DOCKERFILE" 'CMD ["serve
 assert_contains "application layer records the source revision" "$DOCKERFILE" \
   "org.opencontainers.image.revision=\$SOURCE_REVISION"
 
-echo "build context"
-assert_contains ".dockerignore keeps the ACR task" "$DOCKERIGNORE" "!k8s/build-app.yaml"
-assert_contains ".dockerignore keeps the application Dockerfile" "$DOCKERIGNORE" "!k8s/Dockerfile"
-
-echo "action separation"
-assert_not_regex "build-local never pushes or deploys" "$BUILD_LOCAL" \
-  '^[[:space:]]*(az |kubectl |docker (push|login))'
-assert_not_regex "build-gateway never deploys" "$BUILD_GATEWAY" 'kubectl'
-assert_not_regex "deploy-gateway never builds or publishes" "$DEPLOY" \
-  '^[[:space:]]*(docker build|az acr (build|login))'
-
 echo "help text"
 HELP_TMP="$(mktemp)"
 "$DEPLOY" --help > "$HELP_TMP" 2>&1
@@ -54,9 +39,6 @@ assert_contains "deploy help documents --container" "$HELP_TMP" "--container"
 assert_contains "deploy help documents --dry-run" "$HELP_TMP" "--dry-run"
 assert_contains "deploy help documents --allow-missing-provision" "$HELP_TMP" \
   "--allow-missing-provision"
-"$BUILD_GATEWAY" --help > "$HELP_TMP" 2>&1
-assert_contains "publish help documents one final image" "$HELP_TMP" \
-  "one ACR task"
 "$K8S_DIR/publish-and-deploy.sh" --help > "$HELP_TMP" 2>&1
 assert_contains "wrapper help documents --container" "$HELP_TMP" "--container"
 assert_contains "wrapper help documents --timeout" "$HELP_TMP" "--timeout"

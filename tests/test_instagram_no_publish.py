@@ -7,7 +7,6 @@ B 层：真实 Chrome 配文页驱动 ``_publish``，证明选项仍被应用、
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import io
@@ -30,65 +29,20 @@ from uploader.meta_uploader.insgraph_uploader.options import (
 )
 from utils.errors import PublishResultUnknownError
 
-NO_PUBLISH_HELP = "跑到发布就绪点即停止，不点击发布（回归测试用）"
 DRY_RUN_LOG = "Instagram 发布就绪，--no-publish 停在 Share 前（未点击发布）"
 _PUBLISHED_KEYS = ("content_id", "post_id", "post_url", "schedule", "media_count")
 
 
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction) and platform in item.choices:
-            for nested in item.choices[platform]._actions:
-                if isinstance(nested, argparse._SubParsersAction):
-                    return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
-
-
 class InstagramNoPublishParserTests(unittest.TestCase):
-    """两个上传命令都接受 ``--no-publish``，未传时默认 ``False``。"""
-
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
-        self.image = self.folder / "image.png"
-        self.image.touch()
-        self.video = self.folder / "video.mp4"
-        self.video.touch()
-
-    def _note_argv(self, *extra):
-        return [
-            "upload-note", "--account", "creator", "--title", "caption",
-            "--images", str(self.image), *extra,
-        ]
-
-    def _video_argv(self, *extra):
-        return [
-            "upload-video", "--account", "creator", "--title", "caption",
-            "--file", str(self.video), *extra,
-        ]
-
-    def _parse(self, argv):
-        return sau_cli.build_parser().parse_args(["instagram", *argv])
-
-    def test_both_upload_commands_register_the_flag_with_the_documented_help(self):
-        for action in ("upload-video", "upload-note"):
-            with self.subTest(action=action):
-                parser = _subparser(sau_cli.build_parser(), "instagram", action)
-                flag = parser._option_string_actions["--no-publish"]
-                self.assertIn(NO_PUBLISH_HELP, flag.help)
-
-    def test_flag_defaults_to_false_and_parses_true_for_both_actions(self):
-        for make_argv in (self._note_argv, self._video_argv):
-            with self.subTest(command=make_argv()):
-                self.assertIs(self._parse(make_argv()).no_publish, False)
-                self.assertIs(
-                    self._parse(make_argv("--no-publish")).no_publish, True
-                )
-
     def test_dry_run_does_not_require_or_touch_publish_options(self):
-        args = self._parse(self._video_argv("--no-publish"))
-        self.assertIsNone(instagram_command._build_publish_options(args))
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "video.mp4"
+            video.touch()
+            args = sau_cli.build_parser().parse_args([
+                "instagram", "upload-video", "--account", "creator", "--title", "caption",
+                "--file", str(video), "--no-publish",
+            ])
+            self.assertIsNone(instagram_command._build_publish_options(args))
 
 
 class InstagramNoPublishPlumbingTests(unittest.TestCase):

@@ -293,19 +293,6 @@ class FakeLocator:
     async def screenshot(self, **kwargs: Any) -> None:
         self.screenshot_calls.append(dict(kwargs))
 
-    # -- assertions --------------------------------------------------------
-    def assert_clicked_once(self) -> None:
-        if self.click_count != 1:
-            raise AssertionError(
-                f"{self.name}: expected exactly 1 click, got {self.click_count}"
-            )
-
-    def assert_never_clicked(self) -> None:
-        if self.click_count != 0:
-            raise AssertionError(
-                f"{self.name}: expected zero clicks, got {self.click_count}"
-            )
-
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return (
             f"{type(self).__name__}({self.name!r}, count={self._scripted_count()}, "

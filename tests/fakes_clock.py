@@ -16,9 +16,7 @@ Usage::
         await chain(...)
         clock.advance(15)
 
-A module that does not import ``asyncio`` only gets the ``time`` patch; the
-fixture records whether the ``asyncio`` patch was applied in
-``patched_asyncio``.
+A module that does not import ``asyncio`` only gets the ``time`` patch.
 """
 
 from __future__ import annotations
@@ -66,17 +64,9 @@ class FakeClock:
     OBSERVE polling, ...) without spending wall-clock time.
     """
 
-    def __init__(
-        self,
-        start: float = 0.0,
-        *,
-        module: Any | None = None,
-    ) -> None:
+    def __init__(self, start: float = 0.0) -> None:
         self._now = float(start)
-        self._module = module
         self.sleep_calls: list[float] = []
-        self.patched_asyncio = False
-        self._active: contextmanager | None = None
 
     @property
     def now(self) -> float:
@@ -123,24 +113,6 @@ class FakeClock:
                     stack.enter_context(
                         patch.object(module, "asyncio", _FakeAsyncio(self))
                     )
-                    self.patched_asyncio = True
             yield self
         finally:
             stack.close()
-
-    def __enter__(self) -> "FakeClock":
-        if self._module is None:
-            raise RuntimeError(
-                "FakeClock needs module=... for the context-manager form; "
-                "otherwise use clock.patch(module)"
-            )
-        self._active = self.patch(self._module)
-        self._active.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        assert self._active is not None
-        try:
-            return bool(self._active.__exit__(exc_type, exc, tb))
-        finally:
-            self._active = None

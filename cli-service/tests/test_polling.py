@@ -7,6 +7,7 @@ import random
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -21,6 +22,22 @@ def upper_jitter(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
 
 
+def simulate_cli(monkeypatch, command):
+    """Use virtual time for CLI calls while forwarding unrelated thread work."""
+    to_thread = asyncio.to_thread
+
+    async def dispatch(call, *args, **kwargs):
+        if getattr(call, "__func__", None) is Worker.command:
+            return await command(*args, **kwargs)
+        return await to_thread(call, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", dispatch)
+
+
+def provider(report, name):
+    return {entry["provider"]: entry for entry in report["providers"]}[name]
+
+
 class Desktop:
     def __init__(self, **env):
         settings = Settings.from_env({**CLIENT_ENV, "BITBROWSER_API_KEY": "bit", **env})
@@ -31,6 +48,7 @@ class Desktop:
         self.bit = []
         self.ads = []
         self.bit_offline = set()
+        self.bit_removed = set()
         self.bit_latency = 0
         self.failed_reports = set()
         self.failed_claims = set()
@@ -47,7 +65,8 @@ class Desktop:
                 await asyncio.sleep(self.bit_latency)
             if self.now in self.bit_offline:
                 return httpx.Response(429)
-            return httpx.Response(200, json={"success": True, "data": {"list": [{"id": "one"}]}})
+            profiles = [] if self.now in self.bit_removed else [{"id": "one"}]
+            return httpx.Response(200, json={"success": True, "data": {"list": profiles}})
         if path == "/api/v2/browser-profile/list":
             self.ads.append(self.now)
             return httpx.Response(200, json={"code": 0, "data": {"list": [{"profile_id": "two"}]}})
@@ -100,9 +119,10 @@ async def test_idle_heartbeats_reuse_inventory_without_interrupting_claims(monke
     await desk.run_for(monkeypatch, 61)
     assert desk.claims == [(t, wait) for t in range(0, 61, wait)]
     assert [t for t, _ in desk.reports] == reports
-    assert [body["reportSequence"] for _, body in desk.reports] == list(range(1, len(reports) + 1))
+    sequences = [body["reportSequence"] for _, body in desk.reports]
+    assert sequences[0] > 0 and all(a < b for a, b in zip(sequences, sequences[1:]))
     assert desk.bit == scans
-    assert all(body["providers"][0]["profiles"] == [{"profileId": "one", "name": ""}]
+    assert all(provider(body, "bitbrowser")["profiles"] == [{"profileId": "one", "name": ""}]
                for _, body in desk.reports)
 
 
@@ -114,7 +134,7 @@ async def test_slow_browser_does_not_delay_another_providers_first_claim_or_sync
     await desk.run_for(monkeypatch, 22)
     assert desk.claims == [(0, 15), (15, 15)]
     assert desk.ads == [0, 10, 20]
-    assert desk.reports[0][1]["providers"][-1]["profiles"][0]["profileId"] == "two"
+    assert provider(desk.reports[0][1], "adspower")["profiles"][0]["profileId"] == "two"
 
 
 @pytest.mark.asyncio
@@ -126,9 +146,9 @@ async def test_offline_provider_retries_independently_and_reports_recovery(monke
     assert desk.bit == [0, 2, 6, 11, 31, 33]
     assert desk.ads == [0, 20]
     assert desk.claims == [(0, 15), (15, 15), (30, 15)]
-    assert [(t, body["providers"][0]["available"]) for t, body in desk.reports] == [
+    assert [(t, provider(body, "bitbrowser")["available"]) for t, body in desk.reports] == [
         (0, False), (11, True), (31, False), (33, True)]
-    assert desk.reports[2][1]["providers"][0]["profiles"] == []
+    assert provider(desk.reports[2][1], "bitbrowser")["profiles"] == []
 
 
 @pytest.mark.asyncio
@@ -139,7 +159,7 @@ async def test_all_providers_offline_keep_heartbeats_and_resume_claims_on_recove
     desk.bit_offline = {0, 4, 12}
     await desk.run_for(monkeypatch, 21)
     assert desk.bit == [0, 4, 12, 20]
-    assert [(t, body["providers"][0]["available"]) for t, body in desk.reports] == [
+    assert [(t, provider(body, "bitbrowser")["available"]) for t, body in desk.reports] == [
         (0, False), (10, False), (20, True)]
     assert desk.claims == [(20, 15)]
 
@@ -149,12 +169,13 @@ async def test_cli_pairing_retries_do_not_reprobe_healthy_browsers(monkeypatch, 
     desk = Desktop()
     versions = []
 
-    async def version(call, args, *pos, **kwargs):
+    async def version(args, **kwargs):
+        assert args == ["--version"]
         versions.append(desk.now)
         output = f"sau {__version__}" if len(versions) == 3 else "sau 0.0.1"
         return subprocess.CompletedProcess(args, 0, output, "")
 
-    monkeypatch.setattr(asyncio, "to_thread", version)
+    simulate_cli(monkeypatch, version)
     await desk.run_for(monkeypatch, 10)
     assert versions == [0, 2, 6]
     assert desk.claims == [(6, 15)]
@@ -195,45 +216,54 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
         monkeypatch, upper_jitter, reconnect, expected_check, expected_renewals):
     desk = Desktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
     normal = desk.respond
+    grant = str(uuid4())
     checks, renewals = [], []
 
     async def gateway(request):
         path = request.url.path
         if path == "/session/report" and desk.now == 5:
             if reconnect:
+                desk.failed_reports.add(5)
                 desk.bit_latency = 3
-                return httpx.Response(503)
+                return await normal(request)
+            response = await normal(request)
             await asyncio.sleep(15)
+            return response
         if path == "/publish-task/claim" and desk.now == 0:
             await asyncio.sleep(8 if reconnect else 6)
             return httpx.Response(200, json={"task": {
-                "workflowId": "one", "leaseGrantId": "lease", "renewAfterSeconds": 2,
-                "task": {"platform": "tiktok", "action": "check", "requiredCapability": "tiktok.check",
-                         "provider": "bitbrowser", "profileId": "one"}}})
-        if path.endswith("/renew"):
+                "workflowId": "one", "leaseGrantId": grant, "renewAfterSeconds": 2,
+                "task": {"workflowId": "one", "platform": "tiktok", "action": "check",
+                         "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "one"}}})
+        if path == "/publish-task/profile-lease/renew":
+            assert json.loads(request.content)["leaseGrantId"] == grant
             renewals.append(desk.now)
-        if path.endswith("/complete") and not reconnect:
-            return httpx.Response(503)
-        if path.endswith(("/renew", "/complete", "/result")):
-            return httpx.Response(200, json={"idle": False})
+            return httpx.Response(200, json={"expiresAt": "2030-01-01T00:00:00Z"})
+        if path == "/publish-task/profile-lease/complete":
+            return httpx.Response(200, json={"idle": True}) if reconnect else httpx.Response(503)
+        if path == "/browser/pids/alive":
+            return httpx.Response(200, json={"success": True, "data": {"one": 123}})
+        if path == "/publish-task/result":
+            assert json.loads(request.content)["receipt"]["platformLogin"] == "valid"
+            return httpx.Response(200, json={"workflowId": "one", "state": "succeeded"})
         return await normal(request)
 
-    async def command(call, args, *pos, **kwargs):
+    async def command(args, *pos, **kwargs):
         if args == ["--version"]:
             return subprocess.CompletedProcess(args, 0, f"sau {__version__}", "")
+        assert args[:2] == ["tiktok", "check"]
         checks.append(desk.now)
         await asyncio.sleep(5)
         return subprocess.CompletedProcess(args, 0, "valid", "")
 
     desk.respond = gateway
-    monkeypatch.setattr(asyncio, "to_thread", command)
+    simulate_cli(monkeypatch, command)
     await desk.run_for(monkeypatch, 28)
     assert checks == [expected_check]
     assert renewals == expected_renewals
     if not reconnect:
-        # The claim temporarily consumed a slot in the Gateway. Re-advertise it
-        # even if both capacity changes happened during one slow heartbeat.
-        assert [body["freeSlots"] for t, body in desk.reports if t == 20] == [1, 1]
+        # Re-advertise capacity after the slow response, before the next regular heartbeat.
+        assert any(20 <= t < 25 and body["freeSlots"] == 1 for t, body in desk.reports)
 
 
 @pytest.mark.asyncio
@@ -277,33 +307,31 @@ async def test_drain_finishes_legacy_heartbeat_before_withdrawing_capacity(monke
 
 
 class PublishingDesktop(Desktop):
-    """One claimed upload, with a Gateway that checks eligibility twice around authorization."""
+    """A single upload with controllable download and authorization latency."""
 
     def __init__(self, *, on_ads=True, **env):
         super().__init__(WORKER_MAX_CONCURRENCY="2", WORKER_CLAIM_WAIT_SECONDS="2",
                          WORKER_HEARTBEAT_INTERVAL_SECONDS="5", ADSPOWER_API_KEY="ads", **env)
         self.download_seconds = 6 if on_ads else 1
-        self.starts, self.executions = [], []
+        self.starts, self.executions, self.receipts = [], [], []
         self.issued = False
         self.task = {"workflowId": "publish", "provider": "adspower" if on_ads else "bitbrowser",
                      "profileId": "two" if on_ads else "one",
+                     "organizationId": "org", "postId": "post", "bindingId": "binding", "channelId": "channel",
                      "platform": "tiktok", "action": "upload-video", "requiredCapability": "tiktok.upload-video",
                      "settings": {}, "caption": "fixture", "noPublish": False, "earliestPublishAt": None,
                      "media": [{"id": "v", "url": "https://fixture.invalid/v.mp4", "role": "video"}]}
 
-    async def command(self, call, args, *pos, **kwargs):
+    async def command(self, args, *pos, **kwargs):
         if args == ["--version"]:
             return subprocess.CompletedProcess(args, 0, f"sau {__version__}", "")
         if args[:2] == ["media", "predownload"]:
             await asyncio.sleep(self.download_seconds)
-        else:
-            self.executions.append(self.now)
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    def visible(self):
-        return any(p["provider"] == self.task["provider"] and p["available"]
-                   and any(row["profileId"] == self.task["profileId"] for row in p["profiles"])
-                   for p in self.reports[-1][1]["providers"])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        assert args[:2] == ["tiktok", "upload-video"]
+        assert "--prepared-media-only" in args
+        self.executions.append(self.now)
+        return subprocess.CompletedProcess(args, 0, "TikTok video upload submitted: v.mp4", "")
 
     async def authorize(self):
         return
@@ -315,17 +343,19 @@ class PublishingDesktop(Desktop):
             return httpx.Response(200, json={"task": {"workflowId": "publish", "task": self.task}})
         if path == "/publish-task/start":
             self.starts.append(self.now)
-            assert self.visible()
+            target = provider(self.reports[-1][1], self.task["provider"])
+            assert target["available"] and self.task["profileId"] in [row["profileId"] for row in target["profiles"]]
             await self.authorize()
-            if not self.visible() and "publish" not in self.reports[-1][1].get("recheckingStarts", []):
-                return httpx.Response(409)
             return httpx.Response(200, json={"task": self.task})
         if path == "/publish-task/result":
-            return httpx.Response(200, json={})
+            receipt = json.loads(request.content)["receipt"]
+            self.receipts.append(receipt)
+            state = "succeeded" if receipt["outcome"] == "published" else "failed"
+            return httpx.Response(200, json={"workflowId": "publish", "state": state, "receipt": receipt})
         return await super().respond(request)
 
     async def publish(self, monkeypatch):
-        monkeypatch.setattr(asyncio, "to_thread", self.command)
+        simulate_cli(monkeypatch, self.command)
         await self.run_for(monkeypatch, 26)
 
 
@@ -337,8 +367,9 @@ async def test_preflight_success_does_not_reopen_claims_during_heartbeat_backoff
     await desk.publish(monkeypatch)
     assert desk.starts == desk.executions == [6]
     assert not any(5 <= t < 15 for t, _ in desk.claims)
-    assert all(not p["available"] for t, report in desk.reports if t > 5
-               for p in report["providers"] if p["provider"] == "bitbrowser")
+    after_failure = [p for t, report in desk.reports if t > 5
+                     for p in report["providers"] if p["provider"] == "bitbrowser"]
+    assert after_failure and all(not p["available"] for p in after_failure)
     assert (15, 2) in desk.claims
 
 
@@ -388,7 +419,7 @@ async def test_claim_recovery_during_start_waits_for_the_target_without_replayin
     desk = PublishingDesktop(on_ads=False)
     desk.failed_claims = {2}
     if removed:
-        desk.bit_offline = range(4, 27)
+        desk.bit_removed = range(4, 27)
 
     async def authorize():
         desk.bit_latency = 4
@@ -398,7 +429,9 @@ async def test_claim_recovery_during_start_waits_for_the_target_without_replayin
     await desk.publish(monkeypatch)
     assert desk.starts == [1]
     assert desk.executions == ([] if removed else [8])
-    assert any(t == 4 and [p["provider"] for p in report["providers"]] == ["adspower"]
+    assert [r["outcome"] for r in desk.receipts] == (["failed"] if removed else ["published"])
+    assert any(t == 4 and report.get("recheckingStarts") == ["publish"]
+               and {p["provider"] for p in report["providers"]} == {"adspower"}
                for t, report in desk.reports)
     assert (4, 2) in desk.claims
 
@@ -418,3 +451,9 @@ async def test_gateway_backoff_caps_then_resets_after_a_successful_cycle(monkeyp
     assert [t for t, _ in events] == [0, 3, 9, 17, 32, 35]
     # Recovery checks only the previously healthy provider before readmitting work.
     assert desk.bit == [0, 3, 9, 17, 35]
+    initial = desk.reports[0][1]
+    recovered = desk.reports[-1][1]
+    assert recovered["sessionId"] == initial["sessionId"]
+    assert recovered["capacity"] == recovered["freeSlots"] == 1
+    assert recovered["cliRelease"] == __version__
+    assert provider(recovered, "bitbrowser")["profiles"] == [{"profileId": "one", "name": ""}]

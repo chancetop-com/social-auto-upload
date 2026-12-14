@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import io
 import os
@@ -16,6 +15,7 @@ import sau_cli
 from sau_commands import browser as browser_command
 from sau_commands import youtube as youtube_command
 from sau_commands import multilogin
+from utils.base_social_media import get_supported_social_media
 from tests.fakes import FakeMultiloginClient
 from utils.errors import LoginRequiredError, RateLimitedError, UsageError
 from utils.multilogin import MultiloginTarget
@@ -31,80 +31,13 @@ class _FakePlaywrightContext:
         return False
 
 
-def _subparser(parser: argparse.ArgumentParser, platform: str, action: str | None = None):
-    for item in parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            if platform in item.choices:
-                platform_parser = item.choices[platform]
-                if action is None:
-                    return platform_parser
-                for nested in platform_parser._actions:
-                    if isinstance(nested, argparse._SubParsersAction):
-                        return nested.choices[action]
-    raise AssertionError(f"parser not found: {platform}/{action}")
-
-
-def _action_names(platform: str) -> list[str]:
-    platform_parser = _subparser(sau_cli.build_parser(), platform)
-    for item in platform_parser._actions:
-        if isinstance(item, argparse._SubParsersAction):
-            return list(item.choices)
-    return []
-
-
-def _option_strings(parser: argparse.ArgumentParser) -> set[str]:
-    return set(parser._option_string_actions)
-
-
 class ActivationTests(unittest.TestCase):
-    def test_unset_token_means_local_mode(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("MLX_API_TOKEN", None)
-            self.assertFalse(multilogin.multilogin_enabled())
-
-    def test_empty_token_means_local_mode(self):
-        with patch.dict(os.environ, {"MLX_API_TOKEN": ""}):
-            self.assertFalse(multilogin.multilogin_enabled())
-
-    def test_whitespace_token_means_local_mode(self):
-        with patch.dict(os.environ, {"MLX_API_TOKEN": "   \t\n"}):
-            self.assertFalse(multilogin.multilogin_enabled())
-
-    def test_non_empty_token_means_multilogin_mode(self):
-        with patch.dict(os.environ, {"MLX_API_TOKEN": SENTINEL_TOKEN}):
-            self.assertTrue(multilogin.multilogin_enabled())
-
-
-class ParserContractTests(unittest.TestCase):
-    def test_every_check_accepts_runtime_flags(self):
-        parser = sau_cli.build_parser()
-        for platform in sau_cli.PLATFORMS:
-            if "check" not in _action_names(platform):
-                continue
-            with self.subTest(platform=platform):
-                options = _option_strings(_subparser(parser, platform, "check"))
-                self.assertIn("--headed", options)
-                self.assertIn("--headless", options)
-
-    def test_account_is_required_only_for_explicit_local_reset(self):
-        parser = sau_cli.build_parser()
-        for platform in sau_cli.PLATFORMS:
-            for action in _action_names(platform):
-                action_parser = _subparser(parser, platform, action)
-                account_action = action_parser._option_string_actions.get("--account")
-                if account_action is None:
-                    continue
-                with self.subTest(platform=platform, action=action):
-                    self.assertEqual(account_action.required, action == "reset-profile")
-
-    def test_parse_check_without_account_keeps_flags(self):
-        args = sau_cli.build_parser().parse_args(
-            ["youtube", "check", "--folder-id", "folder", "--profile-id", "profile"]
-        )
-        self.assertIsNone(args.account)
-        self.assertEqual(args.folder_id, "folder")
-        self.assertEqual(args.profile_id, "profile")
-        self.assertFalse(args.headless)
+    def test_only_a_nonblank_token_enables_multilogin(self):
+        for token, enabled in ((None, False), ("", False), ("  \t\n", False), (SENTINEL_TOKEN, True)):
+            env = {} if token is None else {"MLX_API_TOKEN": token}
+            with self.subTest(token=token), patch.dict(os.environ, env, clear=True):
+                self.assertIs(multilogin.multilogin_enabled(), enabled)
+                self.assertEqual(browser_command.active_mode(), "multilogin" if enabled else None)
 
 
 class HelperTests(unittest.TestCase):
@@ -193,10 +126,8 @@ class UsageAndExitCodeTests(unittest.TestCase):
         return code, err.getvalue()
 
     def test_local_missing_account_exits_2_for_every_login_and_check(self):
-        for platform in sau_cli.PLATFORMS:
+        for platform in get_supported_social_media():
             for action in ("check", "login"):
-                if action not in _action_names(platform):
-                    continue
                 with self.subTest(platform=platform, action=action):
                     code, err = self._run([platform, action])
                     self.assertEqual(code, 2)
@@ -253,13 +184,7 @@ class UsageAndExitCodeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
     def test_mlx_login_rejected_exits_1(self):
-        platforms = [
-            platform
-            for platform in sau_cli.PLATFORMS
-            if "login" in _action_names(platform)
-        ]
-        self.assertIn("youtube", platforms)
-        for platform in platforms:
+        for platform in get_supported_social_media():
             with self.subTest(platform=platform):
                 code, err = self._run([platform, "login"], SENTINEL_TOKEN)
                 self.assertEqual(code, 1)

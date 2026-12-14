@@ -112,17 +112,6 @@ class ActivationTests(unittest.TestCase):
                         browser_command.managed_enabled(), expected is not None
                     )
 
-    def test_each_single_credential_selects_its_provider(self):
-        cases = (
-            ({"BITBROWSER_API_KEY": KEY}, "bitbrowser"),
-            ({"ADSPOWER_API_KEY": "adspower-key"}, "adspower"),
-            ({"MLX_API_TOKEN": "mlx-token"}, "multilogin"),
-        )
-        for env, expected in cases:
-            with self.subTest(env=env):
-                with _env(**env):
-                    self.assertEqual(browser_command.active_mode(), expected)
-
     def test_bitbrowser_base_alone_does_not_activate_or_warn(self):
         with _env(BITBROWSER_API_BASE="http://127.0.0.1:9999"):
             with redirect_stderr(io.StringIO()) as err:
@@ -210,32 +199,14 @@ class ConflictTests(unittest.TestCase):
         self.assertIn(CONFLICT_BITBROWSER_ADSPOWER, err)
         self.assertNotIn("不支持 CLI 登录", err)
 
-    def test_help_keeps_argparse_semantics_with_conflicting_credentials(self):
-        with _env(
-            ADSPOWER_API_KEY="ads-sentinel", BITBROWSER_API_KEY=KEY
-        ):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["--help"])
-        self.assertEqual(ctx.exception.code, 0)
-
-    def test_unknown_subcommand_keeps_argparse_semantics_with_conflict(self):
-        with _env(
-            ADSPOWER_API_KEY="ads-sentinel", BITBROWSER_API_KEY=KEY
-        ):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["not-a-platform"])
-        self.assertEqual(ctx.exception.code, 2)
-
-    def test_missing_required_argument_keeps_argparse_semantics_with_conflict(self):
-        with _env(
-            ADSPOWER_API_KEY="ads-sentinel", BITBROWSER_API_KEY=KEY
-        ):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["youtube", "upload-video"])
-        self.assertEqual(ctx.exception.code, 2)
+    def test_argument_parsing_precedes_credential_validation(self):
+        cases = [(["--help"], 0), (["not-a-platform"], 2), (["youtube", "upload-video"], 2)]
+        with _env(ADSPOWER_API_KEY="ads-sentinel", BITBROWSER_API_KEY=KEY):
+            for argv, expected in cases:
+                with self.subTest(argv=argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        sau_cli.main(argv)
+                    self.assertEqual(ctx.exception.code, expected)
 
 
 class BaseValidationTests(unittest.TestCase):
@@ -506,13 +477,6 @@ class ParameterMatrixTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("比特浏览器模式不支持 CLI 登录", err)
                 self.assertIn("指定 Profile", err)
-
-    def test_login_with_explicit_profile_is_an_argparse_error(self):
-        with _env(BITBROWSER_API_KEY=KEY):
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    sau_cli.main(["youtube", "login", "--profile-id", PROFILE])
-        self.assertEqual(ctx.exception.code, 2)
 
     def test_local_only_actions_still_require_account(self):
         platforms = {

@@ -4,7 +4,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import sau_cli
 from sau_commands import arguments
 from sau_commands.xiaohongshu import XiaohongshuVideoUploadRequest, _build_video_uploader
 from uploader.base_video import BaseVideoUploader
@@ -150,44 +149,6 @@ class NotBeforeArgumentTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(arguments.not_before_value(raw), expected)
 
-    def test_every_upload_command_exposes_the_flag(self):
-        parser = sau_cli.build_parser()
-        upload_parsers = [
-            candidate
-            for candidate in self._iter_parsers(parser)
-            if candidate.prog.rsplit(" ", 1)[-1].startswith("upload-")
-        ]
-        self.assertGreater(len(upload_parsers), 10)
-        for candidate in upload_parsers:
-            options = {
-                option
-                for action in candidate._actions
-                for option in action.option_strings
-            }
-            self.assertIn("--not-before", options, candidate.prog)
-
-    def test_upload_parser_reads_not_before(self):
-        import tempfile
-
-        parser = sau_cli.build_parser()
-        with tempfile.NamedTemporaryFile(suffix=".mp4") as video:
-            args = parser.parse_args(
-                [
-                    "xiaohongshu",
-                    "upload-video",
-                    "--file",
-                    video.name,
-                    "--title",
-                    "hello",
-                    "--not-before",
-                    "2026-12-01T00:30:00Z",
-                ]
-            )
-        self.assertEqual(
-            args.not_before,
-            datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc),
-        )
-
     def test_request_value_reaches_uploader(self):
         target = datetime(2026, 12, 1, 8, 30, tzinfo=timezone.utc)
         request = XiaohongshuVideoUploadRequest(
@@ -201,14 +162,6 @@ class NotBeforeArgumentTests(unittest.TestCase):
         )
         app = _build_video_uploader(request)
         self.assertEqual(app.publish_not_before, target)
-
-    @staticmethod
-    def _iter_parsers(parser):
-        yield parser
-        for action in parser._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                for sub_parser in action.choices.values():
-                    yield from NotBeforeArgumentTests._iter_parsers(sub_parser)
 
 
 if __name__ == "__main__":
