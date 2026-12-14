@@ -29,7 +29,7 @@ Desktop requests use the Kiosk / Location Hub headers `x-timestamp` (epoch milli
 | Scope | Method and path | Request and response |
 | --- | --- | --- |
 | Desktop | `POST /session` | Exchange `{device_id, version, token?}` (HMAC-signed) for `201 {"token"}` persisted in `sessions`. A known token is refreshed, including onto a different `device_id`. |
-| Desktop | `POST /session/report` | Replace the full runtime session report. Returns `sessionId` and database-generated `lastContactAt`. |
+| Desktop | `POST /session/report` | Replace the full runtime session report. Returns `sessionId`, database-generated `lastContactAt` and the accepted `reportSequence` when supplied. |
 | Desktop | `POST /session/{sessionId}/self-check` | Select `{provider,profileId,platform}` for a dedicated self-check session. Returns its pending occurrence. |
 | Desktop | `POST /publish-task/claim` | Send `{sessionId,waitSeconds}` with a 0–30 second wait. Returns `{"task":null}` or `{"task": occurrence}` after claim commit. |
 | Desktop | `POST /publish-task/start` | Send `{workflowId,sessionId,preparedMedia,mediaFailed}` after collecting the claimed manifest. `{prepare: updatedTask}` requests fresh media. Only `{task: latestAuthorizedTask}` grants the single publish invocation. |
@@ -41,6 +41,10 @@ Desktop requests use the Kiosk / Location Hub headers `x-timestamp` (epoch milli
 | Internal | `GET /internal/browser-windows` | Return `{count, windows}` where each window is `{provider, profileId, name}`: the freshest report per provider and profile ID from worker sessions inside the online window. Self-check sessions and unavailable providers are excluded; a busy worker still contributes. |
 
 A normal session uses `mode="worker"`. The operator command uses `mode="self-check"`. Reconnection preserves the process’s UUID. A new process creates a different one. A report contains `sessionId`, `mode`, `release`, `cliRelease`, `preparedStarts`, `capacity`, `freeSlots`, `capabilities` and `providers`. Each capability is a `{platform,action}` pair. Each provider is `{provider,available,profiles:[{profileId,name}]}`. An unavailable provider has an empty list. The four check platforms are `rednote`, `xiaohongshu`, `tiktok` and `instagram`.
+
+Workers can send a positive integer `reportSequence` that increases with each report in the same session. Once the Gateway accepts a numbered report, it rejects lower, duplicate or missing sequence numbers for that session with HTTP 409. A delayed heartbeat cannot overwrite a newer inventory or capacity update. Older workers can continue to send unnumbered reports in their own sessions. The sequence lives in the existing JSON report and requires no schema migration.
+
+While reconnecting, a worker omits unconfirmed providers from its inventory. The optional `recheckingStarts` list identifies workflows already requesting authorization. It preserves the window check made at reservation only while the corresponding provider is absent during that request. It cannot qualify a new claim or reservation, override a confirmed removal, or replace the identity, lease and capability checks. The worker waits for the target window to be confirmed before invoking the CLI.
 
 A desktop that omits `preparedStarts` or reports `false` is eligible for matching checks. Publishing requires `preparedStarts=true` on the claiming worker.
 

@@ -55,6 +55,8 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 
 也可选择 `adspower` 或 `bitbrowser,adspower`。需要时设置 `BITBROWSER_API_KEY`、`ADSPOWER_API_KEY`；缺少已选提供方的 Key 时安装器会在本机提示输入。Local API 默认使用回环地址上的 54345（比特浏览器）和 50325（AdsPower）端口，覆盖变量分别为 `BITBROWSER_API_BASE`、`ADSPOWER_API_BASE`。若客户端安装在自定义路径，设置 `BITBROWSER_APP_PATH` 或 `ADSPOWER_APP_PATH` 为实际 EXE 的完整路径，例如 `$env:BITBROWSER_APP_PATH = 'D:\Apps\BitBrowser\BitBrowser.exe'`。默认 Gateway 是 `https://publish-task-gateway-web-api.connexup-dev.net`，通过 `SAU_GATEWAY_URL` 覆盖；默认容量 1，通过 `WORKER_MAX_CONCURRENCY` 调整。安装及重启保存本用户设置。
 
+默认情况下，任务领取最多等待 15 秒，心跳间隔 30 秒（可设 1–59 秒），各浏览器独立刷新窗口清单，默认间隔 60 秒。可按[轮询与重试配置](README.md#worker-polling)在安装目录的 `state\.env` 中调整，重启 worker 后生效。执行 `restart` 时由终端传入的六项时间参数只覆盖本次启动，不写入配置文件。
+
 ## 登录、自检和状态
 
 安装器打印根目录和监督进程 PID，注册当前用户的登录触发任务（任务计划程序中名称以 `net.connexup.social-auto-upload.` 开头）。任务使用交互式令牌和普通权限，登录前等待，登录后启动所选客户端并轮询 Local API。锁屏期间继续运行。睡眠期间暂停，唤醒和网络重连后重新盘点窗口与占用，每个已就绪提供方都可独立接单。

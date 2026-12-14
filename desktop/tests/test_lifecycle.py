@@ -47,7 +47,7 @@ def test_launchctl_fixture_rejects_duplicate_plist_labels(tmp_path):
 
 
 @pytest.fixture
-def installation(tmp_path):
+def installation(tmp_path, request):
     root = tmp_path / "Worker root"
     runtime = root / "program/runtime"
     venv.EnvBuilder(symlinks=True).create(runtime)
@@ -100,6 +100,7 @@ def installation(tmp_path):
             elif self.path == "/publish-task/claim":
                 reply = {"task": None}
                 with local.mutex:
+                    local.waits.append(data["waitSeconds"])
                     local.poll_sessions.add(data["sessionId"])
                     if local.pending:
                         local.pending = False
@@ -142,19 +143,20 @@ def installation(tmp_path):
     local = SimpleNamespace(ready=False, online=True, pending=False, reports=[], claims=[], starts=[],
                             results=[], leased=False, leases=[], poll_sessions=set(), mutex=threading.Lock(), ack=threading.Event(),
                             poll_entered=threading.Event(), allow_poll=threading.Event())
+    local.waits = []
     local.allow_poll.set()
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as http:
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         url = "http://127.0.0.1:" + str(http.server_port)
         config = {"SAU_GATEWAY_URL": url, **CREDENTIALS, "BITBROWSER_API_KEY": "test",
-                  "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser"}
+                  "BITBROWSER_API_BASE": url, "SAU_PROVIDERS": "bitbrowser", **getattr(request, "param", {})}
         (root / "state/.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
-        def control(*args, wait=True, install_root=root):
+        def control(*args, wait=True, install_root=root, overrides=None):
             py = install_root / "program/runtime/bin/python"
             command = ([py, "-IB", "-m", "sau_worker.desktop"] if args[0].startswith("_")
                        else [install_root / "cli-service"])
-            p = subprocess.Popen([*command, *args], env=env, cwd=install_root,
+            p = subprocess.Popen([*command, *args], env={**env, **(overrides or {})}, cwd=install_root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if not wait:
                 return p
@@ -175,6 +177,20 @@ def installation(tmp_path):
             with contextlib.suppress(Exception):
                 control("stop")
             http.shutdown()
+
+
+@pytest.mark.parametrize("installation", [{"WORKER_CLAIM_WAIT_SECONDS": "7"}], indirect=True)
+def test_restart_forwards_timing_overrides_for_one_supervisor_only(installation):
+    root, api, cli = installation
+    api.ready = True
+    cli("restart", overrides={"WORKER_CLAIM_WAIT_SECONDS": "23"})
+    wait_for(lambda: api.waits)
+    assert api.waits[0] == 23
+    cli("stop")
+    api.waits.clear()
+    cli("start")
+    wait_for(lambda: api.waits)
+    assert api.waits[0] == 7
 
 
 def test_stop_waits_through_authorized_publish_and_result_then_allows_next_login(installation):
@@ -316,6 +332,8 @@ def test_stop_withdraws_slots_while_existing_long_poll_is_still_open(installatio
         stopping.wait(8)
 
 
+# Exercise sleep/wake inventory changes within the fixture's 12-second observation window.
+@pytest.mark.parametrize("installation", [{"WORKER_PROFILE_SYNC_INTERVAL_SECONDS": "2"}], indirect=True)
 def test_wake_rechecks_profiles_and_capacity_within_the_same_login(installation):
     root, api, cli = installation
     api.ready = True

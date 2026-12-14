@@ -16,6 +16,23 @@ def wait_for(fn, timeout=12):
     pytest.fail(f"Timed out waiting for {fn}")
 
 
+def test_start_waits_for_new_supervisor_to_read_timing_overrides(tmp_path, monkeypatch):
+    from sau_worker import supervisor
+    from sau_worker.state import lock, write
+
+    state = tmp_path / "state"
+    state.mkdir()
+    write(state / "supervisor.json", {"pid": 123, "pollingStartId": "previous"})
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def acknowledge(root, *, start):
+        write(state / "supervisor.json", {"pid": 456, "pollingStartId": "current"})
+
+    monkeypatch.setattr(supervisor, "native_login", acknowledge)
+    with lock(state / "supervisor.lock"):
+        assert supervisor.start(tmp_path, polling_start_id="current")["pid"] == 456
+
+
 def test_restart_delays_reset_only_after_ten_stable_minutes():
     from sau_worker.supervisor import Backoff
     retry = Backoff()

@@ -21,6 +21,8 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 root = Path(__file__).parent
 if sys.argv[1:3] == ["media", "predownload"] and "--wait" in sys.argv:
+    with (root / "prepared").open("a") as output:
+        print("ready", file=output)
     sys.exit(0)
 with (root / "calls").open("a", encoding="utf-8") as output:
     print(json.dumps({"argv": sys.argv[1:], "credentials": sorted(k for k in os.environ
@@ -45,7 +47,8 @@ sys.exit(result["code"])
 
 async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
                   output="TikTok video upload submitted: video.mp4", error="", start_status=200,
-                  options=None, lost_start=False, aliases="operator-selected", selection=None, latest_edit=None):
+                  options=None, lost_start=False, aliases="operator-selected", selection=None, latest_edit=None,
+                  remove_after_download=None):
     root = script.parent
     (root / "controlled-result").write_text(json.dumps({"code": code, "stdout": output, "stderr": error}))
     workflow = "scheduled/shop|first"
@@ -68,7 +71,13 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
     def gateway(request):
         body = json.loads(request.content)
         if request.url.host == "127.0.0.1":
+            if request.url.path == "/api/v2/browser-profile/list":
+                assert not reports, "publishing on BitBrowser should respect AdsPower's retry deadline"
+                return httpx.Response(503)
             assert request.url.path == "/browser/list"
+            if (remove_after_download and (root / "prepared").exists()
+                    and len((root / "prepared").read_text().splitlines()) >= remove_after_download):
+                return httpx.Response(200, json={"success": True, "data": {"list": []}})
             return httpx.Response(200, json={"success": True, "data": {
                 "list": [{"id": "operator-selected", "name": "test"}]}})
         if request.url.path == "/session":
@@ -83,6 +92,8 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
         if path == "/publish-task/claim":
             return httpx.Response(200, json={"task": {"workflowId": workflow, "task": task}})
         if path == "/publish-task/start":
+            if remove_after_download and not reports[-1]["providers"][0]["profiles"]:
+                return httpx.Response(409)  # Gateway declines an ineligible desktop before starting.
             if start_status == 200 and not lost_start and body["preparedMedia"] != latest["media"]:
                 return httpx.Response(200, json={"prepare": latest})
             starts.append({key: body[key] for key in ("workflowId", "sessionId")})
@@ -97,6 +108,7 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
 
     config = Settings.from_env({**CLIENT_ENV, "SAU_GATEWAY_URL": "https://gateway.test",
                                 "BITBROWSER_API_KEY": "fixture-local",
+                                "ADSPOWER_API_KEY": "fixture-ads" if remove_after_download else "",
                                 "SAU_DEV_CHROME_ALIASES": aliases})
     config = replace(config, cli=(sys.executable, str(script)))
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
@@ -105,11 +117,23 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
         record = await worker.claim(0)
         try:
             await worker.finish(record)
-        except httpx.HTTPError:
-            if start_status == 200 and not lost_start:
+        except httpx.HTTPError as exc:
+            if start_status == 200 and not lost_start and not remove_after_download:
                 raise
+            if remove_after_download:
+                assert isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409
     calls = root / "calls"
     return reports, starts, receipts, [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("download", [1, 2])
+async def test_publish_rechecks_target_after_each_media_download(child, download):
+    reports, starts, receipts, calls = await desktop(child, provider="bitbrowser", remove_after_download=download)
+    assert reports[0]["providers"][0]["profiles"]
+    assert len((child.parent / "prepared").read_text().splitlines()) == download
+    assert reports[-1]["providers"][0]["profiles"] == []
+    assert not starts and not receipts and not calls
 
 
 @pytest.mark.asyncio

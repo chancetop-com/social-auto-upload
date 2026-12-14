@@ -95,6 +95,8 @@ if sys.argv[0].endswith("sau_cli.py"):
         latest = task
         (root / "slow").touch()
     def gateway(request):
+        if request.url.path == "/session":
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
         if request.url.path == "/publish-task/start":
             starts.append(json.loads(request.content))
             if not bound:

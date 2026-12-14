@@ -45,6 +45,27 @@ def test_retired_version_fields_are_ignored_for_wire_compatibility(gateway):
     assert claimed["task"]["workflowId"] == "retired-fields"
 
 
+def test_delayed_reports_cannot_restore_old_capacity_or_removed_profiles(gateway):
+    session = str(uuid4())
+    path = "/internal/sessions/" + session
+    original = {"sessionId": session, "release": "0.1.0", "capacity": 1, "freeSlots": 0,
+                "capabilities": [], "providers": [
+                    {"provider": "bitbrowser", "available": True, "profiles": [{"profileId": "old", "name": "Old"}]}]}
+    # Unnumbered workers may continue reporting as before.
+    for _ in range(2):
+        gateway.public.post("/session/report", json=original).raise_for_status()
+    latest = {**original, "reportSequence": 3, "freeSlots": 1, "providers": []}
+    response = gateway.public.post("/session/report", json=latest)
+    assert response.json()["reportSequence"] == 3
+    for stale in ({"reportSequence": 2}, {"reportSequence": 3}, {}):
+        assert gateway.public.post("/session/report", json={**original, **stale}).status_code == 409
+    saved = gateway.internal.get(path).json()
+    assert saved["freeSlots"] == 1 and saved["providers"] == []
+    assert saved["lastContactAt"] == response.json()["lastContactAt"]
+    gateway.public.post("/session/report", json={**original, "reportSequence": 4}).raise_for_status()
+    assert gateway.internal.get(path).json()["freeSlots"] == 0
+
+
 def test_one_reported_free_slot_bounds_concurrent_claims(gateway):
     session = str(uuid4())
     report = {"sessionId": session, "release": "0.1.0", "capacity": 3, "freeSlots": 1,

@@ -77,6 +77,50 @@ def start_upload(gateway, identity, task, machine=MACHINES[0]):
                                auth=desktop_auth(machine))
 
 
+@pytest.mark.parametrize("state, expected", [("pending", 200), ("removed", 409), ("different", 409)])
+def test_only_a_reserved_start_survives_a_pending_inventory_recheck(postiz, gateway, state, expected, monkeypatch):
+    from sau_gateway.database import Store
+
+    task = {**video("recheck"), "provider": "bitbrowser"}
+    session = register(gateway)
+    report = gateway.internal.get("/internal/sessions/" + session).json()
+    report["providers"][0]["provider"] = "bitbrowser"
+    gateway.public.post("/session/report", json=report).raise_for_status()
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    assert claim(gateway, session)["task"] == task
+    postiz[1]["task"] = task
+    original = Store.start
+
+    def during_authorization(store, body, latest, **kwargs):
+        pending = ["other"] if state == "different" else ["recheck"]
+        if state == "removed":
+            report["providers"][0]["profiles"] = []
+        else:
+            report["providers"] = []
+        gateway.public.post("/session/report", json={**report, "recheckingStarts": pending}).raise_for_status()
+        return original(store, body, latest, **kwargs)
+
+    monkeypatch.setattr(Store, "start", during_authorization)
+    identity = {"sessionId": session, "workflowId": task["workflowId"]}
+    assert start_upload(gateway, identity, task).status_code == expected
+    assert start_upload(gateway, identity, task).status_code == 409
+
+
+def test_pending_inventory_cannot_replace_the_initial_reservation_check(postiz, gateway):
+    task = {**video("not-reserved"), "provider": "bitbrowser"}
+    session = register(gateway)
+    report = gateway.internal.get("/internal/sessions/" + session).json()
+    report["providers"][0]["provider"] = "bitbrowser"
+    gateway.public.post("/session/report", json=report).raise_for_status()
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    assert claim(gateway, session)["task"] == task
+    gateway.public.post("/session/report", json={**report, "providers": [],
+                                                "recheckingStarts": [task["workflowId"]]}).raise_for_status()
+    identity = {"sessionId": session, "workflowId": task["workflowId"]}
+    assert start_upload(gateway, identity, task).status_code == 409
+    assert not postiz[0]
+
+
 def test_publish_claim_requires_a_desktop_that_can_confirm_prepared_media(gateway):
     task = video("mixed-desktop-releases")
     gateway.internal.post("/internal/occurrences", json=task).raise_for_status()

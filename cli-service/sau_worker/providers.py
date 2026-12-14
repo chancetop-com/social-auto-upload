@@ -1,7 +1,81 @@
+import asyncio
+import time
+
 import httpx
+
+from .polling import Retry, wait_for_change
 
 
 DEFAULT_BASES = {"bitbrowser": "http://127.0.0.1:54345", "adspower": "http://127.0.0.1:50325"}
+
+
+class ProviderProbe:
+    """One provider's cache, refresh deadline and serialized Local API calls."""
+
+    def __init__(self, client, name, connection, policy, changed):
+        self.client = client
+        self.name = name
+        self.connection = connection
+        self.interval = policy.profile_sync_interval
+        self.retry = Retry(policy.retry_initial, policy.provider_retry_max)
+        self.changed = changed
+        self.lock = asyncio.Lock()
+        self.entry = None
+        self.reschedule = asyncio.Event()
+        self.revision = 0
+        self.checked_at = None
+
+    def invalidate(self):
+        """Withdraw old windows immediately. Keep an offline provider's retry deadline."""
+        if self.entry is None or self.entry["available"]:
+            self.entry = None
+            self.revision += 1
+
+    def recheck(self, now):
+        if self.entry is None or self.checked_at < now:
+            self.invalidate()
+        if self.entry is None:
+            self.reschedule.set()
+
+    async def visible(self, profile_id):
+        """A committed claim may arrive while its inventory is being reconfirmed."""
+        if self.entry is None:
+            await self.refresh(scheduled=True)
+        return self.entry["available"] and any(p["profileId"] == profile_id for p in self.entry["profiles"])
+
+    async def refresh(self, *, scheduled=False):
+        async with self.lock:
+            started = time.monotonic()
+            if scheduled and self.entry is not None and started < self.retry.due:
+                return
+            previous_due = self.retry.due
+            periodic = previous_due if self.entry is None or self.entry["available"] else 0
+            while True:
+                version = self.revision
+                result = await inventory(self.client, self.name, *self.connection)
+                if self.revision == version:
+                    break
+                # A reconnect overtook this request. Never authorize from its old data.
+                started = time.monotonic()
+            self.checked_at = started
+            if result["available"]:
+                self.retry.succeeded(self.interval)
+                if periodic > time.monotonic():
+                    self.retry.due = min(self.retry.due, periodic)
+            else:
+                self.retry.failed()
+            if not scheduled and self.retry.due != previous_due:
+                # A failed pre-start check may bring the next probe forward.
+                self.reschedule.set()
+            if result != self.entry:
+                self.entry = result
+                self.changed.set()
+
+    async def watch(self):
+        while True:
+            self.reschedule.clear()
+            await self.refresh(scheduled=True)
+            await wait_for_change(self.reschedule, self.retry.due - time.monotonic())
 
 
 async def inventory(client, name, base, key):

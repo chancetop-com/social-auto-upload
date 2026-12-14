@@ -54,6 +54,8 @@ class Session(WireModel):
     installation: Installation | None = None
     mode: Literal["worker", "self-check"] = "worker"
     sessionId: UUID
+    reportSequence: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)] | None = None
+    recheckingStarts: list[Identifier] = Field(default_factory=list)
     cliRelease: Identifier | None = None
     release: Identifier
     preparedStarts: StrictBool = False

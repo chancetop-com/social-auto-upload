@@ -1,5 +1,6 @@
 """Control the paired runtime inside a user-level desktop install."""
 import csv
+from contextlib import ExitStack
 import errno
 from importlib.metadata import version
 import json
@@ -10,11 +11,12 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from dotenv import dotenv_values, load_dotenv
 
 from . import __version__
-from .state import atomic_write, lock, read, write
+from .state import atomic_write, held, lock, read, write
 from .host import write_host
 from .rollout import assignment_for, ensure_machine_id, prepare_legacy_runtime_link, macos_python_directory, verify_image
 from . import volume_login
@@ -22,10 +24,12 @@ from .login import activate_app_login, label, native_login, stop_app_login
 from .supervisor import claimed_worker, drain, interpreter, local_status, start, supervise
 from .__main__ import main as worker_main
 from .providers import DEFAULT_BASES
+from .polling import POLLING_KEYS, Polling, timing_overrides
 from .worker import Settings
 
 
 CONFIG_KEYS = {
+    *POLLING_KEYS,
     "SAU_RELEASE_CHECK_PROVIDER", "SAU_RELEASE_CHECK_PROFILE", "SAU_RELEASE_CHECK_PLATFORM",
     "SAU_GATEWAY_URL", "SAU_GATEWAY_CA_FILE", "SAU_CLIENT_ID", "SAU_CLIENT_SECRET",
     "WORKER_MAX_CONCURRENCY", "SAU_PROVIDERS", "SAU_DEV_CHROME_ALIASES",
@@ -318,6 +322,8 @@ def main():
     if args == ["status"]:
         print(json.dumps(desktop_status(root)))
         return 0
+    # Capture only caller overrides, before loading the operator's persistent defaults.
+    timers = timing_overrides(os.environ)
     apply_settings(root)
     state = root / "state"
     if args == ["_probe-install"]:
@@ -339,10 +345,13 @@ def main():
         return claimed_worker(root, args[1])
     controls = (["start"], ["stop"], ["disable"], ["enable"], ["restart"], ["restart", "--force"], ["uninstall"])
     if args in controls:
+        if args[0] in {"start", "enable", "restart"}:
+            Polling.from_env(os.environ)
         force = args == ["restart", "--force"]
         if force:
             drain(root, force=True)
-        with lock(state / "control.lock") as acquired:
+        with ExitStack() as launch, ExitStack() as control:
+            acquired = control.enter_context(lock(state / "control.lock"))
             if not acquired:
                 raise ValueError("Another desktop maintenance operation is active")
             if args == ["uninstall"]:
@@ -376,12 +385,22 @@ def main():
                 (state / "disabled").unlink(missing_ok=True)
             if args[0] not in {"start", "enable", "restart"}:
                 return 0
-            if sys.platform != "darwin" or (state / "disabled").exists() or (state / "uninstalled").exists():
-                print(json.dumps(start(root)))
-                return 0
-            login_generation = activate_app_login(root)
-        # Consent can wait for a user. Allow stop/disable to cancel this start.
-        print(json.dumps(start(root, login_generation=login_generation)))
+            # Native login jobs do not inherit the invoking terminal's environment.
+            # Keep the handoff live only until this supervisor acknowledges startup.
+            polling_start_id = None
+            if timers and not held(state / "supervisor.lock"):
+                if not launch.enter_context(lock(state / "polling-start.lock")):
+                    raise ValueError("Another desktop start is active")
+                path = state / "polling-start.json"
+                polling_start_id = uuid4().hex
+                write(path, {"id": polling_start_id, "timers": timers})
+                launch.callback(path.unlink, missing_ok=True)
+            login_generation = None
+            if sys.platform == "darwin" and not (state / "disabled").exists() and not (state / "uninstalled").exists():
+                login_generation = activate_app_login(root)
+                # Consent can wait for a user. Allow stop/disable to cancel this start.
+                control.close()
+            print(json.dumps(start(root, login_generation=login_generation, polling_start_id=polling_start_id)))
         return 0
     result = worker_main()
     if args and args[0] == "check" and result == 0:

@@ -12,6 +12,7 @@ from . import volume_login
 from .login import label, native_login, persist_app_login, retire_legacy_jobs, start_browsers
 from .state import held, lock, read, write
 from .worker import Settings
+from .polling import STATUS_EXPIRY_SECONDS, timing_overrides
 from .rollout import complete_legacy_runtime, start_monitor
 
 
@@ -123,6 +124,10 @@ def supervise(root):
                   "lastExit": read(status_file).get("lastExit"), "nextAttempt": None}
         if login_generation:
             status["volumeLoginGeneration"] = login_generation
+        if held(state / "polling-start.lock"):
+            handoff = read(state / "polling-start.json")
+            os.environ.update(timing_overrides(handoff.get("timers", {})))
+            status["pollingStartId"] = handoff.get("id")
         write(status_file, status)
         quitting = False
 
@@ -195,7 +200,8 @@ def local_status(root):
     worker_live = held(state / "worker.lock") and worker.get("pid") == supervisor.get("workerPid")
     enabled = not (state / "disabled").exists()
     ready = (worker_live and running and enabled and worker.get("claimReady", False)
-             and not requested(state, supervisor.get("generation")) and time.time() - worker.get("updatedAt", 0) < 60)
+             and not requested(state, supervisor.get("generation"))
+             and time.time() - worker.get("updatedAt", 0) < STATUS_EXPIRY_SECONDS)
     active = Children(state).count(excluding=worker.get("sessionId") if worker_live else None)
     if worker_live:
         active += worker.get("active", 0)
@@ -232,7 +238,7 @@ def drain(root, force=False):
         time.sleep(.1)
 
 
-def start(root, *, login_generation=None):
+def start(root, *, login_generation=None, polling_start_id=None):
     state = root / "state"
     if not login_generation and ((state / "disabled").exists() or (state / "uninstalled").exists()):
         return local_status(root)
@@ -250,6 +256,7 @@ def start(root, *, login_generation=None):
             raise ValueError("This worker start was cancelled or superseded")
         snapshot = read(state / "supervisor.json")
         if (snapshot.get("pid") and held(state / "supervisor.lock") and
+                (not polling_start_id or snapshot.get("pollingStartId") == polling_start_id) and
                 (not helper or snapshot.get("volumeLoginGeneration") == expected)):
             return {"root": str(root), "pid": snapshot["pid"]}
         if helper and time.monotonic() >= retry_at:

@@ -22,6 +22,22 @@ def test_desktop_defaults_and_local_override():
         Settings.from_env({**CLIENT_ENV, "SAU_GATEWAY_URL": "http://example.com"})
 
 
+@pytest.mark.parametrize("name, value", [
+    ("WORKER_CLAIM_WAIT_SECONDS", "31"),
+    ("WORKER_CLAIM_WAIT_SECONDS", "0"),
+    ("WORKER_HEARTBEAT_INTERVAL_SECONDS", "-1"),
+    ("WORKER_HEARTBEAT_INTERVAL_SECONDS", "60"),
+    ("WORKER_HEARTBEAT_INTERVAL_SECONDS", "120"),
+    ("WORKER_PROFILE_SYNC_INTERVAL_SECONDS", "1.5"),
+    ("WORKER_RETRY_INITIAL_SECONDS", "NaN"),
+    ("WORKER_RETRY_MAX_SECONDS", "1"),
+    ("WORKER_PROVIDER_RETRY_MAX_SECONDS", "1"),
+])
+def test_invalid_polling_settings_name_the_offending_variable(name, value):
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env({**CLIENT_ENV, name: value})
+
+
 @pytest.mark.asyncio
 async def test_reconnect_reports_pages_additions_removals_and_one_provider_offline(tmp_path):
     snapshots = []
@@ -69,6 +85,25 @@ async def test_reconnect_reports_pages_additions_removals_and_one_provider_offli
     assert updated["adspower"]["profiles"][-1] == {"profileId": "added", "name": "added"}
     assert all(p["profileId"] != "removed" for p in updated["adspower"]["profiles"])
     assert "must-remain-local" not in str(snapshots)
+
+
+@pytest.mark.asyncio
+async def test_claim_uses_configured_wait_unless_explicitly_overridden():
+    waits = []
+
+    def gateway(request):
+        if request.url.path == "/session":
+            return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        waits.append(json.loads(request.content)["waitSeconds"])
+        return httpx.Response(200, json={"task": None})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        await Worker(Settings.from_env(CLIENT_ENV), client).claim()
+        worker = Worker(Settings.from_env({**CLIENT_ENV, "WORKER_CLAIM_WAIT_SECONDS": "30"}), client)
+        await worker.claim()
+        await worker.claim(5)
+        await worker.claim(0)
+    assert waits == [15, 30, 5, 0]
 
 
 @pytest.mark.asyncio

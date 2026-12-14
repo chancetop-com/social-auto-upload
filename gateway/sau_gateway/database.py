@@ -8,7 +8,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import and_, bindparam, case, cast, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
-from sqlalchemy.types import DateTime
+from sqlalchemy.types import BigInteger, DateTime
 
 from . import leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
@@ -287,6 +287,11 @@ class Store:
                 payload.pop("installation")
             if session.releaseCheckConfigured is None:
                 payload.pop("releaseCheckConfigured")
+            if session.reportSequence is None:
+                payload.pop("reportSequence")
+            if not session.recheckingStarts:
+                payload.pop("recheckingStarts")
+            previous_sequence = DesktopSession.report["reportSequence"].astext
             stmt = pg_insert(DesktopSession).values(
                 session_id=session.sessionId,
                 client_id=client_id,
@@ -305,6 +310,10 @@ class Store:
                     DesktopSession.report["installation"].is_not_distinct_from(
                         stmt.excluded.report["installation"]
                     ),
+                    # A cancelled heartbeat can still commit after a newer report.
+                    # Older workers never set a sequence on their process UUID.
+                    or_(previous_sequence.is_(None),
+                        cast(previous_sequence, BigInteger) < (session.reportSequence or 0)),
                 ),
             ).returning(
                 DesktopSession.session_id.label("sessionId"),
@@ -313,6 +322,8 @@ class Store:
             result = one(db.execute(stmt))
             if not result:
                 raise Conflict()
+            if session.reportSequence is not None:
+                result["reportSequence"] = session.reportSequence
             if (install := session.installation) and session.mode == "worker":
                 releases.observe(
                     db,
@@ -567,23 +578,28 @@ class Store:
             )
             return {**claimed, "renewAfterSeconds": self.lease_policy.renew_seconds}
 
-    def _can_run(self, db, session_id, task, *, check_action=True):
+    def _can_run(self, db, session_id, task, *, check_action=True, reserved=False):
         report = db.execute(
             select(DesktopSession.report)
             .where(DesktopSession.session_id == session_id)
             .with_for_update()
         ).scalar_one()
         capability = {"platform": task["platform"], "action": task["action"]}
+        # reserve_start already verified this workflow's window. A reconnect can
+        # omit its provider while Postiz answers. An explicit negative always wins.
+        rechecking = (reserved and task["provider"] in ("bitbrowser", "adspower")
+                      and task["workflowId"] in report.get("recheckingStarts", ())
+                      and not any(p["provider"] == task["provider"] for p in report["providers"]))
         return (
             report["mode"] == "worker"
             and report.get("preparedStarts", False)
             and (not check_action or capability in report["capabilities"])
-            and any(
+            and (rechecking or any(
                 p["available"]
                 and p["provider"] == task["provider"]
                 and any(profile["profileId"] == task["profileId"] for profile in p["profiles"])
                 for p in report["providers"]
-            )
+            ))
         )
 
     def reserve_start(self, body):
@@ -653,7 +669,7 @@ class Store:
             )
             if (
                 any(task[key] != previous[key] for key in identity)
-                or not self._can_run(db, body.sessionId, task)
+                or not self._can_run(db, body.sessionId, task, reserved=True)
                 or not leases.holds(db, body)
             ):
                 self._decline(db, body)

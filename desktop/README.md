@@ -73,6 +73,41 @@ Bind QA and UAT to separate browser profiles and test accounts. When both worker
 
 A successful bootstrap prints its install root and supervisor PID. See the [Windows](windows.zh-CN.md) and [macOS](macos.zh-CN.md) operator guides for login setup and maintenance. The self-check prints the Gateway occurrence, the selected profile and the receipt. A valid session reports `cloudConnected=true`, `profileVisible=true`, `cliInvoked=true` and `platformLogin="valid"`. An unavailable Local API prints the selected provider name on standard error. A hidden profile reports no CLI invocation. A login challenge reports `platformLogin="login-required"`. The self-check has no publish step.
 
+## Worker polling
+
+All six settings are optional and use positive whole seconds. For persistent settings,
+edit `<install root>/state/.env` and restart the worker. An environment override on
+`start`, `enable` or `restart` takes precedence for the supervisor that command launches.
+Only the six timing settings are forwarded to the native login job. A later login or
+restart without those overrides uses the normal service environment and file again.
+Use `restart` to change a running supervisor.
+
+| Setting | Default (s) | Purpose |
+| --- | ---: | --- |
+| `WORKER_CLAIM_WAIT_SECONDS` | 15 | Maximum wait for a normal claim (1–30). The Gateway can return work immediately. Self-checks keep their 5-second wait. |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | 30 | Send a full session report using cached profiles when nothing changes (1–59). Keep below the Gateway online window (default 90 seconds). |
+| `WORKER_PROFILE_SYNC_INTERVAL_SECONDS` | 60 | Refresh each healthy provider's window list. New or removed profiles may take one interval to appear. |
+| `WORKER_RETRY_INITIAL_SECONDS` | 2 | Initial retry delay after a failed poll or probe. |
+| `WORKER_RETRY_MAX_SECONDS` | 60 | Maximum delay for Gateway reporting and claiming. |
+| `WORKER_PROVIDER_RETRY_MAX_SECONDS` | 30 | Maximum delay for each unavailable browser provider and the paired CLI version check. |
+
+Both retry limits must be at least the initial delay. Consecutive failures double the delay
+up to the limit. Each retry waits a random 80–100% of that delay. Success resets only the
+corresponding retry sequence. A healthy provider with zero profiles follows the normal
+sync interval.
+
+Each provider refreshes independently. A claim failure backs off the next claim while
+heartbeats and provider timers continue. On reconnect the worker rechecks previously
+available providers before advertising their profiles again. Offline providers keep
+their retry deadlines. Availability and capacity changes trigger a session update.
+After each media download, including a revised manifest, the worker rechecks the target
+provider and sends the updated inventory before requesting permission to start.
+When the Gateway acknowledges `reportSequence`, this report takes priority over
+a pending periodic heartbeat. Older Gateways receive reports serially. Upgrade
+all Gateway instances before rolling out the worker. An already claimed
+task waits for its own provider if a reconnect check is in progress. Polling
+recovery never replays a publication.
+
 ## Installed control interface
 
 Use the stable launcher under the install root (`cli-service.cmd` on Windows). Run `status` for JSON containing `revision`, `release`, `running`, `enabled`, `claimReady`, `activeCount`, `capacity`, `sessionId`, `lastExit` and `nextAttempt`. Exit and retry timestamps are Unix seconds. `pid` identifies the supervisor and `workerPid` its current claiming process.

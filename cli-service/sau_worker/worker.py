@@ -23,7 +23,8 @@ from .platforms import PUBLISH_CAPABILITIES, publish_args
 from .leases import command_lease, local_close_marker
 from .maintenance import daily_cleanup
 from .media import predownload_args
-from .providers import DEFAULT_BASES, inventory
+from .polling import Polling, Retry, wait_for_change
+from .providers import DEFAULT_BASES, ProviderProbe
 
 
 PLATFORMS = ("rednote", "xiaohongshu", "tiktok", "instagram")
@@ -49,6 +50,7 @@ class Settings:
     capacity: int
     providers: dict[str, tuple[str, str]] = field(repr=False)
     dev_aliases: tuple[str, ...] = ()
+    polling: Polling = field(default_factory=Polling)
 
     @classmethod
     def from_env(cls, env):
@@ -72,7 +74,8 @@ class Settings:
             providers[name] = (base, env.get(name.upper() + "_API_KEY", ""))
         aliases = tuple(dict.fromkeys(alias.strip() for alias in env.get("SAU_DEV_CHROME_ALIASES", "").split(",")
                                      if alias.strip()))
-        return cls(endpoint(env.get("SAU_GATEWAY_URL", DEFAULT_GATEWAY)), auth, cli, capacity, providers, aliases)
+        return cls(endpoint(env.get("SAU_GATEWAY_URL", DEFAULT_GATEWAY)), auth, cli, capacity,
+                   providers, aliases, Polling.from_env(env))
 
 
 class Worker:
@@ -81,11 +84,24 @@ class Worker:
         self.client = client
         self.self_check = self_check
         self.session_id = str(uuid4())
-        self.providers = []
         self.active = set()
+        self.starting = {}
         self.cli_release = None
         self.connected = False
         self.report_lock = asyncio.Lock()
+        self.report_sequence = 0
+        self.ordered_reports = False
+        self.capacity_dirty = False
+        self.last_report = None
+        self.next_report = 0
+        self.changed = asyncio.Event()
+        self.claim_wakeup = asyncio.Event()
+        self.claim_blocked = False
+        self.continuous_polling_active = False
+        self.heartbeat_request = None
+        self.needs_reconnect = False
+        self.probes = {name: ProviderProbe(client, name, connection, settings.polling, self.changed)
+                       for name, connection in settings.providers.items()}
         root = os.environ.get("SAU_INSTALL_ROOT")
         self.state = Path(root) / "state" if root else None
         self.installation = installation(Path(root)) if self.state else None
@@ -115,9 +131,20 @@ class Worker:
         return max(0, self.settings.capacity - len(self.active) - occupied)
 
     @property
+    def providers(self):
+        entries = [probe.entry for probe in self.probes.values() if probe.entry is not None]
+        if self.settings.dev_aliases:
+            entries.append({"provider": "local-chrome", "available": True,
+                            "profiles": [{"profileId": alias, "name": alias}
+                                         for alias in self.settings.dev_aliases]})
+        return entries
+
+    @property
     def ready(self):
-        return self.connected and self.paired and self.free_slots > 0 and any(
-            p["available"] and p["profiles"] for p in self.providers)
+        return (self.connected and not self.claim_blocked and self.paired and self.free_slots > 0
+                and self.last_report is not None and self.last_report["cliRelease"] == self.cli_release
+                and self.last_report["providers"] == self.providers
+                and any(p["available"] and p["profiles"] for p in self.providers))
 
     def save_status(self):
         if self.generation and not self.self_check:
@@ -129,7 +156,7 @@ class Worker:
         while not self.draining:
             await asyncio.sleep(.1)
         try:
-            await self.report(discover=False)
+            await self.report_session()
         except httpx.HTTPError:
             pass
 
@@ -153,7 +180,6 @@ class Worker:
         response = await self.client.post(self.settings.gateway + path, json=body,
                                           auth=self.settings.auth, follow_redirects=False, timeout=40)
         response.raise_for_status()
-        self.connected = True
         try:
             body = response.json()
         except ValueError as exc:
@@ -205,60 +231,129 @@ class Worker:
                 proc.wait()
                 raise
 
-    async def report(self, *, discover=True):
-        async with self.report_lock:
-            if discover:
-                if not self.paired:
-                    try:
-                        proc = await asyncio.to_thread(self.command, ["--version"], timeout=15)
-                        match = re.fullmatch(r"sau ([A-Za-z0-9.+!-]{1,120})", proc.stdout.strip())
-                        self.cli_release = match.group(1) if match and proc.returncode == 0 else None
-                    except (OSError, subprocess.TimeoutExpired):
-                        self.cli_release = None
-                self.providers = await asyncio.gather(*[
-                    inventory(self.client, name, base, key)
-                    for name, (base, key) in self.settings.providers.items()
-                ])
-                if self.settings.dev_aliases:
-                    self.providers.append({"provider": "local-chrome", "available": True,
-                                           "profiles": [{"profileId": alias, "name": alias}
-                                                        for alias in self.settings.dev_aliases]})
-            capabilities = CAPABILITIES if self.self_check else [*CAPABILITIES, *PUBLISH_CAPABILITIES]
-            report = {
-                **({"installation": self.installation} if self.installation else {}),
-                "sessionId": self.session_id, "mode": "self-check" if self.self_check else "worker",
-                "release": __version__, "cliRelease": self.cli_release,
-                "preparedStarts": self.paired and not self.self_check,
-                "capacity": self.settings.capacity,
-                "freeSlots": self.free_slots,
-                "capabilities": capabilities if self.paired else [], "providers": self.providers,
-            }
-            if not self.self_check and self.upgrade.get("step") == "validating":
-                report["releaseCheckConfigured"] = self.release_check_target() is not None
-            reply = await self.post("/session/report", report)
-            self.save_status()
-            return reply
+    async def _check_cli(self):
+        try:
+            proc = await asyncio.to_thread(self.command, ["--version"], timeout=15)
+            match = re.fullmatch(r"sau ([A-Za-z0-9.+!-]{1,120})", proc.stdout.strip())
+            self.cli_release = match.group(1) if match and proc.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            self.cli_release = None
 
-    async def claim(self, wait_seconds=15):
+    async def report(self):
+        """Explicit full inventory for one-shot callers outside the continuous worker."""
+        if not self.paired:
+            await self._check_cli()
+        await asyncio.gather(*(probe.refresh() for probe in self.probes.values()))
+        return await self.report_session()
+
+    def _snapshot(self):
+        capabilities = CAPABILITIES if self.self_check else [*CAPABILITIES, *PUBLISH_CAPABILITIES]
+        report = {
+            **({"installation": self.installation} if self.installation else {}),
+            "sessionId": self.session_id, "mode": "self-check" if self.self_check else "worker",
+            "release": __version__, "cliRelease": self.cli_release,
+            "preparedStarts": self.paired and not self.self_check,
+            "capacity": self.settings.capacity, "freeSlots": self.free_slots,
+            "capabilities": capabilities if self.paired else [], "providers": self.providers,
+        }
+        if not self.self_check and self.upgrade.get("step") == "validating":
+            report["releaseCheckConfigured"] = self.release_check_target() is not None
+        # A provider omitted during reconnect cannot receive more work. Distinguish
+        # that gap from a confirmed removal for an already reserved start.
+        pending = [workflow for workflow, probe in self.starting.items() if probe.entry is None]
+        if pending:
+            report["recheckingStarts"] = pending
+        return report
+
+    async def report_session(self, *, target_probe=None):
+        """Publish an explicit snapshot. Keep slow Local API calls outside the report lock."""
+        if target_probe is not None:
+            await target_probe.refresh()
+        while True:
+            if target_probe is not None and self.ordered_reports and self.heartbeat_request is not None:
+                # The mandatory fresh report supersedes the periodic snapshot.
+                # Cancel only that HTTP request, never a claim, a start, or another job.
+                self.heartbeat_request.cancel()
+            async with self.report_lock:
+                if target_probe is None or target_probe.entry is not None:
+                    return await self._report_locked()
+            # A heartbeat ahead of us failed and withdrew the inventory we just read.
+            await target_probe.refresh(scheduled=True)
+
+    async def _post_heartbeat(self, report):
+        self.heartbeat_request = asyncio.create_task(self.post("/session/report", report))
+        try:
+            # Cancelling the child alone supersedes the snapshot. Cancellation of
+            # the polling loop itself still propagates through gather.
+            reply, = await asyncio.gather(self.heartbeat_request, return_exceptions=True)
+            if isinstance(reply, asyncio.CancelledError):
+                return None
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+        finally:
+            self.heartbeat_request = None
+
+    async def _report_locked(self, *, scheduled=False):
+        """Serialize complete snapshots so a late response cannot overwrite newer state."""
+        report = self._snapshot()
+        if (scheduled and self.connected and not self.capacity_dirty
+                and time.monotonic() < self.next_report and report == self.last_report):
+            self.save_status()
+            self.claim_wakeup.set()
+            return
+        # Number only outbound requests. Keep sequence numbers out of cache comparisons.
+        self.capacity_dirty = False
+        self.report_sequence += 1
+        payload = {**report, "reportSequence": self.report_sequence}
+        try:
+            if scheduled and self.ordered_reports:
+                reply = await self._post_heartbeat(payload)
+                if reply is None:
+                    return
+            else:
+                reply = await self.post("/session/report", payload)
+        except httpx.HTTPError:
+            self.connected = False
+            self.needs_reconnect = True
+            for probe in self.probes.values():
+                probe.invalidate()
+            self.save_status()
+            if not scheduled:
+                self.changed.set()
+            raise
+        # Pre-start reports may succeed during heartbeat backoff. Only the
+        # heartbeat can admit new work after a disconnect in continuous mode.
+        if scheduled or not self.continuous_polling_active:
+            self.connected = True
+        self.ordered_reports = reply.get("reportSequence") == self.report_sequence
+        self.last_report = report
+        self.next_report = time.monotonic() + self.settings.polling.heartbeat_interval
+        self.save_status()
+        self.claim_wakeup.set()
+        return reply
+
+    async def claim(self, wait_seconds=None):
+        if wait_seconds is None:
+            wait_seconds = self.settings.polling.claim_wait
         response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
                                                           "acceptPreparation": not self.self_check})
         return response["task"]
 
-    def target(self, task):
+    async def target(self, task):
         provider, profile_id = task["provider"], task["profileId"]
         if provider == "local-chrome":
             if profile_id in self.settings.dev_aliases:
                 return ["--account=" + profile_id, "--local-browser=chrome"]
             return None
-        if provider in self.settings.providers and self.settings.providers[provider][1]:
-            if any(p["provider"] == provider and p["available"]
-                   and any(profile["profileId"] == profile_id for profile in p["profiles"]) for p in self.providers):
-                return ["--profile-id=" + profile_id]
+        probe = self.probes.get(provider)
+        if probe and await probe.visible(profile_id):
+            return ["--profile-id=" + profile_id]
         return None
 
     async def execute(self, task):
         provider, platform = task["provider"], task["platform"]
-        target = self.target(task)
+        target = await self.target(task)
         visible = target is not None
         evidence = {"cloudConnected": True, "cliInvoked": False, "profileVisible": visible,
                     "platformLogin": "unknown", "exitCode": None}
@@ -282,7 +377,7 @@ class Worker:
 
     async def publish(self, task):
         failed = {"outcome": "failed", "cliInvoked": False, "exitCode": None}
-        target = self.target(task)
+        target = await self.target(task)
         if (not self.paired or not target
                 or {"platform": task["platform"], "action": task["action"]} not in PUBLISH_CAPABILITIES
                 or task["requiredCapability"] != task["platform"] + "." + task["action"]):
@@ -318,9 +413,20 @@ class Worker:
                 failed = bool(ready.returncode)
             except (ValueError, OSError):
                 failed = True
-            response = await self.post("/publish-task/start", {
-                "sessionId": self.session_id, "workflowId": claimed["workflowId"],
-                "preparedMedia": task["media"], "mediaFailed": failed})
+            # A download or a replacement manifest can outlive the inventory snapshot.
+            workflow = claimed["workflowId"]
+            probe = self.probes.get(task["provider"])
+            if probe:
+                await self.report_session(target_probe=probe)
+                self.starting[workflow] = probe
+            try:
+                response = await self.post("/publish-task/start", {
+                    "sessionId": self.session_id, "workflowId": workflow,
+                    "preparedMedia": task["media"], "mediaFailed": failed})
+            finally:
+                self.starting.pop(workflow, None)
+                if probe and probe.entry is None:
+                    self.changed.set()
             refreshed = "prepare" in response
             current = response.get("prepare" if refreshed else "task")
             if not isinstance(current, dict) or any(current.get(k) != claimed.get(k) for k in identity):
@@ -331,11 +437,25 @@ class Worker:
                 return current
             task = current
 
+    async def _capacity_changed(self):
+        # A claim may have consumed a Gateway slot even if a whole job finished
+        # during one heartbeat and its lease completion never reached the server.
+        self.capacity_dirty = True
+        self.save_status()
+        if self.continuous_polling_active:
+            # The active lease and command must not wait behind a slow heartbeat.
+            self.changed.set()
+        else:
+            try:
+                await self.report_session()
+            except httpx.HTTPError:
+                pass
+
     async def finish(self, record):
         workflow_id = record["workflowId"]
         if record.get("operation") == "prepare":
             task = record["task"]
-            if (self.paired and not self.self_check and self.target(task)
+            if (self.paired and not self.self_check and await self.target(task)
                     and task.get("workflowId") == workflow_id):
                 try:
                     # This command returns on enqueue. The paired CLI owns its acknowledgement budget.
@@ -346,34 +466,29 @@ class Worker:
         if workflow_id in self.active:
             return
         self.active.add(workflow_id)
-        self.save_status()
         try:
             async with command_lease(self, record):
+                await self._capacity_changed()
                 claimed = record["task"]
                 if claimed["action"] == "check":
-                    try:
-                        await self.report(discover=False)
-                    except httpx.HTTPError:
-                        pass
                     receipt = await self.execute(claimed)
                 else:
                     # Only the current start response grants permission to create a child.
                     # A lost response, conflict or restart never execs from the stale claim.
-                    await self.report()
                     task = await self.prepare_start(claimed)
                     receipt = await self.publish(task)
             return await self.post("/publish-task/result", {"sessionId": self.session_id,
                                    "workflowId": workflow_id, "receipt": receipt})
         finally:
             self.active.remove(workflow_id)
-            self.save_status()
-            try:
-                await self.report(discover=False)
-            except httpx.HTTPError:
-                pass
+            await self._capacity_changed()
 
     async def check(self, provider, profile_id, platform):
-        await self.report()
+        if not self.paired:
+            await self._check_cli()
+        if provider in self.probes:
+            await self.probes[provider].refresh()
+        await self.report_session()
         queued = await self.post(f"/session/{self.session_id}/self-check", {
             "provider": provider, "profileId": profile_id, "platform": platform})
         record = await self.claim(5)
@@ -419,41 +534,111 @@ class Worker:
             maintenance.cancel()
             await asyncio.gather(maintenance, return_exceptions=True)
 
-    async def poll(self):
-        running = set()
+    async def _recover_gateway(self, retry):
+        retry.failed()
+        await self.pause(retry.due - time.monotonic())
+        if self.draining:
+            return
+        now = time.monotonic()
+        for probe in self.probes.values():
+            probe.recheck(now)
+
+    async def _heartbeat(self):
+        policy = self.settings.polling
+        retry = Retry(policy.retry_initial, policy.retry_max)
+        await self.changed.wait()
         while not self.draining:
+            # Coalesce ready provider and capacity events at the same deadline.
+            await asyncio.sleep(0)
+            self.changed.clear()
             try:
-                completed = {job for job in running if job.done()}
-                running -= completed
-                for job in completed:
+                async with self.report_lock:
+                    if not self.needs_reconnect:
+                        await self._report_locked(scheduled=True)
+            except httpx.HTTPError:
+                pass  # Both explicit and periodic reports set needs_reconnect.
+            if self.needs_reconnect:
+                await self._recover_gateway(retry)
+                self.needs_reconnect = False
+                if (not self.draining and any(p.entry is None for p in self.probes.values())
+                        and not any(p["available"] for p in self.providers)):
+                    # Resume on the first fresh observation, without waiting for slower peers.
+                    self.changed.clear()
+                    await wait_for_change(self.changed, policy.heartbeat_interval)
+                continue
+            retry.succeeded()
+            await wait_for_change(self.changed, self.next_report - time.monotonic())
+
+    async def _claim_loop(self, running):
+        policy = self.settings.polling
+        pairing = Retry(policy.retry_initial, policy.provider_retry_max)
+        retry = Retry(policy.retry_initial, policy.retry_max)
+        while not self.draining:
+            self.claim_wakeup.clear()
+            for job in list(running):
+                if job.done():
+                    running.remove(job)
                     try:
                         job.result()
                     except httpx.HTTPError:
                         print("Gateway result acknowledgement unavailable", file=sys.stderr, flush=True)
-                await self.report()
-                if self.draining:
-                    break
-                if await self.validate_release():
+            try:
+                if not self.paired:
+                    pairing.failed()
+                    await self.pause(pairing.due - time.monotonic())
+                    if not self.draining:
+                        await self._check_cli()
+                        self.changed.set()
+                    continue
+                if self.connected and await self.validate_release():
                     await self.pause(5)
                     continue
-                if self.ready and len(running) < self.settings.capacity:
-                    record = await self.claim()
-                    if record:
-                        running.add(asyncio.create_task(self.finish(record)))
-                        # Reserve the local active slot before the next session advertisement.
-                        await asyncio.sleep(0)
-                elif running:
-                    await asyncio.wait(running, timeout=15, return_when=asyncio.FIRST_COMPLETED)
-                else:
-                    await self.pause(2)
+                if not self.ready or len(running) >= self.settings.capacity:
+                    await wait_for_change(self.claim_wakeup, 1)
+                    continue
+                record = await self.claim()
             except httpx.HTTPError:
-                self.connected = False
+                self.claim_blocked = True
                 self.save_status()
-                await self.pause(2)
-        # A poll already in flight can have committed one final claim. Finish and
-        # attempt its result in the original session before yielding to maintenance.
+                await self._recover_gateway(retry)
+                self.claim_blocked = False
+                self.save_status()
+                continue
+            retry.succeeded()
+            if record:
+                job = asyncio.create_task(self.finish(record))
+                running.add(job)
+                job.add_done_callback(lambda _: self.claim_wakeup.set())
+            # Reserve any active slot and yield even when the peer returns immediately.
+            await asyncio.sleep(0)
+
+    async def poll(self):
+        running = set()
+        await self._check_cli()
+        self.continuous_polling_active = True
+        if not self.probes or self.settings.dev_aliases:
+            self.changed.set()
+        claims = asyncio.create_task(self._claim_loop(running))
+        tasks = [claims, asyncio.create_task(self._heartbeat()),
+                 *(asyncio.create_task(probe.watch()) for probe in self.probes.values())]
         try:
-            await self.report(discover=False)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            # A long poll can commit a final task during drain.
+            await claims
+            if not self.ordered_reports:
+                # A legacy Gateway can still apply a cancelled request. Let its
+                # last heartbeat finish before sending the zero-capacity report.
+                async with self.report_lock:
+                    pass
+        finally:
+            self.continuous_polling_active = False
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self.report_session()
         except httpx.HTTPError:
             pass
         await asyncio.gather(*running, return_exceptions=True)

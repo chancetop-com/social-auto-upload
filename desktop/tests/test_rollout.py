@@ -205,7 +205,7 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
         return httpx.Response(200, json={"confirmed": False, "active": True})
 
     async def check(self, provider, profile, platform):
-        await self.report(discover=False)
+        await self.report_session()
         assert (provider, profile, platform) == ("local-chrome", "fixture", "tiktok")
         return {"state": "succeeded", "workflowId": "check.test"}
 
@@ -215,7 +215,7 @@ def test_worker_waits_for_batch_bound_gateway_check_receipt(tmp_path, monkeypatc
         async with httpx.AsyncClient(transport=httpx.MockTransport(post)) as client:
             worker = Worker(Settings.from_env(CREDENTIALS), client)
             worker.cli_release = "0.1.0"
-            await worker.report(discover=False)
+            await worker.report_session()
             assert seen[-1][1]["installation"]["batchId"] == batch["batchId"]
             assert worker.free_slots == 0
             (tmp_path / "state/release-check-result.json").write_text(

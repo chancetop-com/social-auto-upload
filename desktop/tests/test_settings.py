@@ -23,6 +23,23 @@ def test_configure_reads_the_operator_env_file_and_never_writes_it(tmp_path):
     assert (path.read_text(encoding="utf-8"), path.stat().st_mtime_ns) == before
 
 
+def test_configure_keeps_polling_overrides_and_prefers_process_settings(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    timers = {
+        "WORKER_CLAIM_WAIT_SECONDS": "20",
+        "WORKER_HEARTBEAT_INTERVAL_SECONDS": "25",
+        "WORKER_PROFILE_SYNC_INTERVAL_SECONDS": "90",
+        "WORKER_RETRY_INITIAL_SECONDS": "3",
+        "WORKER_RETRY_MAX_SECONDS": "45",
+        "WORKER_PROVIDER_RETRY_MAX_SECONDS": "15",
+    }
+    (state / ".env").write_text("".join(f"{k}={v}\n" for k, v in timers.items()))
+    values = configure(state, {**CREDENTIALS, "BITBROWSER_API_KEY": "local-bit-key",
+                               "WORKER_CLAIM_WAIT_SECONDS": "10"})
+    assert {key: values[key] for key in timers} == {**timers, "WORKER_CLAIM_WAIT_SECONDS": "10"}
+
+
 def test_configure_asks_an_unconfigured_install_to_select_a_provider(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
