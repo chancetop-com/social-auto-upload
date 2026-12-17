@@ -1,9 +1,8 @@
 """An expiring cache hint, independent of the durable publish occurrence and profile lease."""
-from sqlalchemy import bindparam, delete, func, text, update
+from sqlalchemy import bindparam, delete, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from . import leases
-from .releases import blocked_claim
 from .schema import MediaPreparation
 
 
@@ -35,7 +34,7 @@ def take_preparation(store, session_id):
         row = db.execute(
             text(
                 """
-                SELECT p.workflow_id, p.task, s.report FROM media_preparation p JOIN desktop_session s
+                SELECT p.workflow_id, p.task FROM media_preparation p JOIN desktop_session s
                 ON s.session_id = :session_id
                 WHERE p.offered_at IS NULL AND p.expires_at > clock_timestamp()
                   AND s.report->>'mode' = 'worker' AND (s.report->>'freeSlots')::integer > 0
@@ -50,11 +49,18 @@ def take_preparation(store, session_id):
             ),
             {"session_id": session_id},
         ).mappings().first()
-        if row is None or blocked_claim(db, row["report"]) or not store._can_run(db, session_id, row["task"]):
+        if row is None or not store._can_run(db, session_id, row["task"], preparing=True):
             return None
-        db.execute(
-            update(MediaPreparation)
-            .where(MediaPreparation.workflow_id == row["workflow_id"])
-            .values(offered_at=func.clock_timestamp())
-        )
-        return {"operation": "prepare", "workflowId": row["workflow_id"], "task": row["task"]}
+        # The session lock and release check may have taken us past the
+        # deadline. Fence the write and its timestamp at one DB instant.
+        offered = db.scalar(text("""
+            WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS at)
+            UPDATE media_preparation p SET offered_at = decision.at
+            FROM decision WHERE p.workflow_id = :workflow AND p.offered_at IS NULL
+              AND p.expires_at > decision.at
+              AND NOT EXISTS (SELECT 1 FROM occurrence o WHERE o.workflow_id = p.workflow_id)
+            RETURNING p.workflow_id
+        """), {"workflow": row["workflow_id"]})
+        if offered is None:
+            return None
+        return {"operation": "prepare", "workflowId": offered, "task": row["task"]}

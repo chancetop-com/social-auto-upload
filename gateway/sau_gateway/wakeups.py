@@ -11,7 +11,9 @@ from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
+from .deadlines import ExpiryTimers, due_notices, fresh_candidates
 from .routing import Registry
 
 
@@ -22,6 +24,7 @@ class Wakeups:
     def __init__(self):
         self.targeted = os.environ.get("GATEWAY_TARGETED_WAKEUPS", "0") == "1"
         self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "1") != "0"
+        self.shared = not self.healthy_rechecks and os.environ.get("GATEWAY_SHARED_RECHECKS") == "1"
         url = os.environ.get("GATEWAY_REDIS_URL")
         self.channel = os.environ.get("GATEWAY_REDIS_CHANNEL")
         if url and not self.channel:
@@ -34,7 +37,9 @@ class Wakeups:
         self.recheck = float(os.environ.get("GATEWAY_RECHECK_SECONDS", 5))
         if not math.isfinite(self.recheck) or not 0 < self.recheck <= 30:
             raise ValueError("GATEWAY_RECHECK_SECONDS must be positive and at most 30")
+        self.active = asyncio.Event()
         self.registry = Registry()
+        self.expiries = ExpiryTimers(self.registry)
         # Assume degraded until Redis confirms the subscription. With no URL
         # local delivery is intentional and there is nothing to reconnect.
         self.degraded_since = time.monotonic() if self.redis else None
@@ -76,6 +81,8 @@ class Wakeups:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
+        if self.shared:
+            self.active.set()
         if waiter.recheck is None:
             if self.degraded_since is not None:
                 self._schedule(waiter, random.uniform(0, self.recheck))
@@ -127,12 +134,46 @@ class Wakeups:
             await asyncio.sleep(random.uniform(0, cap))
             cap = min(30, cap * 2)
 
+    async def guard_deadlines(self, store):
+        while True:
+            await self.active.wait()
+            self.active.clear()
+            await asyncio.sleep(self.recheck)
+            if not self.registry.waiters:
+                continue
+            self.active.set()
+            if self.degraded_since is not None:
+                continue  # the disconnected listener already schedules full checks
+            try:
+                missing = []
+                for notice in await asyncio.to_thread(due_notices, store):
+                    if not notice.sessionId and not any(self.registry.candidates(notice)):
+                        missing.append(notice)
+                    self.registry.notify(notice)
+                if missing and self.registry.waiters:
+                    sessions = list(self.registry.sessions.entries)
+                    preparers = [w.session_id for w in self.registry.waiters if w.accept_preparation]
+                    candidates = await asyncio.to_thread(fresh_candidates, store, missing, sessions, preparers)
+                    for session, kind in candidates:
+                        for waiter in self.registry.sessions.lookup(session):
+                            if kind == "task" or waiter.accept_preparation:
+                                waiter.signal.set()
+                                break
+            except SQLAlchemyError:
+                log.warning("Deadline check failed. Retrying at the next interval.")
+
     @asynccontextmanager
-    async def lifespan(self, app):
+    async def lifespan(self, app, store):
+        guard = asyncio.create_task(self.guard_deadlines(store)) if self.shared else None
         listener = asyncio.create_task(self.listen()) if self.redis else None
         try:
             yield
         finally:
+            if guard:
+                guard.cancel()
+                with suppress(asyncio.CancelledError):
+                    await guard
+            self.expiries.close()
             for waiter in self.registry.waiters:
                 if waiter.recheck:
                     waiter.recheck.cancel()

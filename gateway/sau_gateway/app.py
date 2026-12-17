@@ -22,15 +22,15 @@ claim_log = logging.getLogger("sau_gateway.claim")
 
 
 def create_apps(stopping: asyncio.Event):
-    store = Store(os.environ["GATEWAY_DATABASE_URL"])
     wakeups = Wakeups()
+    store = Store(os.environ["GATEWAY_DATABASE_URL"], watch_expiry=wakeups.shared)
     options = dict(title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None,
                    redirect_slashes=False)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
-            async with wakeups.lifespan(app):
+            async with wakeups.lifespan(app, store):
                 yield
         finally:
             store.close()
@@ -120,7 +120,7 @@ def create_apps(stopping: asyncio.Event):
     @desktop.post("/publish-task/claim")
     async def claim(body: Claim, request: Request):
         scope = Scope.from_report(await asyncio.to_thread(
-            store.require_owner, body.sessionId, request.state.client_id, with_report=True))
+            store.require_owner, body.sessionId, request.state.client_id, with_report=True, contact=True))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + body.waitSeconds
         # FastAPI has consumed the claim body. The next ASGI message signals disconnect.
@@ -133,6 +133,8 @@ def create_apps(stopping: asyncio.Event):
                     generation = wakeups.registry.work_generation
                     decision = await asyncio.to_thread(store.claim, body.sessionId)
                     task = decision.task
+                    if decision.expiry is not None:
+                        wakeups.expiries.arm(decision.expiry)
                     if decision.scope is not None:
                         wakeups.registry.reindex(waiter, decision.scope, generation)
                     if decision.may_prepare and body.acceptPreparation:

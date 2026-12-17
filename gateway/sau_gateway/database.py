@@ -11,7 +11,7 @@ from sqlalchemy import and_, bindparam, case, cast, func, or_, select, text, upd
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.types import BigInteger, DateTime
 
-from . import leases, releases
+from . import deadlines, leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
 from .routing import Scope
 from .schema import AuthSession, Base, DesktopSession, Occurrence, build_engine
@@ -31,6 +31,7 @@ class ClaimDecision:
     task: dict | None = None
     may_prepare: bool = False
     scope: Scope | None = None
+    expiry: deadlines.LeaseExpiry | None = None
 
 
 @dataclass(frozen=True)
@@ -196,7 +197,8 @@ _OCCURRENCE_COLUMNS = (
 
 
 class Store:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, watch_expiry=False):
+        self.watch_expiry = watch_expiry
         self.dsn = dsn
         self.engine = build_engine(dsn)
         self.session_cache = SessionCache()
@@ -281,15 +283,18 @@ class Store:
         self.session_cache.put(session)
         return session
 
-    def require_owner(self, session_id, client_id, *, with_report=False):
+    def require_owner(self, session_id, client_id, *, with_report=False, contact=False):
         # The owner is immutable for the lifetime of the session.
         with self.connect() as db:
-            found = db.scalar(
-                select(DesktopSession.report if with_report else 1).where(
-                    DesktopSession.session_id == session_id,
-                    DesktopSession.client_id == client_id,
-                )
-            )
+            # Only a new poll is a contact. Internal rechecks should neither
+            # rewrite the row nor extend the lifetime of a lost connection.
+            column = DesktopSession.report if with_report else 1
+            query = (update(DesktopSession).values(last_contact_at=func.clock_timestamp()).returning(column)
+                     if contact else select(column))
+            found = db.scalar(query.where(
+                DesktopSession.session_id == session_id,
+                DesktopSession.client_id == client_id,
+            ))
             if found is None:
                 raise Missing()
             if with_report:
@@ -517,10 +522,9 @@ class Store:
         with self.connect() as db:
             row = one(
                 db.execute(
-                    update(DesktopSession)
+                    select(DesktopSession.report)
                     .where(DesktopSession.session_id == session_id)
-                    .values(last_contact_at=func.clock_timestamp())
-                    .returning(DesktopSession.report)
+                    .with_for_update()
                 )
             )
             if row is None:
@@ -544,25 +548,28 @@ class Store:
                 report["mode"] == "worker" and report.get("preparedStarts", False)
                 and bool(visible) and any(c["action"] != "check" for c in report["capabilities"])
             ))
+            matching = """
+                state = 'pending'
+                  AND (claim_deadline IS NULL OR claim_deadline > clock_timestamp())
+                  AND (task->>'action' = 'check' OR :prepared_starts)
+                  AND ((target_session = :session_id) OR
+                      (target_session IS NULL AND :mode = 'worker'
+                       AND :visible @> jsonb_build_array(jsonb_build_object(
+                            'provider', task->'provider', 'profileId', task->'profileId'))))
+                  AND (target_session = :session_id
+                       OR :capabilities @> jsonb_build_array(
+                            jsonb_build_object('platform', task->'platform', 'action', task->'action')))
+            """
+            query = f"""
+                SELECT workflow_id, task FROM occurrence AS pending
+                WHERE {matching} AND {leases.ELIGIBLE_PROFILE}
+                ORDER BY created_at, workflow_id LIMIT 1 FOR UPDATE SKIP LOCKED
+            """
+            if self.watch_expiry:
+                query = deadlines.with_expiry_hint(query, matching)
             row = one(
                 db.execute(
-                    text(
-                        f"""
-                        SELECT workflow_id, task FROM occurrence AS pending
-                        WHERE state = 'pending'
-                          AND (claim_deadline IS NULL OR claim_deadline > clock_timestamp())
-                          AND (task->>'action' = 'check' OR :prepared_starts)
-                          AND ((target_session = :session_id) OR
-                              (target_session IS NULL AND :mode = 'worker'
-                               AND :visible @> jsonb_build_array(jsonb_build_object(
-                                    'provider', task->'provider', 'profileId', task->'profileId'))))
-                          AND (target_session = :session_id
-                               OR :capabilities @> jsonb_build_array(
-                                    jsonb_build_object('platform', task->'platform', 'action', task->'action')))
-                          AND {leases.ELIGIBLE_PROFILE}
-                        ORDER BY created_at, workflow_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                        """
-                    ).bindparams(
+                    text(query).bindparams(
                         bindparam("visible", type_=JSONB),
                         bindparam("capabilities", type_=JSONB),
                     ),
@@ -577,6 +584,9 @@ class Store:
             )
             if row is None:
                 return empty
+            if row.get("delay") is not None:
+                expiry = deadlines.LeaseExpiry(row["task"]["provider"], row["task"]["profileId"], float(row["delay"]))
+                return ClaimDecision(scope=scope, may_prepare=empty.may_prepare, expiry=expiry)
             lease = leases.acquire(db, session_id, row["task"], self.lease_policy)
             if lease is None:
                 return empty
@@ -620,12 +630,17 @@ class Store:
             )
             return ClaimDecision(task={**claimed, "renewAfterSeconds": self.lease_policy.renew_seconds})
 
-    def _can_run(self, db, session_id, task, *, check_action=True, reserved=False):
+    def _can_run(self, db, session_id, task, *, check_action=True, reserved=False, preparing=False):
         report = db.execute(
             select(DesktopSession.report)
             .where(DesktopSession.session_id == session_id)
             .with_for_update()
         ).scalar_one()
+        # A preparation reserves nothing. Its earlier formal check committed
+        # independently, so recheck admission and real slots under this lock.
+        if preparing and (not report["freeSlots"] or releases.blocked_claim(db, report)
+                          or leases.occupied_slots(db, session_id) >= report["capacity"]):
+            return False
         capability = {"platform": task["platform"], "action": task["action"]}
         # reserve_start already verified this workflow's window. A reconnect can
         # omit its provider while Postiz answers. An explicit negative always wins.
