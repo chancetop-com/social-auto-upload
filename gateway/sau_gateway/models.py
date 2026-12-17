@@ -63,12 +63,15 @@ class Session(WireModel):
     capabilities: list[Capability]
     capacity: Annotated[int, Field(ge=1)]
     freeSlots: Annotated[int, Field(ge=0)]
+    draining: StrictBool = False
     providers: list[ProviderReport]
 
     @model_validator(mode="after")
     def valid_slots(self):
         if self.freeSlots > self.capacity:
             raise ValueError("freeSlots exceeds capacity")
+        if self.draining and self.freeSlots:
+            raise ValueError("Draining requires zero free slots")
         return self
 
 

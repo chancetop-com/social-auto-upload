@@ -173,6 +173,26 @@ def renew(db, body, policy):
     return row["expires_at"] if row else None
 
 
+def return_slot(db, session_id):
+    # A zero-capacity withdrawal can commit before either kind of completion.
+    # Keep recording contact, but never restore admission to a draining worker.
+    db.execute(
+        text(
+            """
+            UPDATE desktop_session
+            SET last_contact_at = clock_timestamp(),
+                report = CASE WHEN report->>'draining' = 'true' THEN report ELSE jsonb_set(
+                    report,
+                    '{freeSlots}',
+                    to_jsonb(least((report->>'capacity')::int, (report->>'freeSlots')::int + 1))
+                ) END
+            WHERE session_id = :session_id
+            """
+        ),
+        {"session_id": session_id},
+    )
+
+
 def complete(db, body):
     # Serialize with the claimant's next poll/report before taking the physical lock.
     db.execute(
@@ -203,21 +223,7 @@ def complete(db, body):
     ).first()
     if not ended:
         return None
-    db.execute(
-        text(
-            """
-            UPDATE desktop_session
-            SET last_contact_at = clock_timestamp(),
-                report = jsonb_set(
-                    report,
-                    '{freeSlots}',
-                    to_jsonb(least((report->>'capacity')::int, (report->>'freeSlots')::int + 1))
-                )
-            WHERE session_id = :session_id
-            """
-        ),
-        {"session_id": body.sessionId},
-    )
+    return_slot(db, body.sessionId)
     idle = db.execute(
         text(
             """

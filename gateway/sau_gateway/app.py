@@ -22,7 +22,7 @@ claim_log = logging.getLogger("sau_gateway.claim")
 
 
 def create_apps(stopping: asyncio.Event):
-    wakeups = Wakeups()
+    wakeups = Wakeups(stopping)
     store = Store(os.environ["GATEWAY_DATABASE_URL"], watch_expiry=wakeups.shared)
     options = dict(title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None,
                    redirect_slashes=False)
@@ -119,13 +119,16 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/publish-task/claim")
     async def claim(body: Claim, request: Request):
+        if stopping.is_set():
+            raise HTTPException(503, "Gateway is draining")
         scope = Scope.from_report(await asyncio.to_thread(
             store.require_owner, body.sessionId, request.state.client_id, with_report=True, contact=True))
+        if stopping.is_set():
+            raise HTTPException(503, "Gateway is draining")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + body.waitSeconds
         # FastAPI has consumed the claim body. The next ASGI message signals disconnect.
         disconnect = asyncio.create_task(request.receive())
-        stop = asyncio.create_task(stopping.wait())
         try:
             with wakeups.registry.register(body.sessionId, scope, body.acceptPreparation) as waiter:
                 while not stopping.is_set() and not disconnect.done():
@@ -137,19 +140,18 @@ def create_apps(stopping: asyncio.Event):
                         wakeups.expiries.arm(decision.expiry)
                     if decision.scope is not None:
                         wakeups.registry.reindex(waiter, decision.scope, generation)
-                    if decision.may_prepare and body.acceptPreparation:
+                    if decision.may_prepare and body.acceptPreparation and not stopping.is_set():
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
                     wakeups.registry.handoffs.outcome(waiter, task)
                     claim_log.debug("Claim check complete", extra={
                         "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
                     })
-                    if task or not await wakeups.wait(waiter, deadline, disconnect, stop):
+                    if task or waiter.scope.draining or not await wakeups.wait(waiter, deadline, disconnect):
                         return {"task": task}
             return {"task": None}
         finally:
             disconnect.cancel()
-            stop.cancel()
-            await asyncio.gather(disconnect, stop, return_exceptions=True)
+            await asyncio.gather(disconnect, return_exceptions=True)
 
     @desktop.post("/publish-task/profile-lease/renew")
     def renew(body: LeaseCommand, request: Request):

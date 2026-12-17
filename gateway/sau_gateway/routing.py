@@ -61,6 +61,7 @@ class Scope:
     capabilities: frozenset[tuple[str, str]]
     capacity: int
     free_slots: int
+    draining: bool
 
     @classmethod
     def from_report(cls, report):
@@ -70,7 +71,7 @@ class Scope:
                       if worker and p["available"] for w in p["profiles"]),
             frozenset((c["platform"], c["action"]) for c in report["capabilities"]
                       if worker and (c["action"] == "check" or report.get("preparedStarts", False))),
-            report["capacity"], report["freeSlots"],
+            report["capacity"], report["freeSlots"], report.get("draining", False),
         )
 
 
@@ -84,6 +85,7 @@ class Waiter:
     check: int = 0
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     tick: asyncio.Future = field(default_factory=asyncio.Future)
+    retired: asyncio.Future = field(default_factory=asyncio.Future)
     recheck: asyncio.TimerHandle | None = None
 
     def consume(self):

@@ -259,6 +259,10 @@ class Worker:
             "capacity": self.settings.capacity, "freeSlots": self.free_slots,
             "capabilities": capabilities if self.paired else [], "providers": self.providers,
         }
+        if self.draining:
+            # Distinguish withdrawal from a busy worker waiting for a slot.
+            # Older Gateways ignore the hint and still receive zero capacity.
+            report.update(freeSlots=0, draining=True)
         if not self.self_check and self.upgrade.get("step") == "validating":
             report["releaseCheckConfigured"] = self.release_check_target() is not None
         # A provider omitted during reconnect cannot receive more work. Distinguish

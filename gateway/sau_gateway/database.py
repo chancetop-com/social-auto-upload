@@ -313,6 +313,8 @@ class Store:
                 payload.pop("reportSequence")
             if not session.recheckingStarts:
                 payload.pop("recheckingStarts")
+            if not session.draining:
+                payload.pop("draining")
             previous_sequence = DesktopSession.report["reportSequence"].astext
             # Read the prior version under the upsert's row lock. Referencing
             # it in the conflict guard captures it before replacing the report.
@@ -531,7 +533,7 @@ class Store:
                 raise Missing()
             report = row["report"]
             scope = Scope.from_report(report)
-            if not report["freeSlots"] or releases.blocked_claim(db, report):
+            if scope.draining or not report["freeSlots"] or releases.blocked_claim(db, report):
                 return ClaimDecision(scope=scope)
             # The session row serializes concurrent polls even if a stale report advertises free slots.
             if leases.occupied_slots(db, session_id) >= report["capacity"]:
@@ -638,7 +640,7 @@ class Store:
         ).scalar_one()
         # A preparation reserves nothing. Its earlier formal check committed
         # independently, so recheck admission and real slots under this lock.
-        if preparing and (not report["freeSlots"] or releases.blocked_claim(db, report)
+        if preparing and (report.get("draining") or not report["freeSlots"] or releases.blocked_claim(db, report)
                           or leases.occupied_slots(db, session_id) >= report["capacity"]):
             return False
         capability = {"platform": task["platform"], "action": task["action"]}
@@ -804,21 +806,7 @@ class Store:
         # Commands with a grant return capacity through complete/release, never a receipt.
         if expected == "unknown" or row["lease_grant_id"] is not None:
             return ReturnedCapacity()
-        db.execute(
-            text(
-                """
-                UPDATE desktop_session
-                SET last_contact_at = clock_timestamp(),
-                    report = jsonb_set(
-                        report,
-                        '{freeSlots}',
-                        to_jsonb(least((report->>'capacity')::int, (report->>'freeSlots')::int + 1))
-                    )
-                WHERE session_id = :session_id
-                """
-            ),
-            {"session_id": body.sessionId},
-        )
+        leases.return_slot(db, body.sessionId)
         return ReturnedCapacity(session=True, profile=bool(row["live"]))
 
     def finish(self, result):

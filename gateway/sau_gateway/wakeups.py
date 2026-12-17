@@ -21,7 +21,8 @@ log = logging.getLogger(__name__)
 
 
 class Wakeups:
-    def __init__(self):
+    def __init__(self, stopping):
+        self.stopping = stopping
         self.targeted = os.environ.get("GATEWAY_TARGETED_WAKEUPS", "0") == "1"
         self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "1") != "0"
         self.shared = not self.healthy_rechecks and os.environ.get("GATEWAY_SHARED_RECHECKS") == "1"
@@ -75,7 +76,19 @@ class Wakeups:
         for i, waiter in enumerate(self.registry.waiters):
             self._schedule(waiter, (i // batch_size) * spacing)
 
-    async def wait(self, waiter, deadline, disconnect, stop):
+    async def drain(self):
+        # No new registrations after stopping. Leave most of Uvicorn's 20 s
+        # grace period for in-flight transactions and committed responses.
+        await self.stopping.wait()
+        pending = sorted(self.registry.waiters, key=lambda waiter: waiter.order)
+        batch = max(1, math.ceil(len(pending) / 50))
+        for offset in range(0, len(pending), batch):
+            if offset:
+                await asyncio.sleep(.1)
+            for waiter in pending[offset:offset + batch]:
+                waiter.retired.set_result(None)
+
+    async def wait(self, waiter, deadline, disconnect):
         """Return whether there is time to recheck within the original request."""
         loop = asyncio.get_running_loop()
         remaining = deadline - loop.time()
@@ -90,11 +103,17 @@ class Wakeups:
                 self._schedule(waiter, self.recheck)
         notice = asyncio.create_task(waiter.signal.wait())
         try:
-            await asyncio.wait((notice, waiter.tick, disconnect, stop), timeout=remaining,
+            await asyncio.wait((notice, waiter.tick, disconnect, waiter.retired), timeout=remaining,
                                return_when=asyncio.FIRST_COMPLETED)
         finally:
             notice.cancel()
             await asyncio.gather(notice, return_exceptions=True)
+        if self.stopping.is_set():
+            # A broadcast or timed check during drain cannot release all
+            # pending polls at once. Still honor disconnect and original timeout.
+            await asyncio.wait((disconnect, waiter.retired), timeout=deadline - loop.time(),
+                               return_when=asyncio.FIRST_COMPLETED)
+            return False
         # Timed checks must not count as notification hits.
         if waiter.tick.done():
             waiter.tick = loop.create_future()
@@ -164,11 +183,15 @@ class Wakeups:
 
     @asynccontextmanager
     async def lifespan(self, app, store):
+        drain = asyncio.create_task(self.drain())
         guard = asyncio.create_task(self.guard_deadlines(store)) if self.shared else None
         listener = asyncio.create_task(self.listen()) if self.redis else None
         try:
             yield
         finally:
+            drain.cancel()
+            with suppress(asyncio.CancelledError):
+                await drain
             if guard:
                 guard.cancel()
                 with suppress(asyncio.CancelledError):
