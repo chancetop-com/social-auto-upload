@@ -9,12 +9,15 @@ STATUS_EXPIRY_SECONDS = 60
 
 @dataclass(frozen=True)
 class Polling:
-    claim_wait: int = 15
+    claim_wait: int | None = None
     heartbeat_interval: int = 30
     profile_sync_interval: int = 60
     retry_initial: int = 2
     retry_max: int = 60
     provider_retry_max: int = 30
+
+    def next_claim_wait(self):
+        return self.claim_wait if self.claim_wait is not None else random.randint(25, 30)
 
     @classmethod
     def from_env(cls, env):
@@ -30,7 +33,7 @@ class Polling:
                 raise ValueError(f"{key} must be a positive integer")
             overrides[name] = value
         settings = cls(**overrides)
-        if settings.claim_wait > 30:
+        if settings.claim_wait is not None and settings.claim_wait > 30:
             raise ValueError("WORKER_CLAIM_WAIT_SECONDS must be at most 30")
         if settings.heartbeat_interval >= STATUS_EXPIRY_SECONDS:
             raise ValueError(f"WORKER_HEARTBEAT_INTERVAL_SECONDS must be below {STATUS_EXPIRY_SECONDS}")

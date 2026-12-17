@@ -14,6 +14,9 @@ from . import __version__
 from .state import atomic_write
 
 
+_TEMPORARY_DEVICE_ID = str(uuid4())
+
+
 def _canonical_uuid(value: str, label: str) -> str:
     try:
         canonical = str(UUID(value))
@@ -28,7 +31,7 @@ def _canonical_uuid(value: str, label: str) -> str:
 class GatewayAuth(httpx.Auth):
     key: bytes = field(repr=False)
     client_id: str | None = None
-    device_id: str = field(default_factory=lambda: str(uuid4()))
+    device_id: str = _TEMPORARY_DEVICE_ID
     session_token: str | None = None
     state_dir: Path | None = None
     _session_synced: bool = field(default=False, init=False, repr=False)
@@ -53,7 +56,8 @@ class GatewayAuth(httpx.Auth):
         if state_dir and (state_dir / "machine-id").is_file():
             device_id = (state_dir / "machine-id").read_text(encoding="utf-8").strip()
         if not device_id:
-            device_id = (env.get("SAU_DEVICE_ID") or env.get("SAU_BOOTSTRAP_MACHINE_ID") or "").strip() or str(uuid4())
+            device_id = (env.get("SAU_DEVICE_ID") or env.get("SAU_BOOTSTRAP_MACHINE_ID") or "").strip()
+            device_id = device_id or _TEMPORARY_DEVICE_ID
         device_id = _canonical_uuid(device_id, "SAU_DEVICE_ID")
 
         session_token = None

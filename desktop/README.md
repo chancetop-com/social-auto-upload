@@ -75,6 +75,14 @@ A successful bootstrap prints its install root and supervisor PID. See the [Wind
 
 ## Worker polling
 
+The worker reports as soon as it has an initial snapshot. Regular heartbeats use a
+fixed slot in each UTC interval, based on the installation's machine ID. Outside an
+installation the worker uses its configured device ID or a temporary ID for the
+life of the process. Changes and reconnects send fresh reports without shifting
+that slot. A matching report accepted within the last second can cover one nearby
+heartbeat if the next report will still fall within the 60-second local validity
+window. A wake from sleep sends one current snapshot for missed intervals.
+
 All six settings are optional and use positive whole seconds. For persistent settings,
 edit `<install root>/state/.env` and restart the worker. An environment override on
 `start`, `enable` or `restart` takes precedence for the supervisor that command launches.
@@ -84,7 +92,7 @@ Use `restart` to change a running supervisor.
 
 | Setting | Default (s) | Purpose |
 | --- | ---: | --- |
-| `WORKER_CLAIM_WAIT_SECONDS` | 15 | Maximum wait for a normal claim (1–30). The Gateway can return work immediately. Self-checks keep their 5-second wait. |
+| `WORKER_CLAIM_WAIT_SECONDS` | 25–30 | Each normal claim picks a random whole-second wait in this range. Set 1–30 to use a fixed wait. Self-checks always use 5 seconds. |
 | `WORKER_HEARTBEAT_INTERVAL_SECONDS` | 30 | Send a full session report using cached profiles when nothing changes (1–59). Keep below the Gateway online window (default 90 seconds). |
 | `WORKER_PROFILE_SYNC_INTERVAL_SECONDS` | 60 | Refresh each healthy provider's window list. New or removed profiles may take one interval to appear. |
 | `WORKER_RETRY_INITIAL_SECONDS` | 2 | Initial retry delay after a failed poll or probe. |
@@ -95,6 +103,11 @@ Both retry limits must be at least the initial delay. Consecutive failures doubl
 up to the limit. Each retry waits a random 80–100% of that delay. Success resets only the
 corresponding retry sequence. A healthy provider with zero profiles follows the normal
 sync interval.
+
+The worker keeps one claim open while it has capacity. An empty response starts
+the next claim immediately. During stop or upgrade, the worker withdraws capacity
+and waits for the outstanding response, which may carry a committed task.
+The HTTP timeout remains 40 seconds.
 
 Each provider refreshes independently. A claim failure backs off the next claim while
 heartbeats and provider timers continue. On reconnect the worker rechecks previously
