@@ -23,7 +23,7 @@ class Delivery:
     def priority(self, waiter):
         if self.notice.kind == "profile":
             # A release can unblock any platform, even a different operation.
-            return -len(waiter.runnable() - self.covered), waiter.order
+            return -len(waiter.scope.capabilities - self.covered), waiter.order
         return waiter.session_id != self.notice.holderId, waiter.order
 
 
@@ -57,12 +57,12 @@ class Handoffs:
         # At most four ordinary attempts. For a release, extend only
         # for previously uncovered pairs (at most 4 platforms x 3 actions).
         if len(delivery.attempted) >= 4 and (
-                delivery.notice.kind != "profile" or waiter.runnable() <= delivery.covered):
+                delivery.notice.kind != "profile" or waiter.scope.capabilities <= delivery.covered):
             return
         waiter.signal.set()
         delivery.attempted.add(waiter.order)
         if delivery.notice.kind == "profile":
-            delivery.covered.update(waiter.runnable())
+            delivery.covered.update(waiter.scope.capabilities)
         if len(first) == 1:
             return
         if len(self.pending) >= 4096:

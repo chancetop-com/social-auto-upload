@@ -66,11 +66,14 @@ def create_apps(stopping: asyncio.Event):
         return {"token": session["token"]}
 
     @desktop.post("/session/report")
-    def report(session: Session, request: Request):
+    async def report(session: Session, request: Request):
         client_id = request.state.client_id
         if session.installation and session.installation.machineId != client_id:
             raise HTTPException(403, "Installation belongs to another client")
-        return store.report(session, client_id)
+        result, changed = await asyncio.to_thread(store.report, session, client_id)
+        if changed:
+            await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=session.sessionId))
+        return result
 
     @internal.get("/internal/sessions/{session_id}")
     def get_session(session_id: UUID):
@@ -127,8 +130,11 @@ def create_apps(stopping: asyncio.Event):
             with wakeups.registry.register(body.sessionId, scope, body.acceptPreparation) as waiter:
                 while not stopping.is_set() and not disconnect.done():
                     notified = waiter.consume()
+                    generation = wakeups.registry.work_generation
                     decision = await asyncio.to_thread(store.claim, body.sessionId)
                     task = decision.task
+                    if decision.scope is not None:
+                        wakeups.registry.reindex(waiter, decision.scope, generation)
                     if decision.may_prepare and body.acceptPreparation:
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
                     wakeups.registry.handoffs.outcome(waiter, task)

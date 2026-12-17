@@ -1,5 +1,6 @@
 """Real installed entry points and disposable processes; only login and HTTP peers are fixtures."""
 import contextlib
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -91,7 +92,9 @@ def installation(tmp_path, request):
                         local.claims.append(data["sessionId"])
                         reply = {"task": {"workflowId": "occ", "task": task}}
                         if local.leased:
-                            reply["task"].update(leaseGrantId="fixture-grant", renewAfterSeconds=.2)
+                            expires = datetime.now(timezone.utc) + timedelta(seconds=900)
+                            reply["task"].update(leaseGrantId="fixture-grant", renewAfterSeconds=.2,
+                                                 leaseExpiresAt=expires.isoformat())
                 if not reply["task"]:
                     local.poll_entered.set()
                     local.allow_poll.wait(6)
@@ -101,7 +104,8 @@ def installation(tmp_path, request):
                 reply = {"task": task}
             elif self.path in {"/publish-task/profile-lease/renew", "/publish-task/profile-lease/complete"}:
                 local.leases.append((self.path, data))
-                reply = {"idle": False}
+                expires = datetime.now(timezone.utc) + timedelta(seconds=900)
+                reply = {"expiresAt": expires.isoformat()} if self.path.endswith("/renew") else {"idle": False}
             elif self.path == "/publish-task/result":
                 local.results.append(data)
                 while not local.ack.wait(.05):

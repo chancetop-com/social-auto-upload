@@ -15,14 +15,14 @@ import httpx
 from . import __version__
 from .auth import GatewayAuth
 from .children import Children
-from .gateway_retry import GatewayRetry
+from .gateway_retry import GATEWAY_TIMEOUT, GatewayRetry
 from .heartbeat import Heartbeat
 from .state import read, write
 from .rollout import installation, progress_body
 from .instagram_events import instagram_command
 from .publish import receipt as publish_receipt
 from .platforms import PUBLISH_CAPABILITIES, publish_args
-from .leases import command_lease, local_close_marker
+from .leases import command_lease, current_grant, lease_valid, local_close_marker
 from .maintenance import daily_cleanup
 from .media import predownload_args
 from .polling import Polling, Retry, wait_for_change
@@ -176,7 +176,7 @@ class Worker:
 
     async def post(self, path, body):
         response = await self.client.post(self.settings.gateway + path, json=body,
-                                          auth=self.settings.auth, follow_redirects=False, timeout=40)
+                                          auth=self.settings.auth, follow_redirects=False, timeout=GATEWAY_TIMEOUT)
         response.raise_for_status()
         try:
             body = response.json()
@@ -216,13 +216,18 @@ class Worker:
 
     @contextmanager
     def open_command(self, args, env):
+        if not lease_valid():
+            raise OSError("Profile lease expired before CLI launch")
+        grant = current_grant.get()
         if self.children and self.settings.cli[-2:] == ("-m", "sau_cli") and args != ["--version"]:
-            with self.children.launch(self.session_id, self.settings.cli[:-2], args, env) as proc:
+            with self.children.launch(self.session_id, self.settings.cli[:-2], args, env, grant=grant) as proc:
                 yield proc
             return
         with subprocess.Popen([*self.settings.cli, *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as proc:
             try:
+                if grant is not None:
+                    grant.attach(proc)
                 yield proc
             except BaseException:
                 proc.kill()
@@ -353,13 +358,15 @@ class Worker:
         return record
 
     async def target(self, task):
+        if not lease_valid():
+            return None
         provider, profile_id = task["provider"], task["profileId"]
         if provider == "local-chrome":
             if profile_id in self.settings.dev_aliases:
                 return ["--account=" + profile_id, "--local-browser=chrome"]
             return None
         probe = self.probes.get(provider)
-        if probe and await probe.visible(profile_id):
+        if probe and await probe.visible(profile_id) and lease_valid():
             return ["--profile-id=" + profile_id]
         return None
 
@@ -419,17 +426,21 @@ class Worker:
         identity = ("workflowId", "postId", "channelId", "organizationId", "bindingId",
                     "provider", "profileId", "platform")
         task = claimed
-        while True:
+        while lease_valid():
             try:
                 ready = await asyncio.to_thread(self.command, [*predownload_args(task), "--wait"], timeout=None)
                 failed = bool(ready.returncode)
             except (ValueError, OSError):
                 failed = True
+            if not lease_valid():
+                return None
             # A download or a replacement manifest can outlive the inventory snapshot.
             workflow = claimed["workflowId"]
             probe = self.probes.get(task["provider"])
             if probe:
                 await self.report_session(target_probe=probe)
+                if not lease_valid():
+                    return None
                 self.starting[workflow] = probe
             try:
                 response = await self.post("/publish-task/start", {
@@ -488,6 +499,8 @@ class Worker:
                     # Only the current start response grants permission to create a child.
                     # A lost response, conflict or restart never execs from the stale claim.
                     task = await self.prepare_start(claimed)
+                    if task is None:
+                        return  # Never authorized. Leave the original claim for reconciliation.
                     receipt = await self.publish(task)
             return await self.post("/publish-task/result", {"sessionId": self.session_id,
                                    "workflowId": workflow_id, "receipt": receipt})

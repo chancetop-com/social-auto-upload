@@ -52,23 +52,25 @@ class ProfileNotice(WireModel):
                 and record.get("operation") != "prepare")
 
 
-NOTICE = TypeAdapter(TaskNotice | SessionNotice | ProfileNotice)
+NOTICES = TypeAdapter(TaskNotice | SessionNotice | ProfileNotice)
 
 
 @dataclass(frozen=True, slots=True)
 class Scope:
     profiles: frozenset[tuple[str, str]]
     capabilities: frozenset[tuple[str, str]]
+    capacity: int
     free_slots: int
-    prepared_starts: bool
 
     @classmethod
     def from_report(cls, report):
+        worker = report["mode"] == "worker"
         return cls(
             frozenset((p["provider"], w["profileId"]) for p in report["providers"]
-                      if p["available"] and report["mode"] == "worker" for w in p["profiles"]),
-            frozenset((c["platform"], c["action"]) for c in report["capabilities"]),
-            report["freeSlots"], report.get("preparedStarts", False),
+                      if worker and p["available"] for w in p["profiles"]),
+            frozenset((c["platform"], c["action"]) for c in report["capabilities"]
+                      if worker and (c["action"] == "check" or report.get("preparedStarts", False))),
+            report["capacity"], report["freeSlots"],
         )
 
 
@@ -89,18 +91,14 @@ class Waiter:
         self.check += 1
         return notified
 
-    def runnable(self):
-        return {pair for pair in self.scope.capabilities if pair[1] == "check" or self.scope.prepared_starts}
-
     def matches(self, notice: TaskNotice | ProfileNotice):
         if not self.scope.free_slots or (notice.kind == "preparation" and not self.accept_preparation):
             return False
         if isinstance(notice, ProfileNotice):
-            return bool(self.runnable())
+            return bool(self.scope.capabilities)
         if notice.sessionId:
             return self.session_id == notice.sessionId
-        return ((notice.action == "check" or self.scope.prepared_starts)
-                and (notice.platform, notice.action) in self.scope.capabilities)
+        return (notice.platform, notice.action) in self.scope.capabilities
 
 
 class Index:
@@ -140,6 +138,7 @@ class Registry:
         self.profiles = Index()
         self.sessions = Index()
         self.seen: OrderedDict[UUID, float] = OrderedDict()
+        self.work_generation = 0
 
     @contextmanager
     def register(self, session_id, scope, accept_preparation):
@@ -156,6 +155,22 @@ class Registry:
             for key in waiter.scope.profiles:
                 self.profiles.remove(key, waiter)
             self.handoffs.outcome(waiter, None, leaving=True)
+
+    def reindex(self, waiter, scope, generation):
+        if scope == waiter.scope:
+            return
+        # A notice received during the query may have missed a newly eligible
+        # route in the old index. Coalesce it with any already pending wakeup.
+        if generation != self.work_generation and scope.free_slots and (
+            not waiter.scope.free_slots or not scope.profiles <= waiter.scope.profiles
+            or not scope.capabilities <= waiter.scope.capabilities
+        ):
+            waiter.signal.set()
+        for key in waiter.scope.profiles - scope.profiles:
+            self.profiles.remove(key, waiter)
+        for key in scope.profiles - waiter.scope.profiles:
+            self.profiles.add(key, waiter)
+        waiter.scope = scope
 
     def notify(self, notice=None):
         if notice is None:
@@ -174,8 +189,9 @@ class Registry:
         if isinstance(notice, SessionNotice):
             for waiter in self.sessions.lookup(notice.sessionId):
                 waiter.signal.set()
-        else:
-            self.handoffs.start(notice)
+            return
+        self.work_generation += 1
+        self.handoffs.start(notice)
 
     def candidates(self, notice):
         if isinstance(notice, TaskNotice) and notice.sessionId:
@@ -189,7 +205,7 @@ class Registry:
             self.notify()
             return
         try:
-            notice = NOTICE.validate_json(data)
+            notice = NOTICES.validate_json(data)
         except ValidationError:
             return
         self.notify(notice)
