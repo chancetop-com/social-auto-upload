@@ -61,7 +61,12 @@ def short_lease(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_poll_waiting_longer_than_validity_can_still_execute_a_fresh_grant(short_lease, dispatch):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_poll_waiting_longer_than_validity_can_still_execute_a_fresh_grant(short_lease, dispatch, legacy):
+    if legacy:
+        async def omit_wait(response):
+            response.headers.pop("X-SAU-Claim-Wait-Ms", None)
+        dispatch.client.event_hooks["response"].append(omit_wait)
     worker = dispatch.worker("window")
     await worker.report()
     async with waiting(dispatch, worker.claim(25)) as (poll,):

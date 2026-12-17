@@ -284,3 +284,23 @@ async def test_retirement_profile(guarded, dispatch, postiz, tmp_path):
         "claim_sql": metrics.cost("/publish-task/claim")["sql"],
         "shared_sql": shared["sql"],
     }))
+
+
+@pytest.mark.asyncio
+async def test_rollback_gateway_long_wait_does_not_consume_short_new_lease(previous, tmp_path, monkeypatch):
+    old_server, _ = previous
+    monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "1")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "3")
+    tls, metrics = loopback_tls(tmp_path), Metrics()
+    with metrics.observe(), live_gateway(tls=tls, middleware=metrics.middleware, server_class=old_server) as api:
+        async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=tls[0]), trust_env=False) as client:
+            lab = Dispatch(api, client, tls, tmp_path, metrics)
+            worker = lab.worker("window")
+            await worker.report()
+            async with waiting(lab, worker.claim(25)) as (poll,):
+                await asyncio.sleep(4)
+                task = {"workflowId": "legacy", "platform": "tiktok", "action": "check",
+                        "requiredCapability": "tiktok.check", "provider": "local-chrome", "profileId": "window"}
+                api.internal.post("/internal/occurrences", json=task).raise_for_status()
+                claim = await asyncio.wait_for(poll, timeout=3)
+                assert (await worker.finish(claim))["state"] == "succeeded"

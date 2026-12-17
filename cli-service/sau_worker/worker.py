@@ -22,7 +22,7 @@ from .rollout import installation, progress_body
 from .instagram_events import instagram_command
 from .publish import receipt as publish_receipt
 from .platforms import PUBLISH_CAPABILITIES, publish_args
-from .leases import command_lease, current_grant, lease_valid, local_close_marker, validate_lease
+from .leases import command_lease, current_grant, expiry, lease_valid, local_close_marker, validate_lease
 from .maintenance import daily_cleanup
 from .media import predownload_args
 from .polling import Polling, Retry, wait_for_change
@@ -95,6 +95,7 @@ class Worker:
         self.ordered_reports = False
         self.capacity_dirty = False
         self.last_report = None
+        self.report_clock = None
         self.changed = asyncio.Event()
         self.claim_wakeup = asyncio.Event()
         self.claim_blocked = False
@@ -324,7 +325,7 @@ class Worker:
         self.capacity_dirty = False
         self.report_sequence += 1
         payload = {**report, "reportSequence": self.report_sequence}
-        sent_at = time.monotonic()
+        sent_at = Deadline.now()
         try:
             if scheduled and self.ordered_reports:
                 reply = await self._post_heartbeat(payload)
@@ -339,6 +340,7 @@ class Worker:
                     or ("reportSequence" in reply and (type(reply["reportSequence"]) is not int
                                                         or reply["reportSequence"] != self.report_sequence))):
                 raise httpx.RemoteProtocolError("Gateway did not confirm this report")
+            self.report_clock = (sent_at, expiry(reply["lastContactAt"])) if "lastContactAt" in reply else None
         except httpx.HTTPError as error:
             self.connected = False
             self.report_failure = error, report, self._gateway_identity()
@@ -356,7 +358,7 @@ class Worker:
             self.connected = not self.capacity_dirty and report == self._snapshot()
         self.ordered_reports = reply.get("reportSequence") == self.report_sequence
         self.last_report = report
-        self.heartbeat.last_sent = sent_at if scheduled else None
+        self.heartbeat.last_sent = sent_at.monotonic if scheduled else None
         self.save_status()
         self.claim_wakeup.set()
         return reply
@@ -364,6 +366,7 @@ class Worker:
     async def claim(self, wait_seconds=None):
         if wait_seconds is None:
             wait_seconds = self.settings.polling.next_claim_wait()
+        contact = self.report_clock
         sent = Deadline.now()
         response, headers = await self._post_response("/publish-task/claim", {
             "sessionId": self.session_id, "waitSeconds": wait_seconds, "acceptPreparation": not self.self_check,
@@ -379,10 +382,18 @@ class Worker:
         # Older Gateways may omit this hint. Never credit more than the
         # requested wait or the locally measured request duration.
         elapsed = headers.get("X-SAU-Claim-Wait-Ms", "")
+        credit = 0
         if re.fullmatch(r"[0-9]{1,5}", elapsed):
-            seconds = int(elapsed) / 1000
-            if seconds <= min(wait_seconds, time.monotonic() - sent.monotonic):
-                sent = sent.after(seconds)
+            credit = int(elapsed) / 1000
+        elif not elapsed and contact and record.get("leaseGrantId"):
+            # Legacy Gateways return a DB timestamp with the report. The
+            # report request began before that instant, giving a conservative
+            # lower bound for when the subsequent claim could have happened.
+            start, reported = contact
+            earliest = start.after(expiry(record.get("claimedAt")) - reported)
+            credit = min(earliest.wall - sent.wall, earliest.monotonic - sent.monotonic)
+        if 0 < credit <= min(wait_seconds, time.monotonic() - sent.monotonic):
+            sent = sent.after(credit)
         return validate_lease(record, sent)
 
     async def target(self, task):
