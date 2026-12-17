@@ -100,7 +100,7 @@ class Worker:
         self.claim_blocked = False
         self.continuous_polling_active = False
         self.heartbeat_request = None
-        self.needs_reconnect = False
+        self.report_failure = None
         self.probes = {name: ProviderProbe(client, name, connection, settings.polling, self.changed)
                        for name, connection in settings.providers.items()}
         root = os.environ.get("SAU_INSTALL_ROOT")
@@ -317,9 +317,12 @@ class Worker:
                     return
             else:
                 reply = await self.post("/session/report", payload)
-        except httpx.HTTPError:
+            # Older Gateways may omit the echo. A mismatched echo never confirms this snapshot.
+            if any(key in reply and reply[key] != payload[key] for key in ("sessionId", "reportSequence")):
+                raise httpx.RemoteProtocolError("Gateway acknowledged a different report")
+        except httpx.HTTPError as error:
             self.connected = False
-            self.needs_reconnect = True
+            self.report_failure = error, report, self._gateway_identity()
             for probe in self.probes.values():
                 probe.invalidate()
             self.save_status()
@@ -328,8 +331,10 @@ class Worker:
             raise
         # Pre-start reports may succeed during heartbeat backoff. Only the
         # heartbeat can admit new work after a disconnect in continuous mode.
-        if scheduled or not self.continuous_polling_active:
+        if not self.continuous_polling_active:
             self.connected = True
+        elif scheduled and not self.connected:
+            self.connected = not self.capacity_dirty and report == self._snapshot()
         self.ordered_reports = reply.get("reportSequence") == self.report_sequence
         self.last_report = report
         self.heartbeat.last_sent = sent_at if scheduled else None
@@ -554,18 +559,44 @@ class Worker:
             maintenance.cancel()
             await asyncio.gather(maintenance, return_exceptions=True)
 
-    async def _recover_gateway(self, retry):
-        retry.failed()
-        await self.pause(retry.due - time.monotonic())
-        if self.draining:
-            return
+    def _recheck_windows(self):
         now = time.monotonic()
         for probe in self.probes.values():
             probe.recheck(now)
 
+    async def _recover_gateway(self, retry):
+        deadline = 0
+        while True:
+            error, rejected, identity = self.report_failure
+            self.report_failure = None
+            delay = await retry.failed(error, auth=self.settings.auth, client=self.client)
+            # A mandatory preflight may fail during backoff. Observe its Retry-After
+            # immediately and wait until both deadlines, without stacking delays.
+            deadline = max(deadline, time.monotonic() + (delay or 0))
+            while not self.draining and self.report_failure is None and time.monotonic() < deadline:
+                self.changed.clear()
+                await wait_for_change(self.changed, deadline - time.monotonic())
+            if self.draining:
+                return
+            if self.report_failure is None:
+                break
+        if delay is None:
+            print(f"Gateway report paused (HTTP {retry.status}). Check configuration or request.",
+                  file=sys.stderr, flush=True)
+            self._recheck_windows()
+            while not self.draining and identity == self._gateway_identity():
+                # Missing entries during reconfirmation are not a corrected report.
+                if all(p.entry is not None for p in self.probes.values()) and self._snapshot() != rejected:
+                    break
+                self.changed.clear()
+                await wait_for_change(self.changed, 1)
+            retry.corrected()
+        if not self.draining:
+            self._recheck_windows()
+
     async def _heartbeat(self):
         policy = self.settings.polling
-        retry = Retry(policy.retry_initial, policy.retry_max)
+        retry = GatewayRetry(policy)
         await self.changed.wait()
         while not self.draining:
             # Coalesce ready provider and capacity events at the same deadline.
@@ -573,18 +604,20 @@ class Worker:
             self.changed.clear()
             try:
                 async with self.report_lock:
-                    if not self.needs_reconnect:
+                    if self.report_failure is None:
                         await self._report_locked(scheduled=True)
             except httpx.HTTPError:
-                pass  # Both explicit and periodic reports set needs_reconnect.
-            if self.needs_reconnect:
+                pass  # Both explicit and periodic failures feed this recovery loop.
+            if self.report_failure is not None:
                 await self._recover_gateway(retry)
-                self.needs_reconnect = False
                 if (not self.draining and any(p.entry is None for p in self.probes.values())
                         and not any(p["available"] for p in self.providers)):
                     # Resume on the first fresh observation, without waiting for slower peers.
                     self.changed.clear()
                     await wait_for_change(self.changed, policy.heartbeat_interval)
+                continue
+            if not self.connected:
+                # Recovery was superseded in flight. Send the latest snapshot before admitting claims.
                 continue
             retry.succeeded()
             await wait_for_change(self.changed, self.heartbeat.due - time.monotonic())
