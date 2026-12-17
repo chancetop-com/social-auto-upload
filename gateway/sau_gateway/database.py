@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.resources import files
 import os
 from uuid import uuid4
@@ -22,6 +23,12 @@ class Missing(Exception):
 
 class Conflict(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ClaimDecision:
+    task: dict | None = None
+    may_prepare: bool = False
 
 
 MIGRATION_LOCK_ID = 893672101
@@ -266,17 +273,19 @@ class Store:
         self.session_cache.put(session)
         return session
 
-    def require_owner(self, session_id, client_id):
+    def require_owner(self, session_id, client_id, *, with_report=False):
         # The owner is immutable for the lifetime of the session.
         with self.connect() as db:
-            found = db.execute(
-                select(1).where(
+            found = db.scalar(
+                select(DesktopSession.report if with_report else 1).where(
                     DesktopSession.session_id == session_id,
                     DesktopSession.client_id == client_id,
                 )
-            ).first()
-            if not found:
+            )
+            if found is None:
                 raise Missing()
+            if with_report:
+                return found
 
     def report(self, session, client_id):
         with self.connect() as db:
@@ -391,7 +400,7 @@ class Store:
                     )
                     + func.make_interval(0, 0, 0, 0, 0, 0, self.claim_seconds),
                 )
-            db.execute(
+            inserted = db.scalar(
                 pg_insert(Occurrence)
                 .values(
                     workflow_id=task.workflowId,
@@ -400,8 +409,9 @@ class Store:
                     claim_deadline=claim_deadline,
                 )
                 .on_conflict_do_nothing(index_elements=[Occurrence.workflow_id])
+                .returning(Occurrence.workflow_id)
             )
-            return self._get(db, task.workflowId)
+            return self._get(db, task.workflowId), inserted is not None
 
     def _get(self, db, workflow_id):
         db.execute(
@@ -478,7 +488,7 @@ class Store:
                 )
             return self._get(db, ref.workflowId)
 
-    def claim(self, session_id):
+    def claim(self, session_id) -> ClaimDecision:
         with self.connect() as db:
             row = one(
                 db.execute(
@@ -492,16 +502,22 @@ class Store:
                 raise Missing()
             report = row["report"]
             if not report["freeSlots"] or releases.blocked_claim(db, report):
-                return None
+                return ClaimDecision()
             # The session row serializes concurrent polls even if a stale report advertises free slots.
             if leases.occupied_slots(db, session_id) >= report["capacity"]:
-                return None
+                return ClaimDecision()
             visible = [
                 {"provider": p["provider"], "profileId": profile["profileId"]}
                 for p in report["providers"]
                 if p["available"]
                 for profile in p["profiles"]
             ]
+            # Decide whether to consult the preparation queue from the locked
+            # report, never from the potentially stale routing snapshot.
+            empty = ClaimDecision(may_prepare=(
+                report["mode"] == "worker" and report.get("preparedStarts", False)
+                and bool(visible) and any(c["action"] != "check" for c in report["capabilities"])
+            ))
             row = one(
                 db.execute(
                     text(
@@ -534,10 +550,10 @@ class Store:
                 )
             )
             if row is None:
-                return None
+                return empty
             lease = leases.acquire(db, session_id, row["task"], self.lease_policy)
             if lease is None:
-                return None
+                return empty
             claimed = one(
                 db.execute(
                     text(
@@ -565,7 +581,7 @@ class Store:
             )
             if claimed is None:
                 db.rollback()
-                return None
+                return empty
             db.execute(
                 text(
                     """
@@ -576,7 +592,7 @@ class Store:
                 ),
                 {"session_id": session_id},
             )
-            return {**claimed, "renewAfterSeconds": self.lease_policy.renew_seconds}
+            return ClaimDecision(task={**claimed, "renewAfterSeconds": self.lease_policy.renew_seconds})
 
     def _can_run(self, db, session_id, task, *, check_action=True, reserved=False):
         report = db.execute(

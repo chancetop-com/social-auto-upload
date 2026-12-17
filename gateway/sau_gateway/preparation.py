@@ -11,12 +11,13 @@ def enqueue_preparation(store, offer):
         db.execute(
             delete(MediaPreparation).where(MediaPreparation.expires_at <= func.clock_timestamp())
         )
-        db.execute(
+        inserted = db.scalar(
             text(
                 """
                 INSERT INTO media_preparation(workflow_id, task, expires_at)
                 SELECT :workflow_id, :task, :expires_at WHERE :expires_at > clock_timestamp()
                 ON CONFLICT (workflow_id) DO NOTHING
+                RETURNING workflow_id
                 """
             ).bindparams(bindparam("task", type_=JSONB)),
             {
@@ -25,6 +26,7 @@ def enqueue_preparation(store, offer):
                 "expires_at": offer.expiresAt,
             },
         )
+        return inserted is not None
 
 
 def take_preparation(store, session_id):
