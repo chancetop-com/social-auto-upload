@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from sqlalchemy import bindparam, text
 from sqlalchemy.dialects.postgresql import JSONB
 
+from .leases import OCCUPIED_SLOTS
 from .routing import ProfileNotice, TaskNotice
 
 
@@ -70,55 +71,66 @@ class ExpiryTimers:
 # Only expand live inventory when the ordinary bounded read fills a page.
 # Match before LIMIT, so work for offline profiles cannot occlude every
 # local route. Reports on another instance may have changed without notice.
-LOCAL_ROUTES = """
-    WITH routes AS MATERIALIZED (
+LOCAL_ROUTES = f"""
+    WITH available AS MATERIALIZED (
+        SELECT session_id, report FROM desktop_session s
+        WHERE s.session_id = ANY(:sessions) AND s.report->>'mode' = 'worker'
+          AND (s.report->>'freeSlots')::int > 0
+          AND ({OCCUPIED_SLOTS.format(session="s.session_id")}) < (s.report->>'capacity')::int
+    ), routes AS MATERIALIZED (
         SELECT provider->>'provider' AS provider, profile->>'profileId' AS profile,
                capability->>'platform' AS platform, capability->>'action' AS action,
                s.session_id = ANY(:preparers) AS prepares
-        FROM desktop_session s
+        FROM available s
         CROSS JOIN jsonb_array_elements(s.report->'providers') provider
         CROSS JOIN jsonb_array_elements(provider->'profiles') profile
         CROSS JOIN jsonb_array_elements(s.report->'capabilities') capability
-        WHERE s.session_id = ANY(:sessions) AND s.report->>'mode' = 'worker'
-          AND (s.report->>'freeSlots')::int > 0 AND provider->'available' = 'true'::jsonb
+        WHERE provider->'available' = 'true'::jsonb
           AND (capability->>'action' = 'check' OR s.report->'preparedStarts' = 'true'::jsonb)
     )
 """
-MATCH_ROUTE = """
-    (task->>'provider', task->>'profileId', task->>'platform', task->>'action')
-        IN (SELECT provider, profile, platform, action FROM routes {condition})
-"""
+ROUTE = "task->>'provider', task->>'profileId', task->>'platform', task->>'action'"
 
 
 def due_notices(store, waiting=None):
-    # One read for the instance, independent of idle node count. A normal
-    # poll can discover work with more than one poll window left.
-    formal = preparation = ""
-    if waiting is not None:
-        formal = ("AND (target_session = ANY(:sessions) OR (target_session IS NULL AND "
-                  + MATCH_ROUTE.format(condition="") + "))")
-        preparation = "AND " + MATCH_ROUTE.format(condition="WHERE prepares")
+    # Only overflow needs live inventory and grouping. One busy route cannot
+    # fill a second page and hide an entirely different available profile.
+    if waiting is None:
+        formal = preparation = ""
+        task_order = "claim_deadline, workflow_id"
+        prep_order = "expires_at, workflow_id"
+    else:
+        formal = f"""
+            AND (target_session = ANY(:sessions) OR (target_session IS NULL AND
+                 ({ROUTE}) IN (SELECT provider, profile, platform, action FROM routes)))
+            GROUP BY target_session, {ROUTE}
+        """
+        preparation = f"""
+            AND ({ROUTE}) IN (SELECT provider, profile, platform, action FROM routes WHERE prepares)
+            GROUP BY {ROUTE}
+        """
+        task_order = "min(claim_deadline), min(workflow_id)"
+        prep_order = "min(expires_at), min(workflow_id)"
     with store.connect() as db:
         rows = db.execute(text(f"""
             {LOCAL_ROUTES if waiting is not None else ""}
-            SELECT work.kind, work.task->>'provider' AS provider, work.task->>'profileId' AS profile,
-                   work.task->>'platform' AS platform, work.task->>'action' AS action,
-                   work.target_session, lease.session_id AS holder
+            SELECT work.*, lease.session_id AS holder
             FROM (
-                (SELECT 'task' AS kind, task, target_session FROM occurrence
+                (SELECT 'task' AS kind, target_session, {ROUTE} FROM occurrence
                  WHERE state = 'pending' AND claim_deadline > statement_timestamp()
                    AND claim_deadline <= statement_timestamp() + interval '35 seconds'
                  {formal}
-                 ORDER BY claim_deadline, workflow_id LIMIT 128)
+                 ORDER BY {task_order} LIMIT 128)
                 UNION ALL
-                (SELECT 'preparation', task, NULL FROM media_preparation p
+                (SELECT 'preparation', NULL, {ROUTE} FROM media_preparation p
                  WHERE offered_at IS NULL AND expires_at > statement_timestamp()
                    AND expires_at <= statement_timestamp() + interval '35 seconds'
                    AND NOT EXISTS (SELECT 1 FROM occurrence o WHERE o.workflow_id = p.workflow_id)
                  {preparation}
-                 ORDER BY expires_at, workflow_id LIMIT 128)
-            ) work LEFT JOIN profile_lease lease
-              ON lease.provider = work.task->>'provider' AND lease.profile_id = work.task->>'profileId'
+                 ORDER BY {prep_order} LIMIT 128)
+            ) work(kind, target_session, provider, profile, platform, action)
+            LEFT JOIN profile_lease lease
+              ON lease.provider = work.provider AND lease.profile_id = work.profile
              AND lease.expires_at > statement_timestamp()
         """), waiting or {}).all()
     if waiting is None and any(sum(row.kind == kind for row in rows) >= 128 for kind in ("task", "preparation")):

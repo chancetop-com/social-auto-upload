@@ -49,18 +49,16 @@ def holder(db, task):
     )
 
 
+OCCUPIED_SLOTS = """
+    SELECT count(*) FROM occurrence o LEFT JOIN profile_lease l ON l.grant_id = o.lease_grant_id
+    WHERE o.session_id = {session} AND o.command_ended_at IS NULL AND (
+         l.expires_at > clock_timestamp() OR (o.lease_grant_id IS NULL
+         AND o.lease_expires_at > clock_timestamp() AND o.state IN ('claimed', 'started')))
+"""
+
+
 def occupied_slots(db, session_id):
-    return db.execute(
-        text(
-            """
-            SELECT count(*) AS n FROM occurrence o LEFT JOIN profile_lease l ON l.grant_id = o.lease_grant_id
-            WHERE o.session_id = :session_id AND o.command_ended_at IS NULL AND (
-                 l.expires_at > clock_timestamp() OR (o.lease_grant_id IS NULL
-                 AND o.lease_expires_at > clock_timestamp() AND o.state IN ('claimed', 'started')))
-            """
-        ),
-        {"session_id": session_id},
-    ).scalar_one()
+    return db.scalar(text(OCCUPIED_SLOTS.format(session=":session_id")), {"session_id": session_id})
 
 
 def acquire(db, session_id, task, policy):

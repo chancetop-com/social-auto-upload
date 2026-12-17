@@ -205,17 +205,25 @@ async def test_shared_recovery_chooses_a_single_candidate_for_a_lost_route(share
 @pytest.fixture
 def one_scan(monkeypatch, shared):
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "2")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "30")
 
 
 @pytest.mark.asyncio
-async def test_one_shared_scan_can_reach_both_queues_behind_unreachable_work(
-        one_scan, dispatch, gateway_env, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True], ids=["unreachable", "stale-slots"])
+async def test_one_shared_scan_can_reach_both_queues_behind_blocked_work(
+        one_scan, dispatch, gateway_env, monkeypatch, blocked):
     workers = [dispatch.worker(key) for key in ("publish", "prepare", "idle")]
+    if blocked:
+        workers.append(dispatch.worker("busy"))
     await asyncio.gather(*(worker.report() for worker in workers))
+    if blocked:
+        occupied = dict(video("active"), profileId="busy")
+        dispatch.api.internal.post("/internal/occurrences", json=occupied).raise_for_status()
+        assert (await workers[-1].claim(0))["workflowId"] == "active"
+        await workers[-1].report_session()  # Positive inventory despite the occupied database slot.
     monkeypatch.delenv("GATEWAY_REDIS_URL")
     with live_gateway(tls=dispatch.tls) as publisher:
-        # The first page of each queue has no local waiter. Require delivery
-        # before a second scan, even when all deadlines are identical.
+        # Require delivery before a second scan, even with identical deadlines.
         deadline = (db_now(gateway_env) + timedelta(seconds=8)).isoformat()
 
         def enqueue(workflow, profile):
@@ -225,7 +233,7 @@ async def test_one_shared_scan_can_reach_both_queues_behind_unreachable_work(
             publisher.internal.post("/internal/preparations", json=dict(task=prep, expiresAt=deadline)).raise_for_status()
 
         for i in range(128):
-            enqueue(f"absent-{i}", f"absent-{i}")
+            enqueue(f"absent-{i}", "busy" if blocked else f"absent-{i}")
         async with waiting(dispatch, *(worker.claim(15) for worker in workers)) as polls:
             enqueue("z-work", "publish")
             publish, prepare = await asyncio.wait_for(asyncio.gather(*polls[:2]), timeout=3.5)
