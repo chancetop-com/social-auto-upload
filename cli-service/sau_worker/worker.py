@@ -15,6 +15,7 @@ import httpx
 from . import __version__
 from .auth import GatewayAuth
 from .children import Children
+from .heartbeat import Heartbeat
 from .state import read, write
 from .rollout import installation, progress_body
 from .instagram_events import instagram_command
@@ -93,7 +94,6 @@ class Worker:
         self.ordered_reports = False
         self.capacity_dirty = False
         self.last_report = None
-        self.next_report = 0
         self.changed = asyncio.Event()
         self.claim_wakeup = asyncio.Event()
         self.claim_blocked = False
@@ -108,6 +108,7 @@ class Worker:
         if self.installation:
             settings.auth.device_id = self.installation["machineId"]
             settings.auth.state_dir = self.state
+        self.heartbeat = Heartbeat(settings.auth.device_id, settings.polling.heartbeat_interval)
         self.generation = os.environ.get("SAU_WORKER_GENERATION")
         self.children = Children(self.state) if self.state else None
 
@@ -297,8 +298,8 @@ class Worker:
     async def _report_locked(self, *, scheduled=False):
         """Serialize complete snapshots so a late response cannot overwrite newer state."""
         report = self._snapshot()
-        if (scheduled and self.connected and not self.capacity_dirty
-                and time.monotonic() < self.next_report and report == self.last_report):
+        unchanged = self.connected and not self.capacity_dirty and report == self.last_report
+        if scheduled and not self.heartbeat.required(unchanged):
             self.save_status()
             self.claim_wakeup.set()
             return
@@ -306,6 +307,7 @@ class Worker:
         self.capacity_dirty = False
         self.report_sequence += 1
         payload = {**report, "reportSequence": self.report_sequence}
+        sent_at = time.monotonic()
         try:
             if scheduled and self.ordered_reports:
                 reply = await self._post_heartbeat(payload)
@@ -328,7 +330,7 @@ class Worker:
             self.connected = True
         self.ordered_reports = reply.get("reportSequence") == self.report_sequence
         self.last_report = report
-        self.next_report = time.monotonic() + self.settings.polling.heartbeat_interval
+        self.heartbeat.last_sent = sent_at if scheduled else None
         self.save_status()
         self.claim_wakeup.set()
         return reply
@@ -567,7 +569,7 @@ class Worker:
                     await wait_for_change(self.changed, policy.heartbeat_interval)
                 continue
             retry.succeeded()
-            await wait_for_change(self.changed, self.next_report - time.monotonic())
+            await wait_for_change(self.changed, self.heartbeat.due - time.monotonic())
 
     async def _claim_loop(self, running):
         policy = self.settings.polling

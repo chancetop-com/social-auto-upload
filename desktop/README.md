@@ -75,6 +75,14 @@ A successful bootstrap prints its install root and supervisor PID. See the [Wind
 
 ## Worker polling
 
+The worker reports as soon as it has an initial snapshot. Regular heartbeats use a
+fixed slot in each UTC interval, based on the installation's machine ID. Outside an
+installation the worker uses its configured device ID or a temporary ID for the
+life of the process. Changes and reconnects send fresh reports without shifting
+that slot. A matching report accepted within the last second can cover one nearby
+heartbeat if the next report will still fall within the 60-second local validity
+window. A wake from sleep sends one current snapshot for missed intervals.
+
 All six settings are optional and use positive whole seconds. For persistent settings,
 edit `<install root>/state/.env` and restart the worker. An environment override on
 `start`, `enable` or `restart` takes precedence for the supervisor that command launches.
