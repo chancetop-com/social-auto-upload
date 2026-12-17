@@ -489,7 +489,7 @@ async def test_drain_finishes_legacy_heartbeat_before_withdrawing_capacity(monke
         if desk.now == 5:
             await asyncio.sleep(4)
         delivered.append((desk.now, json.loads(request.content)["freeSlots"]))
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json={"sessionId": json.loads(request.content)["sessionId"]})
 
     desk.respond = gateway
     monkeypatch.setattr(Worker, "draining", property(lambda self: desk.now >= 6))
@@ -593,7 +593,7 @@ async def test_preflight_supersedes_slow_heartbeat_only_when_gateway_orders_repo
             desk.reports.append((desk.now, json.loads(request.content)))
             if desk.now == 5:
                 await asyncio.sleep(20)
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"sessionId": json.loads(request.content)["sessionId"]})
         return await normal(request)
 
     desk.respond = gateway

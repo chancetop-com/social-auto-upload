@@ -220,3 +220,16 @@ async def test_corrected_credentials_can_exchange_again_without_resetting_backof
     assert len(exchanges) == 3 and 5 <= exchanges[2] <= 6
     corrected = exchanges[2]
     assert desk.attempts == [0, 2, 2, corrected, corrected, corrected + 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [{"renewAfterSeconds": 0}, {"leaseExpiresAt": "bad"}, {"leaseGrantId": ""}])
+async def test_bad_grant_does_not_reset_claim_backoff_or_start_a_command(monkeypatch, invalid):
+    monkeypatch.setattr(random, "uniform", lambda low, high: high)
+    task = {"workflowId": "item", "provider": "bitbrowser", "profileId": "one",
+            "action": "check", "platform": "tiktok", "requiredCapability": "tiktok.check"}
+    record = {"workflowId": "item", "task": task, "leaseGrantId": "10000000-0000-4000-8000-000000000001",
+              "leaseExpiresAt": "2030-01-01T00:00:00Z", "renewAfterSeconds": 2, **invalid}
+    desk = ClaimDesktop(httpx.Response(502), httpx.Response(200, json={"task": record}), httpx.Response(503))
+    await desk.run_for(monkeypatch, 15)
+    assert desk.attempts == [0, 2, 6, 14]

@@ -92,7 +92,7 @@ async def desktop(script, *, prepared=False, provider="local-chrome", code=0,
         path = request.url.path
         if path == "/session/report":
             reports.append(body)
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"sessionId": body["sessionId"]})
         if path == "/publish-task/claim":
             return httpx.Response(200, json={"task": {"workflowId": workflow, "task": task}})
         if path == "/publish-task/start":
@@ -345,7 +345,7 @@ async def test_optional_preparation_runs_only_media_enqueue(child):
         if request.url.path == "/session":
             return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
         assert request.url.path == "/session/report"
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json={"sessionId": json.loads(request.content)["sessionId"]})
 
     settings = replace(Settings.from_env({**CLIENT_ENV, "SAU_DEV_CHROME_ALIASES": "alias"}),
                        cli=(sys.executable, str(child)))

@@ -22,7 +22,7 @@ from .rollout import installation, progress_body
 from .instagram_events import instagram_command
 from .publish import receipt as publish_receipt
 from .platforms import PUBLISH_CAPABILITIES, publish_args
-from .leases import command_lease, current_grant, lease_valid, local_close_marker
+from .leases import command_lease, current_grant, lease_valid, local_close_marker, validate_lease
 from .maintenance import daily_cleanup
 from .media import predownload_args
 from .polling import Polling, Retry, wait_for_change
@@ -321,9 +321,13 @@ class Worker:
                     return
             else:
                 reply = await self.post("/session/report", payload)
-            # Older Gateways may omit the echo. A mismatched echo never confirms this snapshot.
-            if any(key in reply and reply[key] != payload[key] for key in ("sessionId", "reportSequence")):
-                raise httpx.RemoteProtocolError("Gateway acknowledged a different report")
+            # A legacy reply identifies the session but may omit the sequence.
+            # Every supplied echo must match, and an empty object confirms nothing.
+            if (not {"sessionId", "reportSequence"}.intersection(reply)
+                    or reply.get("sessionId", self.session_id) != self.session_id
+                    or ("reportSequence" in reply and (type(reply["reportSequence"]) is not int
+                                                        or reply["reportSequence"] != self.report_sequence))):
+                raise httpx.RemoteProtocolError("Gateway did not confirm this report")
         except httpx.HTTPError as error:
             self.connected = False
             self.report_failure = error, report, self._gateway_identity()
@@ -359,6 +363,7 @@ class Worker:
         if (not isinstance(task, dict) or task.get("workflowId") != record.get("workflowId")
                 or not all(isinstance(task.get(key), str) and task[key] for key in required)):
             raise httpx.RemoteProtocolError("Gateway returned an invalid claim")
+        validate_lease(record)
         return record
 
     async def target(self, task):

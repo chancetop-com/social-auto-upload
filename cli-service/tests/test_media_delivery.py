@@ -97,6 +97,8 @@ if sys.argv[0].endswith("sau_cli.py"):
     def gateway(request):
         if request.url.path == "/session":
             return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        if request.url.path == "/session/report":
+            return httpx.Response(200, json={"sessionId": json.loads(request.content)["sessionId"]})
         if request.url.path == "/publish-task/start":
             starts.append(json.loads(request.content))
             if not bound:

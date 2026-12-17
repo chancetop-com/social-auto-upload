@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import time
+from uuid import UUID
 
 import httpx
 
@@ -32,6 +33,19 @@ def expiry(value):
         return stamp.timestamp()
     except (ValueError, AttributeError, OverflowError):
         raise httpx.RemoteProtocolError("Gateway returned an invalid Profile lease expiration") from None
+
+
+def validate_lease(record):
+    if record.get("leaseGrantId") is None and "renewAfterSeconds" not in record:
+        return  # A command claimed before the Gateway's lease migration.
+    try:
+        UUID(record.get("leaseGrantId"))
+    except (ValueError, TypeError, AttributeError):
+        raise httpx.RemoteProtocolError("Gateway returned an invalid Profile grant") from None
+    interval = record.get("renewAfterSeconds")
+    if type(interval) not in (float, int) or not 0 < interval < float("inf"):
+        raise httpx.RemoteProtocolError("Gateway returned an invalid Profile renewal interval")
+    return interval, expiry(record.get("leaseExpiresAt"))
 
 
 class Grant:
@@ -126,17 +140,15 @@ async def complete(worker, body, task, marker, grant):
 
 @asynccontextmanager
 async def command_lease(worker, record):
-    if not record.get("leaseGrantId"):
-        # A command already claimed before the Gateway's lease migration.
+    lease = validate_lease(record)
+    if lease is None:
         yield
         return
     body = {"workflowId": record["workflowId"], "sessionId": worker.session_id,
             "leaseGrantId": record["leaseGrantId"]}
     task = record["task"]
-    interval = record.get("renewAfterSeconds")
-    if type(interval) not in (float, int) or not 0 < interval < float("inf"):
-        raise httpx.RemoteProtocolError("Gateway returned an invalid Profile renewal interval")
-    grant = Grant(expiry(record.get("leaseExpiresAt")))
+    interval, expires = lease
+    grant = Grant(expires)
     renewal = asyncio.create_task(heartbeat(worker, body, interval, grant))
     with TemporaryDirectory(prefix="sau-close-") as directory:
         marker = Path(directory) / "closed"

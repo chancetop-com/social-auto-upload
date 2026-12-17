@@ -50,7 +50,7 @@ async def test_reconnect_reports_pages_additions_removals_and_one_provider_offli
             assert_signed_post(request)
             assert "local-token" not in request.content.decode()
             snapshots.append(body)
-            return httpx.Response(200, json={"lastContactAt": "2026-01-01T00:00:00Z"})
+            return httpx.Response(200, json={"sessionId": body["sessionId"], "lastContactAt": "2026-01-01T00:00:00Z"})
         assert {"x-client-id", "x-hmac", "x-timestamp"}.isdisjoint(request.headers)
         page = body["page"]
         if request.url.path == "/browser/list":

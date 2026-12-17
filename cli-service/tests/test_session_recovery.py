@@ -79,7 +79,8 @@ async def test_corrected_access_rechecks_windows_that_disappeared_while_paused(m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [{"reportSequence": 1}, {"sessionId": "another-session"}])
+@pytest.mark.parametrize("stale", [{}, {"error": "failed"}, {"reportSequence": 1}, {"reportSequence": 2.0},
+                                   {"sessionId": "another-session"}])
 async def test_acknowledgement_must_belong_to_the_recovery_report(monkeypatch, stale):
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
     desk = Desktop()
