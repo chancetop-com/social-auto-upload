@@ -145,15 +145,18 @@ def lease_event(publisher, worker, record, action, **fields):
 
 @pytest.mark.asyncio
 async def test_returning_one_platform_only_wakes_holder_and_preserves_other_commands(targeted, dispatch):
-    owner = dispatch.worker("operator-approved", capacity=2)
+    owner = dispatch.worker("operator-approved", capacity=3)
     other = dispatch.worker("operator-approved")
     await asyncio.gather(owner.report(), other.report())
     instagram = {"workflowId": "ig", "provider": "local-chrome", "profileId": "operator-approved",
                  "platform": "instagram", "action": "check", "requiredCapability": "instagram.check"}
-    for task in [video("A"), instagram, dict(instagram, workflowId="following")]:
+    blocked = dict(instagram, workflowId="tiktok-check", platform="tiktok", requiredCapability="tiktok.check")
+    for task in [video("A"), instagram, blocked, dict(instagram, workflowId="following")]:
         dispatch.api.internal.post("/internal/occurrences", json=task).raise_for_status()
     first, second = await owner.claim(0), await owner.claim(0)
     assert [first["workflowId"], second["workflowId"]] == ["A", "ig"]
+    # A spare slot cannot start either check on a busy platform.
+    assert await owner.claim(0) is None
     with live_gateway(tls=dispatch.tls) as publisher:
         async with waiting(dispatch, owner.claim(15), other.claim(15)) as (holder, competitor):
             assert lease_event(publisher, owner, second, "complete").json() == {"idle": False}
