@@ -45,11 +45,21 @@ class GatewayClients:
 
 
 @contextmanager
-def live_gateway():
+def live_gateway(*, tls=None, middleware=None):
     with ExitStack() as resources:
         public = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
         internal = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
         server = GatewayServer(internal.getsockname()[1])
+        scheme, verify = "http", True
+        if tls:
+            cert, key = tls
+            server.config.ssl_certfile = str(cert)
+            server.config.ssl_keyfile = str(key)
+            server.config.access_log = False
+            server.config.configure_logging()
+            scheme, verify = "https", ssl.create_default_context(cafile=cert)
+        if middleware:
+            server.config.app = middleware(server.config.app)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [public, internal]}, daemon=True)
         thread.start()
         try:
@@ -57,23 +67,28 @@ def live_gateway():
             while not server.started:
                 assert thread.is_alive() and time.monotonic() < deadline, "gateway listeners did not start"
                 time.sleep(.01)
-            public_url, internal_url = [f"http://127.0.0.1:{s.getsockname()[1]}" for s in (public, internal)]
-            yield GatewayClients(
-                resources.enter_context(httpx.Client(base_url=public_url, auth=desktop_auth(), trust_env=False, timeout=30)),
-                resources.enter_context(httpx.Client(base_url=internal_url, trust_env=False, timeout=30)),
-                server.stopping)
+            public_url, internal_url = [f"{scheme}://127.0.0.1:{s.getsockname()[1]}" for s in (public, internal)]
+            with httpx.Client(verify=verify, base_url=public_url, auth=desktop_auth(), trust_env=False, timeout=40) as signed:
+                with httpx.Client(verify=verify, base_url=internal_url, trust_env=False, timeout=30) as private:
+                    yield GatewayClients(signed, private, server.stopping)
         finally:
             server.should_exit = True
             thread.join(timeout=10)
             assert not thread.is_alive()
 
 
-@contextmanager
-def tls_ingress(port, tmp):
+def loopback_tls(tmp):
     cert, key = tmp / 'loopback.crt', tmp / 'loopback.key'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
                     '-keyout', key, '-out', cert], check=True, capture_output=True)
+
+    return cert, key
+
+
+@contextmanager
+def tls_ingress(port, tmp):
+    cert, key = loopback_tls(tmp)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):

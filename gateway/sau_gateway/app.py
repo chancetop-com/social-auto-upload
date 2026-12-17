@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import logging
 import os
 from uuid import UUID, uuid4
 
@@ -14,6 +15,9 @@ from .preparation import enqueue_preparation, take_preparation
 from .wakeups import Wakeups
 from .database import Conflict, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
+
+
+claim_log = logging.getLogger("sau_gateway.claim")
 
 
 def create_apps(stopping: asyncio.Event):
@@ -118,10 +122,14 @@ def create_apps(stopping: asyncio.Event):
         try:
             with wakeups.register() as event:
                 while not stopping.is_set() and not disconnect.done():
+                    notified = event.is_set()
                     event.clear()  # A notification during the query remains set when it returns.
                     task = await asyncio.to_thread(store.claim, body.sessionId)
                     if not task and body.acceptPreparation:
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
+                    claim_log.debug("Claim check complete", extra={
+                        "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
+                    })
                     remaining = deadline - loop.time()
                     if task or remaining <= 0:
                         return {"task": task}
