@@ -6,11 +6,11 @@ from datetime import datetime
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-import time
 from uuid import UUID
 
 import httpx
 
+from .children import Deadline
 from .gateway_retry import GATEWAY_TIMEOUT, GatewayRetry
 from .providers import window_closed
 from .state import write
@@ -35,9 +35,24 @@ def expiry(value):
         raise httpx.RemoteProtocolError("Gateway returned an invalid Profile lease expiration") from None
 
 
-def validate_lease(record):
+class LeasedClaim(dict):
+    """Keep the local request origin out of the wire record."""
+
+    def __init__(self, record, sent):
+        super().__init__(record)
+        # Both timestamps come from the same DB clock. Starting before the
+        # request conservatively charges even long polling and reply latency.
+        self.sent = sent
+        self.claimed_at = expiry(record.get("claimedAt"))
+        self.deadline = self.until(expiry(record.get("leaseExpiresAt")))
+
+    def until(self, server_expiry):
+        return self.sent.after(server_expiry - self.claimed_at)
+
+
+def validate_lease(record, sent):
     if record.get("leaseGrantId") is None and "renewAfterSeconds" not in record:
-        return  # A command claimed before the Gateway's lease migration.
+        return record  # A command claimed before the Gateway's lease migration.
     try:
         UUID(record.get("leaseGrantId"))
     except (ValueError, TypeError, AttributeError):
@@ -45,7 +60,7 @@ def validate_lease(record):
     interval = record.get("renewAfterSeconds")
     if type(interval) not in (float, int) or not 0 < interval < float("inf"):
         raise httpx.RemoteProtocolError("Gateway returned an invalid Profile renewal interval")
-    return interval, expiry(record.get("leaseExpiresAt"))
+    return LeasedClaim(record, sent)
 
 
 class Grant:
@@ -60,7 +75,7 @@ class Grant:
         if self.timer is not None:
             self.timer.cancel()
         self.expires = expires
-        self.timer = asyncio.get_running_loop().call_later(expires - time.time(), self.revoke)
+        self.timer = asyncio.get_running_loop().call_later(expires.remaining(), self.revoke)
         if (deadline := self.child_deadline) is not None:
             try:
                 write(deadline, expires)
@@ -69,11 +84,11 @@ class Grant:
 
     @property
     def remaining(self):
-        return min(self.expires - time.time(), self.timer.when() - time.monotonic())
+        return self.expires.remaining()
 
     def revoke(self):
         self.timer.cancel()
-        self.expires = 0
+        self.expires = Deadline(0, 0)
         if self.process is not None:
             self.process.kill()
 
@@ -88,7 +103,8 @@ class Grant:
             process.kill()
 
 
-async def heartbeat(worker, body, interval, grant):
+async def heartbeat(worker, body, record, grant):
+    interval = record["renewAfterSeconds"]
     retry = GatewayRetry(worker.settings.polling)
     delay = interval
     retrying = False
@@ -102,7 +118,7 @@ async def heartbeat(worker, body, interval, grant):
                                            timeout=min(GATEWAY_TIMEOUT, grant.remaining))
             if grant.remaining <= 0:
                 return  # A late reply cannot revive a grant after its confirmed deadline.
-            grant.confirm(expiry(reply.get("expiresAt")))
+            grant.confirm(record.until(expiry(reply.get("expiresAt"))))
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
                 grant.revoke()
@@ -140,16 +156,16 @@ async def complete(worker, body, task, marker, grant):
 
 @asynccontextmanager
 async def command_lease(worker, record):
-    lease = validate_lease(record)
-    if lease is None:
+    if not record.get("leaseGrantId"):
         yield
         return
+    if not isinstance(record, LeasedClaim):
+        raise httpx.RemoteProtocolError("Missing lease request origin")
     body = {"workflowId": record["workflowId"], "sessionId": worker.session_id,
             "leaseGrantId": record["leaseGrantId"]}
     task = record["task"]
-    interval, expires = lease
-    grant = Grant(expires)
-    renewal = asyncio.create_task(heartbeat(worker, body, interval, grant))
+    grant = Grant(record.deadline)
+    renewal = asyncio.create_task(heartbeat(worker, body, record, grant))
     with TemporaryDirectory(prefix="sau-close-") as directory:
         marker = Path(directory) / "closed"
         token = local_close_marker.set(marker if task["provider"] == "local-chrome" else None)

@@ -14,7 +14,7 @@ import httpx
 
 from . import __version__
 from .auth import GatewayAuth
-from .children import Children
+from .children import Children, Deadline
 from .gateway_retry import GATEWAY_TIMEOUT, GatewayRetry
 from .heartbeat import Heartbeat
 from .state import read, write
@@ -353,6 +353,7 @@ class Worker:
     async def claim(self, wait_seconds=None):
         if wait_seconds is None:
             wait_seconds = self.settings.polling.next_claim_wait()
+        sent = Deadline.now()
         response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
                                                           "acceptPreparation": not self.self_check})
         if "task" in response and response["task"] is None:
@@ -363,8 +364,7 @@ class Worker:
         if (not isinstance(task, dict) or task.get("workflowId") != record.get("workflowId")
                 or not all(isinstance(task.get(key), str) and task[key] for key in required)):
             raise httpx.RemoteProtocolError("Gateway returned an invalid claim")
-        validate_lease(record)
-        return record
+        return validate_lease(record, sent)
 
     async def target(self, task):
         if not lease_valid():

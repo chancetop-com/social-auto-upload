@@ -322,7 +322,7 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
             await asyncio.sleep(8 if reconnect else 6)
             return httpx.Response(200, json={"task": {
                 "workflowId": "one", "leaseGrantId": grant, "renewAfterSeconds": 2,
-                "leaseExpiresAt": "2030-01-01T00:00:00Z",
+                "claimedAt": "2029-12-31T23:45:00Z", "leaseExpiresAt": "2030-01-01T00:00:00Z",
                 "task": {"workflowId": "one", "platform": "tiktok", "action": "check",
                          "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "one"}}})
         if path == "/publish-task/profile-lease/renew":

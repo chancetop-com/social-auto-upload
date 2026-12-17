@@ -35,7 +35,7 @@ class LeaseDesktop(Desktop):
             self.assigned = True
             return httpx.Response(200, json={"task": {
                 "workflowId": "item", "task": self.task, "leaseGrantId": "10000000-0000-4000-8000-000000000001",
-                "leaseExpiresAt": expiry(self.validity), "renewAfterSeconds": self.interval,
+                "claimedAt": expiry(0), "leaseExpiresAt": expiry(self.validity), "renewAfterSeconds": self.interval,
             }})
         if path == "/publish-task/profile-lease/renew":
             self.renewals.append(self.now)
@@ -264,3 +264,36 @@ async def test_renewal_reply_racing_cli_exit_cannot_hold_up_receipt(monkeypatch)
     assert desk.renewals == [10]
     assert desk.completions == [20]
     assert [t for t, _ in desk.receipts] == [20]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skew", [-180, 180], ids=["desktop-slow", "desktop-fast"])
+@pytest.mark.parametrize("delivery", ["late-claim", "late-renewal", "confirmed-renewal"])
+async def test_only_database_time_and_elapsed_requests_define_grant_lifetime(monkeypatch, skew, delivery):
+    desk = LeaseDesktop(interval=5, validity=12, duration=22)
+    normal = desk.respond
+
+    async def gateway(request):
+        if request.url.path == "/publish-task/claim" and not desk.assigned:
+            record = (await normal(request)).json()["task"]
+            record.update(claimedAt=expiry(-skew), leaseExpiresAt=expiry(12 - skew))
+            await asyncio.sleep(13 if delivery == "late-claim" else 2)
+            return httpx.Response(200, json={"task": record})
+        if request.url.path.endswith("/renew"):
+            desk.renewals.append(desk.now)
+            if len(desk.renewals) > 1:
+                return httpx.Response(503)
+            expires = expiry(12 - skew)
+            await asyncio.sleep(6 if delivery == "late-renewal" else 1)
+            # Legacy renewals return only the new absolute database expiry.
+            return httpx.Response(200, json={"expiresAt": expires})
+        return await normal(request)
+
+    desk.respond = gateway
+    simulate_cli(monkeypatch, desk.command)
+    await desk.run_for(monkeypatch, 40)
+    assert desk.calls == ([] if delivery == "late-claim" else [["tiktok", "check"]])
+    assert desk.renewals == {"late-claim": [], "late-renewal": [7], "confirmed-renewal": [7, 13]}[delivery]
+    assert desk.completions == []
+    if delivery != "late-claim":
+        assert [t for t, _ in desk.receipts] == [24]

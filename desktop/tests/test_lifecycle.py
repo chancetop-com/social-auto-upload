@@ -81,7 +81,7 @@ def installation(tmp_path, request):
                 reply = {"token": CREDENTIALS["SAU_SESSION_TOKEN"]}
             elif self.path == "/session/report":
                 local.reports.append(data)
-                reply = {}
+                reply = {"sessionId": data["sessionId"]}
             elif self.path == "/publish-task/claim":
                 reply = {"task": None}
                 with local.mutex:
@@ -93,7 +93,8 @@ def installation(tmp_path, request):
                         reply = {"task": {"workflowId": "occ", "task": task}}
                         if local.leased:
                             expires = datetime.now(timezone.utc) + timedelta(seconds=900)
-                            reply["task"].update(leaseGrantId="fixture-grant", renewAfterSeconds=.2,
+                            reply["task"].update(leaseGrantId="10000000-0000-4000-8000-000000000001", renewAfterSeconds=.2,
+                                                 claimedAt=datetime.now(timezone.utc).isoformat(),
                                                  leaseExpiresAt=expires.isoformat())
                 if not reply["task"]:
                     local.poll_entered.set()
@@ -387,7 +388,7 @@ def test_draining_worker_keeps_original_lease_until_its_cli_finishes(installatio
         wait_for(lambda: api.reports[-1]["freeSlots"] == 0)
         count = len(api.leases)
         wait_for(lambda: len(api.leases) >= count + 2)
-        grant = {"workflowId": "occ", "sessionId": api.claims[0], "leaseGrantId": "fixture-grant"}
+        grant = {"workflowId": "occ", "sessionId": api.claims[0], "leaseGrantId": "10000000-0000-4000-8000-000000000001"}
         assert all(path == "/publish-task/profile-lease/renew" and body == grant for path, body in api.leases)
         (root / "finish").touch()
         wait_for(lambda: api.results)

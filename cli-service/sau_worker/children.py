@@ -7,9 +7,28 @@ import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from .state import held, lock, read
+
+
+class Deadline(NamedTuple):
+    """Process-shared clocks. A backward wall correction cannot extend a grant.
+    Wall elapsed time also covers systems whose monotonic clock pauses in sleep.
+    """
+    wall: float
+    monotonic: float
+
+    @classmethod
+    def now(cls):
+        return cls(time.time(), time.monotonic())
+
+    def after(self, seconds):
+        return Deadline(self.wall + seconds, self.monotonic + seconds)
+
+    def remaining(self):
+        return min(self.wall - time.time(), self.monotonic - time.monotonic())
 
 
 def discard_marker(marker):
@@ -102,7 +121,7 @@ def run_cli(marker, *, leased):
         # An installed CLI can outlive the Worker. Only the last confirmed
         # deadline for this child's own lifetime marker permits it to continue.
         try:
-            return read(marker.with_suffix(".expires")) - time.time()
+            return Deadline(*read(marker.with_suffix(".expires"))).remaining()
         except (OSError, ValueError, TypeError):
             return 0
 
