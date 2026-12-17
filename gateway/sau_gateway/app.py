@@ -12,6 +12,7 @@ from .authentication import SignedRoute, session_signed_route, signing_key
 
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
+from .routing import Scope, TaskNotice
 from .wakeups import Wakeups
 from .database import Conflict, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
@@ -81,20 +82,21 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/session/{session_id}/self-check")
     async def self_check(session_id: UUID, target: CheckTarget, request: Request):
-        await asyncio.to_thread(store.require_owner, session_id, request.state.client_id)
-        session = await asyncio.to_thread(store.session, session_id)
+        session = await asyncio.to_thread(store.require_owner, session_id, request.state.client_id, with_report=True)
         if session["mode"] != "self-check":
             raise HTTPException(409, "Use a dedicated self-check session")
         task = CheckTask(**target.model_dump(), action="check", workflowId=f"check-{uuid4()}",
                     requiredCapability=f"{target.platform}.check")
-        record = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
-        await wakeups.publish()
+        record, inserted = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
+        if inserted:
+            await wakeups.publish(TaskNotice.for_task(task, session_id=session_id))
         return record
 
     @internal.post("/internal/occurrences")
     async def enqueue(task: CheckTask | PublishTask):
-        record = await asyncio.to_thread(store.enqueue, task)
-        await wakeups.publish()
+        record, inserted = await asyncio.to_thread(store.enqueue, task)
+        if inserted:
+            await wakeups.publish(TaskNotice.for_task(task))
         return record
 
     @internal.post("/internal/occurrences/revoke")
@@ -103,8 +105,8 @@ def create_apps(stopping: asyncio.Event):
 
     @internal.post("/internal/preparations")
     async def prepare(offer: Preparation):
-        await asyncio.to_thread(enqueue_preparation, store, offer)
-        await wakeups.publish()
+        if await asyncio.to_thread(enqueue_preparation, store, offer):
+            await wakeups.publish(TaskNotice.for_task(offer.task, kind="preparation"))
         return {"accepted": True}
 
     @internal.get("/internal/occurrences/{workflow_id:path}")
@@ -113,33 +115,26 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/publish-task/claim")
     async def claim(body: Claim, request: Request):
-        await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
+        scope = Scope.from_report(await asyncio.to_thread(
+            store.require_owner, body.sessionId, request.state.client_id, with_report=True))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + body.waitSeconds
         # FastAPI has consumed the claim body. The next ASGI message signals disconnect.
         disconnect = asyncio.create_task(request.receive())
         stop = asyncio.create_task(stopping.wait())
         try:
-            with wakeups.register() as event:
+            with wakeups.registry.register(body.sessionId, scope, body.acceptPreparation) as waiter:
                 while not stopping.is_set() and not disconnect.done():
-                    notified = event.is_set()
-                    event.clear()  # A notification during the query remains set when it returns.
-                    task = await asyncio.to_thread(store.claim, body.sessionId)
-                    if not task and body.acceptPreparation:
+                    notified = waiter.consume()
+                    decision = await asyncio.to_thread(store.claim, body.sessionId)
+                    task = decision.task
+                    if decision.may_prepare and body.acceptPreparation:
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
                     claim_log.debug("Claim check complete", extra={
                         "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
                     })
-                    remaining = deadline - loop.time()
-                    if task or remaining <= 0:
+                    if task or not await wakeups.wait(waiter, deadline, disconnect, stop):
                         return {"task": task}
-                    notice = asyncio.create_task(event.wait())
-                    try:
-                        await asyncio.wait((notice, disconnect, stop), timeout=min(remaining, wakeups.recheck),
-                                           return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        notice.cancel()
-                        await asyncio.gather(notice, return_exceptions=True)
             return {"task": None}
         finally:
             disconnect.cancel()
