@@ -16,6 +16,7 @@ from . import __version__
 from .auth import GatewayAuth
 from .children import Children
 from .gateway_retry import GatewayRetry
+from .heartbeat import Heartbeat
 from .state import read, write
 from .rollout import installation, progress_body
 from .instagram_events import instagram_command
@@ -94,7 +95,6 @@ class Worker:
         self.ordered_reports = False
         self.capacity_dirty = False
         self.last_report = None
-        self.next_report = 0
         self.changed = asyncio.Event()
         self.claim_wakeup = asyncio.Event()
         self.claim_blocked = False
@@ -109,6 +109,7 @@ class Worker:
         if self.installation:
             settings.auth.device_id = self.installation["machineId"]
             settings.auth.state_dir = self.state
+        self.heartbeat = Heartbeat(settings.auth.device_id, settings.polling.heartbeat_interval)
         self.generation = os.environ.get("SAU_WORKER_GENERATION")
         self.children = Children(self.state) if self.state else None
 
@@ -153,13 +154,9 @@ class Worker:
                   "claimReady": bool(self.ready), "capacity": self.settings.capacity,
                   "active": len(self.active), "updatedAt": time.time()})
 
-    async def withdraw_on_drain(self):
+    async def _wait_for_drain(self):
         while not self.draining:
             await asyncio.sleep(.1)
-        try:
-            await self.report_session()
-        except httpx.HTTPError:
-            pass
 
     async def pause(self, seconds):
         until = time.monotonic() + seconds
@@ -298,8 +295,8 @@ class Worker:
     async def _report_locked(self, *, scheduled=False):
         """Serialize complete snapshots so a late response cannot overwrite newer state."""
         report = self._snapshot()
-        if (scheduled and self.connected and not self.capacity_dirty
-                and time.monotonic() < self.next_report and report == self.last_report):
+        unchanged = self.connected and not self.capacity_dirty and report == self.last_report
+        if scheduled and not self.heartbeat.required(unchanged):
             self.save_status()
             self.claim_wakeup.set()
             return
@@ -307,6 +304,7 @@ class Worker:
         self.capacity_dirty = False
         self.report_sequence += 1
         payload = {**report, "reportSequence": self.report_sequence}
+        sent_at = time.monotonic()
         try:
             if scheduled and self.ordered_reports:
                 reply = await self._post_heartbeat(payload)
@@ -329,14 +327,14 @@ class Worker:
             self.connected = True
         self.ordered_reports = reply.get("reportSequence") == self.report_sequence
         self.last_report = report
-        self.next_report = time.monotonic() + self.settings.polling.heartbeat_interval
+        self.heartbeat.last_sent = sent_at if scheduled else None
         self.save_status()
         self.claim_wakeup.set()
         return reply
 
     async def claim(self, wait_seconds=None):
         if wait_seconds is None:
-            wait_seconds = self.settings.polling.claim_wait
+            wait_seconds = self.settings.polling.next_claim_wait()
         response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
                                                           "acceptPreparation": not self.self_check})
         if "task" in response and response["task"] is None:
@@ -576,7 +574,7 @@ class Worker:
                     await wait_for_change(self.changed, policy.heartbeat_interval)
                 continue
             retry.succeeded()
-            await wait_for_change(self.changed, self.next_report - time.monotonic())
+            await wait_for_change(self.changed, self.heartbeat.due - time.monotonic())
 
     def _claim_identity(self):
         # Ignore per-poll random duration, signature timestamps and heartbeat sequence.
@@ -658,24 +656,27 @@ class Worker:
         claims = asyncio.create_task(self._claim_loop(running))
         tasks = [claims, asyncio.create_task(self._heartbeat()),
                  *(asyncio.create_task(probe.watch()) for probe in self.probes.values())]
+        if self.generation:
+            tasks.append(asyncio.create_task(self._wait_for_drain()))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            # A long poll can commit a final task during drain.
+            self.claim_wakeup.set()
+            # Withdraw now, even with a claim in flight. An ordered Gateway can
+            # discard an older heartbeat. On legacy servers the report lock
+            # lets that heartbeat finish first.
+            if self.ordered_reports and self.heartbeat_request is not None:
+                self.heartbeat_request.cancel()
+            try:
+                await self.report_session()
+            except httpx.HTTPError:
+                pass
+            # The outstanding claim may already have committed a final task.
             await claims
-            if not self.ordered_reports:
-                # A legacy Gateway can still apply a cancelled request. Let its
-                # last heartbeat finish before sending the zero-capacity report.
-                async with self.report_lock:
-                    pass
         finally:
             self.continuous_polling_active = False
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            await self.report_session()
-        except httpx.HTTPError:
-            pass
         await asyncio.gather(*running, return_exceptions=True)
