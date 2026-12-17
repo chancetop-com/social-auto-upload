@@ -152,13 +152,9 @@ class Worker:
                   "claimReady": bool(self.ready), "capacity": self.settings.capacity,
                   "active": len(self.active), "updatedAt": time.time()})
 
-    async def withdraw_on_drain(self):
+    async def _wait_for_drain(self):
         while not self.draining:
             await asyncio.sleep(.1)
-        try:
-            await self.report_session()
-        except httpx.HTTPError:
-            pass
 
     async def pause(self, seconds):
         until = time.monotonic() + seconds
@@ -335,7 +331,7 @@ class Worker:
 
     async def claim(self, wait_seconds=None):
         if wait_seconds is None:
-            wait_seconds = self.settings.polling.claim_wait
+            wait_seconds = self.settings.polling.next_claim_wait()
         response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
                                                           "acceptPreparation": not self.self_check})
         return response["task"]
@@ -621,24 +617,27 @@ class Worker:
         claims = asyncio.create_task(self._claim_loop(running))
         tasks = [claims, asyncio.create_task(self._heartbeat()),
                  *(asyncio.create_task(probe.watch()) for probe in self.probes.values())]
+        if self.generation:
+            tasks.append(asyncio.create_task(self._wait_for_drain()))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            # A long poll can commit a final task during drain.
+            self.claim_wakeup.set()
+            # Withdraw now, even with a claim in flight. An ordered Gateway can
+            # discard an older heartbeat. On legacy servers the report lock
+            # lets that heartbeat finish first.
+            if self.ordered_reports and self.heartbeat_request is not None:
+                self.heartbeat_request.cancel()
+            try:
+                await self.report_session()
+            except httpx.HTTPError:
+                pass
+            # The outstanding claim may already have committed a final task.
             await claims
-            if not self.ordered_reports:
-                # A legacy Gateway can still apply a cancelled request. Let its
-                # last heartbeat finish before sending the zero-capacity report.
-                async with self.report_lock:
-                    pass
         finally:
             self.continuous_polling_active = False
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            await self.report_session()
-        except httpx.HTTPError:
-            pass
         await asyncio.gather(*running, return_exceptions=True)

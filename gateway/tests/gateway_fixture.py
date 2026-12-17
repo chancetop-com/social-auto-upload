@@ -77,7 +77,7 @@ def tls_ingress(port, tmp):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            connection = HTTPConnection('127.0.0.1', port, timeout=8)
+            connection = HTTPConnection('127.0.0.1', port, timeout=40)
             try:
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 connection.request('POST', self.path, body, dict(self.headers))
@@ -99,7 +99,7 @@ def tls_ingress(port, tmp):
         thread.start()
         try:
             with httpx.Client(base_url=f'https://127.0.0.1:{server.server_port}',
-                              verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
+                              verify=ssl.create_default_context(cafile=cert), trust_env=False, timeout=40) as client:
                 yield client, cert
         finally:
             server.shutdown()

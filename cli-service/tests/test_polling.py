@@ -14,6 +14,7 @@ import pytest
 
 from gateway_credentials import CLIENT_ENV
 from sau_worker import __version__
+from sau_worker.state import lock
 from sau_worker.worker import Settings, Worker
 
 
@@ -40,6 +41,10 @@ def provider(report, name):
 
 class Desktop:
     def __init__(self, **env):
+        # Existing virtual timelines use the fixed wait of older installations.
+        env.setdefault("WORKER_CLAIM_WAIT_SECONDS", "15")
+        if env["WORKER_CLAIM_WAIT_SECONDS"] is None:
+            del env["WORKER_CLAIM_WAIT_SECONDS"]
         settings = Settings.from_env({**CLIENT_ENV, "BITBROWSER_API_KEY": "bit", **env})
         self.settings = replace(settings, cli=(sys.executable, "-c", f"print('sau {__version__}')"))
         self.now = 0
@@ -284,6 +289,104 @@ async def test_sync_during_gateway_outage_does_not_replace_reconnect_check(monke
     await desk.run_for(monkeypatch, 6)
     assert desk.bit == [0, 3, 6 if latency else 5]
     assert not desk.claims
+
+
+@pytest.mark.asyncio
+async def test_capacity_resumes_one_claim_and_empty_response_renews_it_immediately(monkeypatch):
+    desk = Desktop(WORKER_MAX_CONCURRENCY="2", WORKER_CLAIM_WAIT_SECONDS=None,
+                   WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
+    normal = desk.respond
+    waits = iter([25, 30, 28, 26])
+    monkeypatch.setattr(random, "randint", lambda low, high: next(waits))
+    durations = {"tiktok": 3, "instagram": 8}
+    receipts = []
+
+    async def gateway(request):
+        if request.url.path == "/publish-task/claim":
+            wait = json.loads(request.content)["waitSeconds"]
+            desk.claims.append((desk.now, wait))
+            if len(desk.claims) <= 2:
+                platform = ("tiktok", "instagram")[len(desk.claims) - 1]
+                return httpx.Response(200, json={"task": {"workflowId": platform, "task": {
+                    "workflowId": platform, "platform": platform, "action": "check",
+                    "requiredCapability": platform + ".check", "provider": "bitbrowser", "profileId": "one"}}})
+            # The second slot frees during this request. Its response also
+            # arrives after the requested wait, within the HTTP timeout.
+            await asyncio.sleep(wait + 4)
+            return httpx.Response(200, json={"task": None})
+        if request.url.path == "/publish-task/result":
+            receipts.append((desk.now, json.loads(request.content)["workflowId"]))
+            return httpx.Response(200, json={"state": "succeeded"})
+        return await normal(request)
+
+    async def command(args, *pos, **kwargs):
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, f"sau {__version__}", "")
+        await asyncio.sleep(durations[args[0]])
+        return subprocess.CompletedProcess(args, 0, "valid", "")
+
+    desk.respond = gateway
+    simulate_cli(monkeypatch, command)
+    await desk.run_for(monkeypatch, 36)
+    assert receipts == [(3, "tiktok"), (8, "instagram")]
+    assert any(t == 8 and body["freeSlots"] == 2 for t, body in desk.reports)
+    assert any(10 < t < 35 for t, _ in desk.reports)
+    assert desk.claims == [(0, 25), (0, 30), (3, 28), (35, 26)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stop", "upgrade"])
+async def test_drain_withdraws_while_claim_is_open_and_finishes_its_late_task(monkeypatch, tmp_path, reason):
+    desk = Desktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5", WORKER_CLAIM_WAIT_SECONDS="30")
+    normal = desk.respond
+    state, program = tmp_path / "state", tmp_path / "program"
+    state.mkdir()
+    program.mkdir()
+    (program / "release.revision").write_text("a" * 40)
+    (program / "release.json").write_text('{"target":"macos-arm64"}')
+    (state / "machine-id").write_text(desk.settings.auth.device_id)
+    (state / "supervisor.json").write_text('{"generation":"current"}')
+    monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
+    monkeypatch.setenv("SAU_WORKER_GENERATION", "current")
+    checks, receipts = [], []
+
+    async def gateway(request):
+        if request.url.path == "/session/report" and len(desk.reports) == 1:
+            # An ordered heartbeat may be superseded by the withdrawal.
+            reply = await normal(request)
+            if reason == "stop":
+                (state / "request.json").write_text('{"generation":"current","action":"stop"}')
+            else:
+                (state / "upgrade.json").write_text('{"step":"draining"}')
+            await asyncio.sleep(20)
+            return reply
+        if request.url.path == "/publish-task/claim":
+            desk.claims.append((desk.now, json.loads(request.content)["waitSeconds"]))
+            await asyncio.sleep(12)
+            return httpx.Response(200, json={"task": {"workflowId": "late", "task": {
+                "workflowId": "late", "platform": "tiktok", "action": "check",
+                "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "one"}}})
+        if request.url.path == "/publish-task/result":
+            receipts.append(json.loads(request.content))
+            return httpx.Response(200, json={"state": "succeeded"})
+        return await normal(request)
+
+    async def command(args, *pos, **kwargs):
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, f"sau {__version__}", "")
+        checks.append(desk.now)
+        return subprocess.CompletedProcess(args, 0, "valid", "")
+
+    desk.respond = gateway
+    simulate_cli(monkeypatch, command)
+    with lock(state / "supervisor.lock"):
+        await desk.run_for(monkeypatch, 30)
+    assert desk.claims == [(0, 30)]
+    assert desk.reports[2][1]["freeSlots"] == 0
+    assert desk.reports[2][0] <= desk.reports[1][0] + 1 < 12
+    assert checks == [12]
+    assert [(r["sessionId"], r["workflowId"], r["receipt"]["platformLogin"]) for r in receipts] == [
+        (desk.reports[0][1]["sessionId"], "late", "valid")]
 
 
 @pytest.mark.asyncio

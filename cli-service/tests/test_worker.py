@@ -1,6 +1,7 @@
 """Worker configuration and full outbound snapshots, using Local API wire fixtures."""
 import json
 from pathlib import Path
+import random
 import sys
 
 import httpx
@@ -87,22 +88,32 @@ async def test_reconnect_reports_pages_additions_removals_and_one_provider_offli
 
 
 @pytest.mark.asyncio
-async def test_claim_uses_configured_wait_unless_explicitly_overridden():
+async def test_claim_draws_a_fresh_wait_unless_explicitly_configured(monkeypatch):
     waits = []
+    choices = iter([0, 3, 5])
+
+    def draw(low, high):
+        assert (low, high) == (25, 30)
+        return low + next(choices)
+
+    monkeypatch.setattr(random, "randint", draw)
 
     def gateway(request):
         if request.url.path == "/session":
             return httpx.Response(201, json={"token": CLIENT_ENV["SAU_SESSION_TOKEN"]})
+        assert request.extensions["timeout"]["read"] == 40
         waits.append(json.loads(request.content)["waitSeconds"])
         return httpx.Response(200, json={"task": None})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        await Worker(Settings.from_env(CLIENT_ENV), client).claim()
+        worker = Worker(Settings.from_env(CLIENT_ENV), client)
+        for _ in range(3):
+            assert await worker.claim() is None
         worker = Worker(Settings.from_env({**CLIENT_ENV, "WORKER_CLAIM_WAIT_SECONDS": "30"}), client)
         await worker.claim()
         await worker.claim(5)
         await worker.claim(0)
-    assert waits == [15, 30, 5, 0]
+    assert waits == [25, 28, 30, 30, 5, 0]
 
 
 def test_location_hub_signature_matches_bytes_sent(monkeypatch):
