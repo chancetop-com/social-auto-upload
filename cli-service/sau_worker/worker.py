@@ -15,6 +15,7 @@ import httpx
 from . import __version__
 from .auth import GatewayAuth
 from .children import Children
+from .gateway_retry import GatewayRetry
 from .state import read, write
 from .rollout import installation, progress_body
 from .instagram_events import instagram_command
@@ -338,7 +339,15 @@ class Worker:
             wait_seconds = self.settings.polling.claim_wait
         response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
                                                           "acceptPreparation": not self.self_check})
-        return response["task"]
+        if "task" in response and response["task"] is None:
+            return None
+        record = response.get("task")
+        task = record.get("task") if isinstance(record, dict) else None
+        required = ("workflowId", "action", "platform", "requiredCapability", "provider", "profileId")
+        if (not isinstance(task, dict) or task.get("workflowId") != record.get("workflowId")
+                or not all(isinstance(task.get(key), str) and task[key] for key in required)):
+            raise httpx.RemoteProtocolError("Gateway returned an invalid claim")
+        return record
 
     async def target(self, task):
         provider, profile_id = task["provider"], task["profileId"]
@@ -569,10 +578,18 @@ class Worker:
             retry.succeeded()
             await wait_for_change(self.changed, self.next_report - time.monotonic())
 
+    def _claim_identity(self):
+        # Ignore per-poll random duration, signature timestamps and heartbeat sequence.
+        auth = self.settings.auth
+        credentials = hash((auth.client_id, auth.device_id, auth.key, auth.session_token))
+        return self.settings.gateway, credentials, self.session_id, self.self_check, self.settings.polling.claim_wait
+
     async def _claim_loop(self, running):
         policy = self.settings.polling
         pairing = Retry(policy.retry_initial, policy.provider_retry_max)
-        retry = Retry(policy.retry_initial, policy.retry_max)
+        release = Retry(policy.retry_initial, policy.retry_max)
+        retry = GatewayRetry(policy)
+        rejected = None
         while not self.draining:
             self.claim_wakeup.clear()
             for job in list(running):
@@ -593,14 +610,34 @@ class Worker:
                 if self.connected and await self.validate_release():
                     await self.pause(5)
                     continue
-                if not self.ready or len(running) >= self.settings.capacity:
-                    await wait_for_change(self.claim_wakeup, 1)
-                    continue
-                record = await self.claim()
             except httpx.HTTPError:
+                # Release validation has its own requests, including self-checks.
+                release.failed()
+                await self.pause(release.due - time.monotonic())
+                continue
+            release.succeeded()
+            identity = self._claim_identity()
+            if rejected is not None and rejected != identity:
+                retry.corrected()
+                rejected = None
+                self.claim_blocked = False
+                self.save_status()
+            if not self.ready or len(running) >= self.settings.capacity:
+                await wait_for_change(self.claim_wakeup, 1)
+                continue
+            try:
+                record = await self.claim()
+            except httpx.HTTPError as error:
                 self.claim_blocked = True
                 self.save_status()
-                await self._recover_gateway(retry)
+                delay = await retry.failed(error, auth=self.settings.auth, client=self.client)
+                if delay is None:
+                    rejected = identity
+                    print(f"Gateway claim paused (HTTP {retry.status}). Check configuration or request.",
+                          file=sys.stderr, flush=True)
+                    continue
+                await self.pause(delay)
+                await asyncio.sleep(0)  # Full Jitter can select zero.
                 self.claim_blocked = False
                 self.save_status()
                 continue

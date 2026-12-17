@@ -190,12 +190,12 @@ async def test_claim_backoff_does_not_delay_heartbeats_or_provider_deadlines(mon
     assert [t for t, _ in desk.claims] == [0, 2, 6, 14, 30, 62, 122]
     assert [t for t, _ in desk.reports] == [0, 30, 60, 90, 120]
     assert desk.bit == [0, 2, 6, 14, 30, 60, 90, 120]
-    assert {0, 60, 120} <= set(desk.ads)
+    assert desk.ads == [0, 60, 120]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed", ["reports", "claims"])
-async def test_recovery_rechecks_previously_visible_windows_before_claiming(monkeypatch, upper_jitter, failed):
+async def test_only_session_loss_requires_rechecking_visible_windows(monkeypatch, upper_jitter, failed):
     desk = Desktop()
     desk.bit_offline = range(1, 8)
     if failed == "reports":
@@ -203,6 +203,10 @@ async def test_recovery_rechecks_previously_visible_windows_before_claiming(monk
     else:
         desk.failed_claims = {0}
     await desk.run_for(monkeypatch, 7)
+    if failed == "claims":
+        assert desk.bit == [0]
+        assert [t for t, _ in desk.claims] == [0, 2]
+        return
     assert desk.bit == [0, 2, 4]
     assert not any(t > 0 and any(p["profiles"] for p in body["providers"]) for t, body in desk.reports)
     assert not any(t > 0 for t, _ in desk.claims)
@@ -415,9 +419,10 @@ async def test_failed_preflight_report_reconfirms_both_providers_without_replayi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("removed", [False, True])
-async def test_claim_recovery_during_start_waits_for_the_target_without_replaying(monkeypatch, upper_jitter, removed):
+async def test_session_recovery_during_start_waits_for_the_target_without_replaying(monkeypatch, upper_jitter, removed):
     desk = PublishingDesktop(on_ads=False)
-    desk.failed_claims = {2}
+    desk.settings.polling = replace(desk.settings.polling, heartbeat_interval=1)
+    desk.failed_reports = {2}
     if removed:
         desk.bit_removed = range(4, 27)
 
@@ -449,8 +454,8 @@ async def test_gateway_backoff_caps_then_resets_after_a_successful_cycle(monkeyp
     await desk.run_for(monkeypatch, 36)
     events = desk.reports if operation == "reports" else desk.claims
     assert [t for t, _ in events] == [0, 3, 9, 17, 32, 35]
-    # Recovery checks only the previously healthy provider before readmitting work.
-    assert desk.bit == [0, 3, 9, 17, 35]
+    # Only a lost session invalidates the inventory.
+    assert desk.bit == ([0, 3, 9, 17, 35] if operation == "reports" else [0])
     initial = desk.reports[0][1]
     recovered = desk.reports[-1][1]
     assert recovered["sessionId"] == initial["sessionId"]

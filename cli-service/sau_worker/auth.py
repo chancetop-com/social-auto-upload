@@ -100,25 +100,42 @@ class GatewayAuth(httpx.Auth):
             headers["x-client-id"] = self.client_id
         request.headers.update(headers)
 
+    def _session_request(self, request):
+        auth_url = request.url.copy_with(raw_path=b"/session", query=None)
+        body = {"device_id": self.device_id, "version": __version__}
+        if self.session_token is not None:
+            body["token"] = self.session_token
+        auth_request = httpx.Request("POST", auth_url, json=body)
+        self._sign(auth_request)
+        return auth_request
+
+    def _accept_session(self, response):
+        try:
+            token = _canonical_uuid(response.json()["token"], "token")
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise httpx.RemoteProtocolError("Gateway returned an invalid session", request=response.request) from None
+        self._session_synced = True
+        if token != self.session_token:
+            self.session_token = token
+            if self.state_dir is not None and self.state_dir.is_dir():
+                atomic_write(self.state_dir / "session-token", token)
+
+    async def reauthenticate(self, client, request):
+        """Exchange only the rejected token. Leave other operations signed in on failure."""
+        if request.url.path != "/session" and request.headers.get("x-session-token") != self.session_token:
+            return  # A concurrent exchange already replaced this token.
+        response = await client.send(self._session_request(request), auth=None, follow_redirects=False)
+        response.raise_for_status()
+        self._accept_session(response)
+
     def auth_flow(self, request):
         # Kiosk clients exchange their stored token on startup so the server can
         # refresh device_id/version (or issue a new token if the old one is unknown).
         if not self._session_synced and request.url.path != "/session":
-            auth_url = request.url.copy_with(raw_path=b"/session", query=None)
-            body = {"device_id": self.device_id, "version": __version__}
-            if self.session_token is not None:
-                body["token"] = self.session_token
-            auth_request = httpx.Request("POST", auth_url, json=body)
-            self._sign(auth_request)
-            response = yield auth_request
+            response = yield self._session_request(request)
             if response.status_code not in (200, 201):
                 return
-            token = _canonical_uuid(response.json()["token"], "token")
-            self._session_synced = True
-            if token != self.session_token:
-                self.session_token = token
-                if self.state_dir is not None and self.state_dir.is_dir():
-                    atomic_write(self.state_dir / "session-token", token)
+            self._accept_session(response)
         self._sign(request)
         if self.session_token is not None and request.url.path != "/session":
             request.headers["x-session-token"] = self.session_token
