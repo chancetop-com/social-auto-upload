@@ -5,15 +5,20 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import ssl
+import subprocess
 import sys
 import threading
+import time
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
-from gateway_fixture import MACHINES, credentials, live_gateway
+from gateway_fixture import MACHINES, credentials, live_gateway, loopback_tls
 from test_profile_leases import enqueue_video
 from test_publish_api import postiz
 
@@ -117,17 +122,21 @@ print('TikTok video upload submitted: fixture.mp4')
 class MobileNetwork(httpx.AsyncHTTPTransport):
     offline = False
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, verify):
+        super().__init__(verify=verify, trust_env=False)
         self.renewed = asyncio.Event()
+        self.deliver_result = asyncio.Event()
 
     async def handle_async_request(self, request):
         # FBR dev publishes only these two path prefixes for desktop traffic.
         if ("x-hmac" in request.headers
                 and request.url.path.split("/")[1] not in ("auth", "session", "publish-task")):
             return httpx.Response(404, request=request)
-        if self.offline and request.url.path == '/publish-task/profile-lease/renew':
-            raise httpx.ConnectError('fixture disconnect', request=request)
+        if self.offline:
+            if request.url.path.startswith('/publish-task/profile-lease/'):
+                raise httpx.ConnectError('fixture disconnect', request=request)
+            if request.url.path == '/publish-task/result':
+                await self.deliver_result.wait()
         response = await super().handle_async_request(request)
         if request.url.path == '/publish-task/profile-lease/renew' and response.is_success:
             self.renewed.set()
@@ -137,12 +146,17 @@ class MobileNetwork(httpx.AsyncHTTPTransport):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('refuse', [False, True], ids=['provider-opens', 'provider-refuses'])
 async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(postiz, gateway_env, tmp_path, monkeypatch, refuse):
+    if url := os.environ.get('GATEWAY_TEST_REDIS_URL'):
+        monkeypatch.setenv('GATEWAY_REDIS_URL', url)
+        monkeypatch.setenv('GATEWAY_REDIS_CHANNEL', 'test:lease-takeover:' + uuid4().hex)
     monkeypatch.setenv('GATEWAY_PROFILE_RENEW_SECONDS', '1')
     monkeypatch.setenv('GATEWAY_PROFILE_LEASE_SECONDS', '8')
     script = paired_cli(tmp_path)
-    with provider_api(refuse) as (provider, opened), live_gateway() as api:
-        network = MobileNetwork()
-        async with httpx.AsyncClient(transport=network) as client_a, httpx.AsyncClient(trust_env=False) as client_b:
+    tls = loopback_tls(tmp_path)
+    verify = ssl.create_default_context(cafile=tls[0])
+    with provider_api(refuse) as (provider, opened), live_gateway(tls=tls) as api:
+        network = MobileNetwork(verify)
+        async with httpx.AsyncClient(transport=network) as client_a, httpx.AsyncClient(verify=verify, trust_env=False) as client_b:
             settings = {'SAU_GATEWAY_URL': str(api.public.base_url), 'BITBROWSER_API_KEY': 'fixture',
                         'BITBROWSER_API_BASE': provider}
             a = Worker(replace(Settings.from_env({**settings, **credentials(MACHINES[0])}),
@@ -150,7 +164,7 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
             b = Worker(replace(Settings.from_env({**settings, **credentials(MACHINES[1])}),
                                cli=(sys.executable, str(script), 'B')), client_b)
             await asyncio.gather(a.report(), b.report())
-            earliest = (datetime.now(timezone.utc) + timedelta(seconds=12)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            earliest = (datetime.now(timezone.utc) + timedelta(seconds=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
             original = await asyncio.to_thread(enqueue_video, api, 'merchant-A', earliest=earliest)
             postiz[1]['task'] = original
             first = await a.claim(0)
@@ -166,6 +180,9 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
                 await asyncio.sleep(max(0, (initial_expiry - datetime.now(timezone.utc)).total_seconds()) + .1)
                 assert await b.claim(0) is None
                 network.offline = True
+                if not refuse:
+                    # The CLI completes under a live grant. Only its signed receipt is delayed.
+                    (tmp_path / 'A.finish').touch()
                 async with asyncio.timeout(25):
                     while not (second := await b.claim(0)):
                         await asyncio.sleep(.05)
@@ -179,8 +196,17 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
                     event = {**late, 'windowClosed': True} if method == 'release' else late
                     stale = await asyncio.to_thread(api.public.post, '/publish-task/profile-lease/' + method, json=event)
                     assert stale.status_code == 409
-                (tmp_path / 'A.finish').touch()
-                old_result = await job_a
+                network.deliver_result.set()
+                old_result = await asyncio.wait_for(asyncio.shield(job_a), timeout=3)
+                if refuse:
+                    # A was interrupted at expiry. B encountered its abandoned window.
+                    assert old_result['state'] == 'unknown' and old_result['receipt']['cliInvoked']
+                    # Simulate an operator closing that window and reconciling A's original post.
+                    await client_a.post(provider + '/close', json={'desktop': 'A'})
+                    old_result = await a.post('/publish-task/result', {
+                        'workflowId': first['workflowId'], 'sessionId': a.session_id,
+                        'receipt': {'outcome': 'published', 'cliInvoked': True, 'exitCode': 0}})
+                    assert [r['outcome'] for r in old_result['receiptHistory']] == ['unknown', 'published']
                 assert old_result['state'] == 'succeeded'
                 assert old_result['sessionId'] == a.session_id
                 assert first['resultDeadlineAt']
@@ -198,6 +224,113 @@ async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(pos
                 print(f"{refuse=} A={a.session_id}/{first['workflowId']}/{first['leaseGrantId']} "
                       f"B={b.session_id}/{second['workflowId']}/{second['leaseGrantId']} commands={len(opened)}")
             finally:
+                network.deliver_result.set()
                 for name in ('A.finish', 'B.finish'):
                     (tmp_path / name).touch()
                 await asyncio.gather(*(j for j in (job_a, job_b) if j is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_renewal_conflict_stops_the_cli_before_old_expiry(postiz, gateway_env, tmp_path, monkeypatch):
+    monkeypatch.setenv('GATEWAY_PROFILE_RENEW_SECONDS', '2')
+    monkeypatch.setenv('GATEWAY_PROFILE_LEASE_SECONDS', '60')
+    script = paired_cli(tmp_path)
+    tls = loopback_tls(tmp_path)
+    rejected = asyncio.Event()
+    lease_requests = []
+
+    async def observe(response):
+        path = response.request.url.path
+        if path.startswith('/publish-task/profile-lease/'):
+            lease_requests.append((path.split('/')[-1], response.status_code))
+            if path.endswith('/renew') and response.status_code == 409:
+                rejected.set()
+
+    with provider_api(False) as (provider, opened), live_gateway(tls=tls) as api:
+        async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=tls[0]), trust_env=False,
+                                     event_hooks={'response': [observe]}) as client:
+            settings = Settings.from_env({**credentials(), 'SAU_GATEWAY_URL': str(api.public.base_url),
+                                          'BITBROWSER_API_KEY': 'fixture', 'BITBROWSER_API_BASE': provider})
+            worker = Worker(replace(settings, cli=(sys.executable, str(script), 'A')), client)
+            await worker.report()
+            earliest = (datetime.now(timezone.utc) + timedelta(seconds=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            postiz[1]['task'] = await asyncio.to_thread(enqueue_video, api, 'ended', earliest=earliest)
+            first = await worker.claim(0)
+            job = asyncio.create_task(worker.finish(first))
+            try:
+                await wait_for_file(tmp_path / 'A.waiting')
+                # End membership on the server while the desktop is still waiting to click.
+                body = {k: first[k] for k in ('sessionId', 'workflowId', 'leaseGrantId')}
+                await worker.post('/publish-task/profile-lease/complete', body)
+                await asyncio.wait_for(rejected.wait(), timeout=6)
+                result = await asyncio.wait_for(asyncio.shield(job), timeout=3)
+                assert result['state'] == 'unknown' and result['receipt']['cliInvoked']
+                assert lease_requests[-1] == ('renew', 409)
+                assert opened == ['A'] and await worker.claim(0) is None
+            finally:
+                (tmp_path / 'A.finish').touch()
+                await asyncio.gather(job, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_installed_cli_loses_its_last_confirmed_grant_even_if_worker_crashes(gateway_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "2")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "5")
+    monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
+    (tmp_path / "state").mkdir()
+    task = {"workflowId": "orphan", "platform": "tiktok", "action": "check", "requiredCapability": "tiktok.check",
+            "provider": "local-chrome", "profileId": "one"}
+    (tmp_path / "sau_cli.py").write_text("""
+import sys, time
+from pathlib import Path
+if '--version' in sys.argv:
+    print('sau 0.1.0')
+else:
+    Path('running').touch()
+    stop = time.monotonic() + 15
+    while not Path('finish').exists() and time.monotonic() < stop:
+        time.sleep(.03)
+""")
+    launcher = tmp_path / "desktop.py"
+    launcher.write_text("""
+import asyncio, httpx, os, ssl, sys
+from pathlib import Path
+from sau_worker.worker import Worker, Settings
+
+async def run():
+    settings = Settings.from_env(os.environ)
+    settings.cli = (sys.executable, '-m', 'sau_cli')
+    async def observe(response):
+        if response.request.url.path.endswith('/renew'):
+            if Path('renewed').exists():
+                os._exit(0)  # Lose the second reply after the Gateway committed it.
+            await response.aread()
+            Path('renewed').write_text(response.json()['expiresAt'])
+    async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=sys.argv[1]), trust_env=False,
+                                 event_hooks={'response': [observe]}) as client:
+        worker = Worker(settings, client)
+        await worker.report()
+        record = await worker.claim(0)
+        Path('initial').write_text(record['leaseExpiresAt'])
+        await worker.finish(record)
+    raise RuntimeError('Expected Worker crash during renewal')
+asyncio.run(run())
+""")
+    tls = loopback_tls(tmp_path)
+    with live_gateway(tls=tls) as api:
+        api.internal.post("/internal/occurrences", json=task).raise_for_status()
+        package = Path(__file__).resolve().parents[2] / "cli-service"
+        env = {**credentials(), "SAU_GATEWAY_URL": str(api.public.base_url), "SAU_DEV_CHROME_ALIASES": "one",
+               "HOME": str(tmp_path), "SAU_INSTALL_ROOT": str(tmp_path), "PYTHONPATH": str(package)}
+        try:
+            await asyncio.to_thread(subprocess.run, [sys.executable, str(launcher), str(tls[0])],
+                                    check=True, env=env, cwd=tmp_path, timeout=10)
+            assert (tmp_path / "running").exists()
+            async with httpx.AsyncClient(trust_env=False) as client:
+                restarted = Worker(Settings.from_env(env), client)
+                for marker, slots in (("initial", 0), ("renewed", 1)):
+                    deadline = datetime.fromisoformat((tmp_path / marker).read_text().replace("Z", "+00:00"))
+                    await asyncio.sleep(max(0, deadline.timestamp() - time.time() + .5))
+                    assert restarted.free_slots == slots
+        finally:
+            (tmp_path / "finish").touch()

@@ -9,7 +9,7 @@ import threading
 import time
 from uuid import uuid4
 
-from .state import held, lock
+from .state import held, lock, read
 
 
 def discard_marker(marker):
@@ -19,6 +19,7 @@ def discard_marker(marker):
         marker.unlink(missing_ok=True)
         marker.with_suffix(".ready").unlink(missing_ok=True)
         marker.with_suffix(".terminate").unlink(missing_ok=True)
+        marker.with_suffix(".expires").unlink(missing_ok=True)
     except PermissionError:
         pass
 
@@ -47,13 +48,15 @@ class Children:
             marker.with_suffix(".terminate").touch()
 
     @contextmanager
-    def launch(self, session, python, args, env):
+    def launch(self, session, python, args, env, *, grant=None):
         self.directory.mkdir(mode=0o700, exist_ok=True)
         marker = self.directory / (session + "." + uuid4().hex + ".lock")
         argv = [*python, "-m", "sau_worker.children", str(marker), *args]
         with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as proc:
             try:
+                if grant is not None:
+                    grant.attach(proc, marker.with_suffix(".expires"))
                 # Grant execution only after the child holds its own occupancy lock.
                 # EOF before that grant (parent crash) means no command may start.
                 deadline = time.monotonic() + 15
@@ -62,7 +65,9 @@ class Children:
                         raise subprocess.TimeoutExpired(argv, 15)
                     time.sleep(.02)
                 if proc.poll() is None:
-                    proc.stdin.write("run\n")
+                    if grant is not None and grant.remaining <= 0:
+                        raise OSError("Profile lease expired before CLI launch")
+                    proc.stdin.write("leased\n" if grant is not None else "run\n")
                     proc.stdin.close()
                     proc.stdin = None
                 yield proc
@@ -71,6 +76,8 @@ class Children:
                 proc.wait()
                 raise
             finally:
+                if grant is not None:
+                    grant.child_deadline = None
                 discard_marker(marker)
 
 
@@ -81,16 +88,32 @@ def dispatch():
         with lock(marker, lifetime=True) as acquired:
             if acquired:
                 marker.with_suffix(".ready").touch()
-                if sys.stdin.readline() == "run\n":
-                    run_cli(marker)
+                command = sys.stdin.readline()
+                if command in ("run\n", "leased\n"):
+                    run_cli(marker, leased=command == "leased\n")
                 return
         time.sleep(.01)
 
 
-def run_cli(marker):
+def run_cli(marker, *, leased):
+    def remaining():
+        if not leased:
+            return .1
+        # An installed CLI can outlive the Worker. Only the last confirmed
+        # deadline for this child's own lifetime marker permits it to continue.
+        try:
+            return read(marker.with_suffix(".expires")) - time.time()
+        except (OSError, ValueError, TypeError):
+            return 0
+
     def watch():
         while not marker.with_suffix(".terminate").exists():
-            time.sleep(.1)
+            delay = remaining()
+            if delay <= 0:
+                break
+            time.sleep(min(.1, delay))
+        os._exit(125)
+    if remaining() <= 0:
         os._exit(125)
     threading.Thread(target=watch, daemon=True).start()
     sys.argv[0] = "sau"
