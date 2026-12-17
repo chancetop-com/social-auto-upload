@@ -81,6 +81,7 @@ class Waiter:
     scope: Scope
     accept_preparation: bool
     order: int
+    last_attempt: float = field(default_factory=monotonic)
     pending: set[UUID] = field(default_factory=set)
     check: int = 0
     signal: asyncio.Event = field(default_factory=asyncio.Event)
@@ -161,6 +162,19 @@ class Registry:
             for key in waiter.scope.profiles:
                 self.profiles.remove(key, waiter)
             self.handoffs.outcome(waiter, None, leaving=True)
+
+    def waiting_sessions(self):
+        return {"sessions": list(self.sessions.entries),
+                "preparers": [w.session_id for w in self.waiters if w.accept_preparation]}
+
+    def wake_session(self, session, kind):
+        for waiter in self.sessions.lookup(session):
+            if kind == "task" or waiter.accept_preparation:
+                waiter.signal.set()
+                break
+
+    def outcome(self, waiter, task):
+        self.handoffs.outcome(waiter, task)
 
     def reindex(self, waiter, scope, generation):
         if scope == waiter.scope:

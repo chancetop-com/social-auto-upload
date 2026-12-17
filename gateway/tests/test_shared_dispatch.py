@@ -350,3 +350,24 @@ async def test_completed_upload_returns_capacity_for_another_profiles_check(targ
             claimed = await asyncio.wait_for(pending, timeout=3)
             assert claimed["task"] == next_check
             assert claimed["leaseGrantId"] != active["leaseGrantId"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_notices_reach_a_fifth_waiter_past_four_stale_slot_reports(targeted, dispatch):
+    busy = [dispatch.worker(f"operator-approved,busy-{i}") for i in range(4)]
+    free = dispatch.worker("operator-approved")
+    await asyncio.gather(free.report(), *(worker.report() for worker in busy))
+    enqueue = dispatch.api.internal.post
+    for i, worker in enumerate(busy):
+        task = dict(video(f"active-{i}"), profileId=f"busy-{i}")
+        enqueue("/internal/occurrences", json=task).raise_for_status()
+        assert (await worker.claim(0))["workflowId"] == task["workflowId"]
+        await worker.report_session()  # Inventory predates the command, still advertises one free slot.
+    async with waiting(dispatch, *(worker.claim(15) for worker in busy)):
+        async with waiting(dispatch, free.claim(15)) as (poll,):
+            enqueue("/internal/occurrences", json=video("shared")).raise_for_status()
+            await dispatch.metrics.wait_checks(4, timeout=2)
+            assert dispatch.metrics.woken == {worker.session_id for worker in busy}
+            enqueue("/internal/occurrences", json=video("shared-next")).raise_for_status()
+            assert (await asyncio.wait_for(poll, timeout=2))["workflowId"] == "shared"
+            assert len(dispatch.metrics.checks) <= 8

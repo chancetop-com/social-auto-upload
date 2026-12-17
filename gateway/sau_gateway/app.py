@@ -142,7 +142,7 @@ def create_apps(stopping: asyncio.Event):
                         wakeups.registry.reindex(waiter, decision.scope, generation)
                     if decision.may_prepare and body.acceptPreparation and not stopping.is_set():
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
-                    wakeups.registry.handoffs.outcome(waiter, task)
+                    wakeups.registry.outcome(waiter, task)
                     claim_log.debug("Claim check complete", extra={
                         "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
                     })

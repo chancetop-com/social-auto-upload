@@ -165,19 +165,17 @@ class Wakeups:
                 continue  # the disconnected listener already schedules full checks
             try:
                 missing = []
-                for notice in await asyncio.to_thread(due_notices, store):
+                notices = await asyncio.to_thread(due_notices, store)
+                if notices is None:
+                    notices = await asyncio.to_thread(due_notices, store, self.registry.waiting_sessions())
+                for notice in notices:
                     if not notice.sessionId and not any(self.registry.candidates(notice)):
                         missing.append(notice)
                     self.registry.notify(notice)
                 if missing and self.registry.waiters:
-                    sessions = list(self.registry.sessions.entries)
-                    preparers = [w.session_id for w in self.registry.waiters if w.accept_preparation]
-                    candidates = await asyncio.to_thread(fresh_candidates, store, missing, sessions, preparers)
+                    candidates = await asyncio.to_thread(fresh_candidates, store, missing, **self.registry.waiting_sessions())
                     for session, kind in candidates:
-                        for waiter in self.registry.sessions.lookup(session):
-                            if kind == "task" or waiter.accept_preparation:
-                                waiter.signal.set()
-                                break
+                        self.registry.wake_session(session, kind)
             except SQLAlchemyError:
                 log.warning("Deadline check failed. Retrying at the next interval.")
 

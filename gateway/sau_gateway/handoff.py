@@ -23,8 +23,8 @@ class Delivery:
     def priority(self, waiter):
         if self.notice.kind == "profile":
             # A release can unblock any platform, even a different operation.
-            return -len(waiter.scope.capabilities - self.covered), waiter.order
-        return waiter.session_id != self.notice.holderId, waiter.order
+            return -len(waiter.scope.capabilities - self.covered), waiter.last_attempt, waiter.order
+        return waiter.session_id != self.notice.holderId, waiter.last_attempt, waiter.order
 
 
 @dataclass(slots=True)
@@ -59,6 +59,9 @@ class Handoffs:
         if len(delivery.attempted) >= 4 and (
                 delivery.notice.kind != "profile" or waiter.scope.capabilities <= delivery.covered):
             return
+        # Preserve holder / uncovered capability priority, then rotate through
+        # peers across independent notices, including repeated deadline scans.
+        waiter.last_attempt = monotonic()
         waiter.signal.set()
         delivery.attempted.add(waiter.order)
         if delivery.notice.kind == "profile":

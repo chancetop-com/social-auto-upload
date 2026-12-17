@@ -520,6 +520,14 @@ class Store:
                 )
             return self._get(db, ref.workflowId)
 
+    @staticmethod
+    def _can_accept(db, session_id, report):
+        # Both queues must check this under their own session row lock. A
+        # delayed report can advertise a free slot after another poll took it.
+        return (not report.get("draining") and report["freeSlots"] > 0
+                and not releases.blocked_claim(db, report)
+                and leases.occupied_slots(db, session_id) < report["capacity"])
+
     def claim(self, session_id) -> ClaimDecision:
         with self.connect() as db:
             row = one(
@@ -533,10 +541,7 @@ class Store:
                 raise Missing()
             report = row["report"]
             scope = Scope.from_report(report)
-            if scope.draining or not report["freeSlots"] or releases.blocked_claim(db, report):
-                return ClaimDecision(scope=scope)
-            # The session row serializes concurrent polls even if a stale report advertises free slots.
-            if leases.occupied_slots(db, session_id) >= report["capacity"]:
+            if not self._can_accept(db, session_id, report):
                 return ClaimDecision(scope=scope)
             visible = [
                 {"provider": p["provider"], "profileId": profile["profileId"]}
@@ -640,8 +645,7 @@ class Store:
         ).scalar_one()
         # A preparation reserves nothing. Its earlier formal check committed
         # independently, so recheck admission and real slots under this lock.
-        if preparing and (report.get("draining") or not report["freeSlots"] or releases.blocked_claim(db, report)
-                          or leases.occupied_slots(db, session_id) >= report["capacity"]):
+        if preparing and not self._can_accept(db, session_id, report):
             return False
         capability = {"platform": task["platform"], "action": task["action"]}
         # reserve_start already verified this workflow's window. A reconnect can

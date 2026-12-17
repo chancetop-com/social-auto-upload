@@ -67,11 +67,40 @@ class ExpiryTimers:
         self.timers.clear()
 
 
-def due_notices(store):
+# Only expand live inventory when the ordinary bounded read fills a page.
+# Match before LIMIT, so work for offline profiles cannot occlude every
+# local route. Reports on another instance may have changed without notice.
+LOCAL_ROUTES = """
+    WITH routes AS MATERIALIZED (
+        SELECT provider->>'provider' AS provider, profile->>'profileId' AS profile,
+               capability->>'platform' AS platform, capability->>'action' AS action,
+               s.session_id = ANY(:preparers) AS prepares
+        FROM desktop_session s
+        CROSS JOIN jsonb_array_elements(s.report->'providers') provider
+        CROSS JOIN jsonb_array_elements(provider->'profiles') profile
+        CROSS JOIN jsonb_array_elements(s.report->'capabilities') capability
+        WHERE s.session_id = ANY(:sessions) AND s.report->>'mode' = 'worker'
+          AND (s.report->>'freeSlots')::int > 0 AND provider->'available' = 'true'::jsonb
+          AND (capability->>'action' = 'check' OR s.report->'preparedStarts' = 'true'::jsonb)
+    )
+"""
+MATCH_ROUTE = """
+    (task->>'provider', task->>'profileId', task->>'platform', task->>'action')
+        IN (SELECT provider, profile, platform, action FROM routes {condition})
+"""
+
+
+def due_notices(store, waiting=None):
     # One read for the instance, independent of idle node count. A normal
     # poll can discover work with more than one poll window left.
+    formal = preparation = ""
+    if waiting is not None:
+        formal = ("AND (target_session = ANY(:sessions) OR (target_session IS NULL AND "
+                  + MATCH_ROUTE.format(condition="") + "))")
+        preparation = "AND " + MATCH_ROUTE.format(condition="WHERE prepares")
     with store.connect() as db:
-        rows = db.execute(text("""
+        rows = db.execute(text(f"""
+            {LOCAL_ROUTES if waiting is not None else ""}
             SELECT work.kind, work.task->>'provider' AS provider, work.task->>'profileId' AS profile,
                    work.task->>'platform' AS platform, work.task->>'action' AS action,
                    work.target_session, lease.session_id AS holder
@@ -79,17 +108,21 @@ def due_notices(store):
                 (SELECT 'task' AS kind, task, target_session FROM occurrence
                  WHERE state = 'pending' AND claim_deadline > statement_timestamp()
                    AND claim_deadline <= statement_timestamp() + interval '35 seconds'
+                 {formal}
                  ORDER BY claim_deadline, workflow_id LIMIT 128)
                 UNION ALL
                 (SELECT 'preparation', task, NULL FROM media_preparation p
                  WHERE offered_at IS NULL AND expires_at > statement_timestamp()
                    AND expires_at <= statement_timestamp() + interval '35 seconds'
                    AND NOT EXISTS (SELECT 1 FROM occurrence o WHERE o.workflow_id = p.workflow_id)
+                 {preparation}
                  ORDER BY expires_at, workflow_id LIMIT 128)
             ) work LEFT JOIN profile_lease lease
               ON lease.provider = work.task->>'provider' AND lease.profile_id = work.task->>'profileId'
              AND lease.expires_at > statement_timestamp()
-        """)).all()
+        """), waiting or {}).all()
+    if waiting is None and any(sum(row.kind == kind for row in rows) >= 128 for kind in ("task", "preparation")):
+        return None  # One additional bounded read with current waiting sessions.
     notices = []
     for row in rows:
         try:

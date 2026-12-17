@@ -200,3 +200,35 @@ async def test_shared_recovery_chooses_a_single_candidate_for_a_lost_route(share
             assert len(done) == 1 and done.pop().result()["workflowId"] == "one"
             await asyncio.sleep(.15)
             assert len(dispatch.metrics.woken) == 1
+
+
+@pytest.fixture
+def one_scan(monkeypatch, shared):
+    monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "2")
+
+
+@pytest.mark.asyncio
+async def test_one_shared_scan_can_reach_both_queues_behind_unreachable_work(
+        one_scan, dispatch, gateway_env, monkeypatch):
+    workers = [dispatch.worker(key) for key in ("publish", "prepare", "idle")]
+    await asyncio.gather(*(worker.report() for worker in workers))
+    monkeypatch.delenv("GATEWAY_REDIS_URL")
+    with live_gateway(tls=dispatch.tls) as publisher:
+        # The first page of each queue has no local waiter. Require delivery
+        # before a second scan, even when all deadlines are identical.
+        deadline = (db_now(gateway_env) + timedelta(seconds=8)).isoformat()
+
+        def enqueue(workflow, profile):
+            task = dict(video(workflow), claimDeadlineAt=deadline, profileId=profile)
+            publisher.internal.post("/internal/occurrences", json=task).raise_for_status()
+            prep = dict(task, workflowId="prep-" + workflow, profileId="prepare" if profile == "publish" else profile)
+            publisher.internal.post("/internal/preparations", json=dict(task=prep, expiresAt=deadline)).raise_for_status()
+
+        for i in range(128):
+            enqueue(f"absent-{i}", f"absent-{i}")
+        async with waiting(dispatch, *(worker.claim(15) for worker in workers)) as polls:
+            enqueue("z-work", "publish")
+            publish, prepare = await asyncio.wait_for(asyncio.gather(*polls[:2]), timeout=3.5)
+            assert publish["workflowId"] == "z-work"
+            assert prepare["workflowId"] == "prep-z-work"
+            assert dispatch.metrics.woken == {w.session_id for w in workers[:2]}
