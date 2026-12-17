@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import threading
@@ -67,15 +68,25 @@ class Children:
             marker.with_suffix(".terminate").touch()
 
     @contextmanager
-    def launch(self, session, python, args, env, *, grant=None):
+    def launch(self, session, python, args, env, *, grant=None, external=False):
         self.directory.mkdir(mode=0o700, exist_ok=True)
         marker = self.directory / (session + "." + uuid4().hex + ".lock")
         argv = [*python, "-m", "sau_worker.children", str(marker), *args]
         with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as proc:
+            def stop():
+                if not external or proc.stdin is not None:
+                    proc.kill()  # Module is the command, or launch has not yet been authorized.
+                else:
+                    # Killing a watchdog alone would strand its command.
+                    try:
+                        marker.with_suffix(".terminate").touch()
+                    except OSError:
+                        marker.with_suffix(".expires").unlink(missing_ok=True)
+
             try:
                 if grant is not None:
-                    grant.attach(proc, marker.with_suffix(".expires"))
+                    grant.attach(stop, marker.with_suffix(".expires"))
                 # Grant execution only after the child holds its own occupancy lock.
                 # EOF before that grant (parent crash) means no command may start.
                 deadline = time.monotonic() + 15
@@ -86,17 +97,19 @@ class Children:
                 if proc.poll() is None:
                     if grant is not None and grant.remaining <= 0:
                         raise OSError("Profile lease expired before CLI launch")
-                    proc.stdin.write("leased\n" if grant is not None else "run\n")
-                    proc.stdin.close()
-                    proc.stdin = None
+                    control, proc.stdin = proc.stdin, None
+                    with control:
+                        mode = "external" if external else "leased" if grant is not None else "run"
+                        control.write(mode + "\n")
                 yield proc
             except BaseException:
-                proc.kill()
+                stop()
                 proc.wait()
                 raise
             finally:
                 if grant is not None:
                     grant.child_deadline = None
+                    grant.stop = None
                 discard_marker(marker)
 
 
@@ -108,31 +121,56 @@ def dispatch():
             if acquired:
                 marker.with_suffix(".ready").touch()
                 command = sys.stdin.readline()
-                if command in ("run\n", "leased\n"):
+                if command == "external\n":
+                    run_external(marker)
+                elif command in ("run\n", "leased\n"):
                     run_cli(marker, leased=command == "leased\n")
                 return
         time.sleep(.01)
 
 
-def run_cli(marker, *, leased):
-    def remaining():
-        if not leased:
-            return .1
-        # An installed CLI can outlive the Worker. Only the last confirmed
-        # deadline for this child's own lifetime marker permits it to continue.
-        try:
-            return Deadline(*read(marker.with_suffix(".expires"))).remaining()
-        except (OSError, ValueError, TypeError):
-            return 0
+def remaining(marker, leased=True):
+    if marker.with_suffix(".terminate").exists():
+        return 0
+    if not leased:
+        return .1
+    try:
+        return Deadline(*read(marker.with_suffix(".expires"))).remaining()
+    except (OSError, ValueError, TypeError):
+        return 0
 
+
+def run_external(marker):
+    # Own the process handle until exit, including after the Worker crashes.
+    # Inherit the original pipes so streaming and late receipts stay intact.
+    if remaining(marker) <= 0:
+        sys.exit(125)
+    with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=os.name == "posix") as child:
+        while (delay := remaining(marker)) > 0:
+            try:
+                sys.exit(child.wait(timeout=min(.05, delay)))
+            except subprocess.TimeoutExpired:
+                pass
+        if child.poll() is not None:
+            sys.exit(child.returncode)  # Preserve evidence that raced the deadline.
+        if os.name == "posix":
+            # This watcher is the sole reaper. The group leader cannot
+            # have its PID reused until wait, even if a shell wraps the CLI.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            child.kill()
+        sys.exit(125)
+
+
+def run_cli(marker, *, leased):
     def watch():
-        while not marker.with_suffix(".terminate").exists():
-            delay = remaining()
-            if delay <= 0:
-                break
+        while (delay := remaining(marker, leased)) > 0:
             time.sleep(min(.1, delay))
         os._exit(125)
-    if remaining() <= 0:
+    if remaining(marker, leased) <= 0:
         os._exit(125)
     threading.Thread(target=watch, daemon=True).start()
     sys.argv[0] = "sau"

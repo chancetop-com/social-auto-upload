@@ -64,8 +64,9 @@ def validate_lease(record, sent):
 
 
 class Grant:
-    def __init__(self, expires):
-        self.process = None
+    def __init__(self, expires, directory):
+        self.directory = directory
+        self.stop = None
         self.child_deadline = None
         self.finished = False
         self.timer = None
@@ -89,18 +90,17 @@ class Grant:
     def revoke(self):
         self.timer.cancel()
         self.expires = Deadline(0, 0)
-        if self.process is not None:
-            self.process.kill()
+        if (stop := self.stop) is not None:
+            stop()
 
-    def attach(self, process, child_deadline=None):
+    def attach(self, stop, child_deadline):
         # to_thread can still be launching when the renewal fails. Check again
         # after attaching so neither side can miss the loss of ownership.
-        self.process = process
+        self.stop = stop
         self.child_deadline = child_deadline
-        if child_deadline is not None:
-            write(child_deadline, self.expires)
+        write(child_deadline, self.expires)
         if self.remaining <= 0:
-            process.kill()
+            stop()
 
 
 async def heartbeat(worker, body, record, grant):
@@ -164,10 +164,10 @@ async def command_lease(worker, record):
     body = {"workflowId": record["workflowId"], "sessionId": worker.session_id,
             "leaseGrantId": record["leaseGrantId"]}
     task = record["task"]
-    grant = Grant(record.deadline)
-    renewal = asyncio.create_task(heartbeat(worker, body, record, grant))
     with TemporaryDirectory(prefix="sau-close-") as directory:
-        marker = Path(directory) / "closed"
+        grant = Grant(record.deadline, Path(directory))
+        renewal = asyncio.create_task(heartbeat(worker, body, record, grant))
+        marker = grant.directory / "closed"
         token = local_close_marker.set(marker if task["provider"] == "local-chrome" else None)
         scope = current_grant.set(grant)
         cancelled = False

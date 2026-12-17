@@ -219,15 +219,22 @@ class Worker:
         if not lease_valid():
             raise OSError("Profile lease expired before CLI launch")
         grant = current_grant.get()
-        if self.children and self.settings.cli[-2:] == ("-m", "sau_cli") and args != ["--version"]:
+        if (self.children and self.settings.cli[-2:] == ("-m", "sau_cli") and args != ["--version"]
+                and (not grant or self.settings.cli[0] == sys.executable)):
             with self.children.launch(self.session_id, self.settings.cli[:-2], args, env, grant=grant) as proc:
+                yield proc
+            return
+        if grant is not None:
+            # A path override or a separate CLI runtime cannot import the
+            # Worker watchdog. Keep it in an independent parent of the CLI.
+            children = self.children or Children(grant.directory)
+            with children.launch(self.session_id, (sys.executable,), [*self.settings.cli, *args], env,
+                                 grant=grant, external=True) as proc:
                 yield proc
             return
         with subprocess.Popen([*self.settings.cli, *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as proc:
             try:
-                if grant is not None:
-                    grant.attach(proc)
                 yield proc
             except BaseException:
                 proc.kill()

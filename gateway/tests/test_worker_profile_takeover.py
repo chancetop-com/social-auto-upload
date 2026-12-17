@@ -274,14 +274,20 @@ async def test_renewal_conflict_stops_the_cli_before_old_expiry(postiz, gateway_
 
 
 @pytest.mark.asyncio
-async def test_installed_cli_loses_its_last_confirmed_grant_even_if_worker_crashes(gateway_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("installed,external", [(True, False), (True, True), (False, True), (False, False)])
+async def test_cli_loses_its_last_confirmed_grant_even_if_worker_crashes(
+        gateway_env, tmp_path, monkeypatch, installed, external):
     monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "2")
     monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "5")
-    monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
-    (tmp_path / "state").mkdir()
+    if installed:
+        monkeypatch.setenv("SAU_INSTALL_ROOT", str(tmp_path))
+        (tmp_path / "state").mkdir()
+    else:
+        monkeypatch.delenv("SAU_INSTALL_ROOT", raising=False)
     task = {"workflowId": "orphan", "platform": "tiktok", "action": "check", "requiredCapability": "tiktok.check",
             "provider": "local-chrome", "profileId": "one"}
-    (tmp_path / "sau_cli.py").write_text("""
+    script = tmp_path / "sau_cli.py"
+    script.write_text(f"#!{sys.executable}\n" + """
 import sys, time
 from pathlib import Path
 if '--version' in sys.argv:
@@ -291,7 +297,9 @@ else:
     stop = time.monotonic() + 15
     while not Path('finish').exists() and time.monotonic() < stop:
         time.sleep(.03)
+    Path('escaped').touch()
 """)
+    script.chmod(0o700)
     launcher = tmp_path / "desktop.py"
     launcher.write_text("""
 import asyncio, httpx, os, ssl, sys
@@ -300,7 +308,8 @@ from sau_worker.worker import Worker, Settings
 
 async def run():
     settings = Settings.from_env(os.environ)
-    settings.cli = (sys.executable, '-m', 'sau_cli')
+    if not os.environ.get('SAU_CLI_PATH'):
+        settings.cli = (sys.executable, '-m', 'sau_cli')
     async def observe(response):
         if response.request.url.path.endswith('/renew'):
             if Path('renewed').exists():
@@ -322,7 +331,11 @@ asyncio.run(run())
         api.internal.post("/internal/occurrences", json=task).raise_for_status()
         package = Path(__file__).resolve().parents[2] / "cli-service"
         env = {**credentials(), "SAU_GATEWAY_URL": str(api.public.base_url), "SAU_DEV_CHROME_ALIASES": "one",
-               "HOME": str(tmp_path), "SAU_INSTALL_ROOT": str(tmp_path), "PYTHONPATH": str(package)}
+               "HOME": str(tmp_path), "PYTHONPATH": str(package)}
+        if installed:
+            env["SAU_INSTALL_ROOT"] = str(tmp_path)
+        if external:
+            env["SAU_CLI_PATH"] = str(script)
         try:
             await asyncio.to_thread(subprocess.run, [sys.executable, str(launcher), str(tls[0])],
                                     check=True, env=env, cwd=tmp_path, timeout=10)
@@ -332,9 +345,12 @@ asyncio.run(run())
                 for marker, slots in (("initial", 0), ("renewed", 1)):
                     deadline = datetime.fromisoformat((tmp_path / marker).read_text().replace("Z", "+00:00"))
                     await asyncio.sleep(max(0, deadline.timestamp() - time.time() + .5))
-                    assert restarted.free_slots == slots
+                    if installed:
+                        assert restarted.free_slots == slots
         finally:
             (tmp_path / "finish").touch()
+        await asyncio.sleep(.25)
+        assert not (tmp_path / "escaped").exists()
 
 
 @pytest.fixture
