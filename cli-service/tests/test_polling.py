@@ -306,7 +306,7 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
     desk = Desktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
     normal = desk.respond
     grant = str(uuid4())
-    checks, renewals = [], []
+    checks, renewals, receipts = [], [], []
 
     async def gateway(request):
         path = request.url.path
@@ -322,6 +322,7 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
             await asyncio.sleep(8 if reconnect else 6)
             return httpx.Response(200, json={"task": {
                 "workflowId": "one", "leaseGrantId": grant, "renewAfterSeconds": 2,
+                "leaseExpiresAt": "2030-01-01T00:00:00Z",
                 "task": {"workflowId": "one", "platform": "tiktok", "action": "check",
                          "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "one"}}})
         if path == "/publish-task/profile-lease/renew":
@@ -334,6 +335,7 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
             return httpx.Response(200, json={"success": True, "data": {"one": 123}})
         if path == "/publish-task/result":
             assert json.loads(request.content)["receipt"]["platformLogin"] == "valid"
+            receipts.append(desk.now)
             return httpx.Response(200, json={"workflowId": "one", "state": "succeeded"})
         return await normal(request)
 
@@ -350,6 +352,7 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
     await desk.run_for(monkeypatch, 28)
     assert checks == [expected_check]
     assert renewals == expected_renewals
+    assert receipts == [expected_check + 5]
     if not reconnect:
         # Re-advertise capacity after the slow response, before the next regular heartbeat.
         assert any(20 <= t < 25 and body["freeSlots"] == 1 for t, body in desk.reports)

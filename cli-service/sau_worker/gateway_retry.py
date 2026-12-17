@@ -8,6 +8,9 @@ import time
 import httpx
 
 
+GATEWAY_TIMEOUT = 40
+
+
 def _retry_after(response):
     value = response.headers.get("Retry-After", "").strip()
     if value.isascii() and value.isdecimal():
