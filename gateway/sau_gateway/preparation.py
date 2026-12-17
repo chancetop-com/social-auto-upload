@@ -2,6 +2,7 @@
 from sqlalchemy import bindparam, delete, func, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 
+from . import leases
 from .releases import blocked_claim
 from .schema import MediaPreparation
 
@@ -26,7 +27,7 @@ def enqueue_preparation(store, offer):
                 "expires_at": offer.expiresAt,
             },
         )
-        return inserted is not None
+        return inserted is not None, leases.holder(db, offer.task) if inserted is not None else None
 
 
 def take_preparation(store, session_id):

@@ -12,7 +12,7 @@ from .authentication import SignedRoute, session_signed_route, signing_key
 
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
-from .routing import Scope, TaskNotice
+from .routing import ProfileNotice, Scope, SessionNotice, TaskNotice
 from .wakeups import Wakeups
 from .database import Conflict, Missing, Store
 from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
@@ -87,16 +87,16 @@ def create_apps(stopping: asyncio.Event):
             raise HTTPException(409, "Use a dedicated self-check session")
         task = CheckTask(**target.model_dump(), action="check", workflowId=f"check-{uuid4()}",
                     requiredCapability=f"{target.platform}.check")
-        record, inserted = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
+        record, inserted, _ = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
         if inserted:
             await wakeups.publish(TaskNotice.for_task(task, session_id=session_id))
         return record
 
     @internal.post("/internal/occurrences")
     async def enqueue(task: CheckTask | PublishTask):
-        record, inserted = await asyncio.to_thread(store.enqueue, task)
+        record, inserted, holder = await asyncio.to_thread(store.enqueue, task)
         if inserted:
-            await wakeups.publish(TaskNotice.for_task(task))
+            await wakeups.publish(TaskNotice.for_task(task, holder=holder))
         return record
 
     @internal.post("/internal/occurrences/revoke")
@@ -105,8 +105,9 @@ def create_apps(stopping: asyncio.Event):
 
     @internal.post("/internal/preparations")
     async def prepare(offer: Preparation):
-        if await asyncio.to_thread(enqueue_preparation, store, offer):
-            await wakeups.publish(TaskNotice.for_task(offer.task, kind="preparation"))
+        inserted, holder = await asyncio.to_thread(enqueue_preparation, store, offer)
+        if inserted:
+            await wakeups.publish(TaskNotice.for_task(offer.task, kind="preparation", holder=holder))
         return {"accepted": True}
 
     @internal.get("/internal/occurrences/{workflow_id:path}")
@@ -130,6 +131,7 @@ def create_apps(stopping: asyncio.Event):
                     task = decision.task
                     if decision.may_prepare and body.acceptPreparation:
                         task = await asyncio.to_thread(take_preparation, store, body.sessionId)
+                    wakeups.registry.handoffs.outcome(waiter, task)
                     claim_log.debug("Claim check complete", extra={
                         "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
                     })
@@ -161,21 +163,23 @@ def create_apps(stopping: asyncio.Event):
     async def complete(body: LeaseCommand, request: Request):
         await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
         status = await asyncio.to_thread(complete_transaction, body)
-        await wakeups.publish()
+        await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=body.sessionId))
         return status
 
     def release_transaction(body):
         with store.connect() as db:
-            if not leases.release(db, body):
+            released = leases.release(db, body)
+            if not released:
                 raise Conflict()
-            return {"released": True}
+            return ProfileNotice(id=uuid4(), kind="profile", provider=released.provider,
+                                 profileId=released.profile_id)
 
     @desktop.post("/publish-task/profile-lease/release")
     async def release(body: LeaseRelease, request: Request):
         await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
-        status = await asyncio.to_thread(release_transaction, body)
-        await wakeups.publish()
-        return status
+        notice = await asyncio.to_thread(release_transaction, body)
+        await wakeups.publish(notice)
+        return {"released": True}
 
     @desktop.post("/publish-task/start")
     def start(body: PreparedStart, request: Request):
@@ -213,8 +217,13 @@ def create_apps(stopping: asyncio.Event):
     @desktop.post("/publish-task/result")
     async def finish(result: Result, request: Request):
         await asyncio.to_thread(store.require_owner, result.sessionId, request.state.client_id)
-        record = await asyncio.to_thread(store.finish, result)
-        await wakeups.publish()
+        record, capacity = await asyncio.to_thread(store.finish, result)
+        if capacity.session:
+            await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=result.sessionId))
+        if capacity.profile:
+            task = record["task"]
+            await wakeups.publish(ProfileNotice(id=uuid4(), kind="profile", provider=task["provider"],
+                                                profileId=task["profileId"]))
         return record
 
     public.include_router(auth_router)

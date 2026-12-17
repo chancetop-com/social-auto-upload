@@ -31,6 +31,12 @@ class ClaimDecision:
     may_prepare: bool = False
 
 
+@dataclass(frozen=True)
+class ReturnedCapacity:
+    session: bool = False
+    profile: bool = False
+
+
 MIGRATION_LOCK_ID = 893672101
 INITIAL_SCHEMA_REVISION = "0001_initial_schema"
 MIGRATION_DIRECTORY = str(files("sau_gateway").joinpath("alembic"))
@@ -411,7 +417,8 @@ class Store:
                 .on_conflict_do_nothing(index_elements=[Occurrence.workflow_id])
                 .returning(Occurrence.workflow_id)
             )
-            return self._get(db, task.workflowId), inserted is not None
+            holder = leases.holder(db, task) if inserted is not None and not target_session else None
+            return self._get(db, task.workflowId), inserted is not None, holder
 
     def _get(self, db, workflow_id):
         db.execute(
@@ -746,7 +753,7 @@ class Store:
                             THEN result_deadline END),
                         completed_at = clock_timestamp()
                     WHERE workflow_id = :workflow_id AND session_id = :session_id AND state = :expected
-                    RETURNING workflow_id
+                    RETURNING lease_grant_id, lease_expires_at > clock_timestamp() AS live
                     """
                 ).bindparams(bindparam("stored", type_=JSONB)),
                 {
@@ -760,8 +767,9 @@ class Store:
         )
         if row is None:
             raise Conflict()
-        if expected == "unknown":
-            return
+        # Commands with a grant return capacity through complete/release, never a receipt.
+        if expected == "unknown" or row["lease_grant_id"] is not None:
+            return ReturnedCapacity()
         db.execute(
             text(
                 """
@@ -773,11 +781,11 @@ class Store:
                         to_jsonb(least((report->>'capacity')::int, (report->>'freeSlots')::int + 1))
                     )
                 WHERE session_id = :session_id
-                  AND EXISTS (SELECT 1 FROM occurrence WHERE workflow_id = :workflow_id AND lease_grant_id IS NULL)
                 """
             ),
-            {"session_id": body.sessionId, "workflow_id": body.workflowId},
+            {"session_id": body.sessionId},
         )
+        return ReturnedCapacity(session=True, profile=bool(row["live"]))
 
     def finish(self, result):
         with self.connect() as db:
@@ -795,7 +803,7 @@ class Store:
             receipt = result.receipt
             prior = row["receipt"] or {}
             if row["receipt"] is not None and prior.get("outcome") not in ("unknown", "processing"):
-                return row
+                return row, ReturnedCapacity()
             if row["task"]["action"] == "check":
                 if not isinstance(receipt, CheckReceipt) or row["state"] != "claimed":
                     raise Conflict()
@@ -817,9 +825,9 @@ class Store:
                             ).bindparams(bindparam("progress", type_=JSONB)),
                             {"progress": progress, "workflow_id": result.workflowId},
                         )
-                    return self._get(db, result.workflowId)
+                    return self._get(db, result.workflowId), ReturnedCapacity()
                 if prior.get("outcome") == "unknown" and receipt.outcome == "unknown":
-                    return row
+                    return row, ReturnedCapacity()
                 if row["state"] not in ("started", "unknown"):
                     raise Conflict()
                 if (
@@ -828,5 +836,5 @@ class Store:
                 ):
                     raise Conflict()
                 state = "succeeded" if receipt.outcome == "published" else receipt.outcome
-            self._settle(db, result, row["state"], state, receipt)
-            return self._get(db, result.workflowId)
+            capacity = self._settle(db, result, row["state"], state, receipt)
+            return self._get(db, result.workflowId), capacity

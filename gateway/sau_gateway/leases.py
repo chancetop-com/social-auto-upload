@@ -38,6 +38,17 @@ ELIGIBLE_PROFILE = """
 """
 
 
+def holder(db, task):
+    # A hint for choosing a first candidate only. Never lock or reserve on enqueue.
+    return db.scalar(
+        text("""
+            SELECT session_id FROM profile_lease
+            WHERE provider = :provider AND profile_id = :profile_id AND expires_at > clock_timestamp()
+        """),
+        {"provider": task.provider, "profile_id": task.profileId},
+    )
+
+
 def occupied_slots(db, session_id):
     return db.execute(
         text(
@@ -229,7 +240,7 @@ def release(db, body):
             UPDATE profile_lease SET expires_at = clock_timestamp(), idle_after = NULL
             WHERE grant_id = :grant_id AND session_id = :session_id
               AND idle_after = :workflow_id AND expires_at > clock_timestamp()
-            RETURNING grant_id
+            RETURNING provider, profile_id
             """
         ),
         {

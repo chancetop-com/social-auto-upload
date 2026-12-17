@@ -3,13 +3,15 @@ import asyncio
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import count
 from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from .models import Action, CheckTarget
+from .handoff import Handoffs
+from .models import Action, CheckTarget, Identifier, Provider, WireModel
 
 
 class TaskNotice(CheckTarget):
@@ -17,12 +19,40 @@ class TaskNotice(CheckTarget):
     kind: Literal["task", "preparation"]
     action: Action
     sessionId: UUID | None = None
+    holderId: UUID | None = None
+
+    def fulfilled_by(self, record):
+        task = record["task"]
+        return (self.provider == task["provider"] and self.profileId == task["profileId"]
+                and self.platform == task["platform"] and self.action == task["action"]
+                and (self.kind == "preparation") == (record.get("operation") == "prepare"))
 
     @classmethod
-    def for_task(cls, task, *, kind="task", session_id=None):
+    def for_task(cls, task, *, kind="task", session_id=None, holder=None):
         # Explicit allowlist, independent of the task payload and future fields.
         return cls(id=uuid4(), kind=kind, provider=task.provider, profileId=task.profileId,
-                   platform=task.platform, action=task.action, sessionId=session_id)
+                   platform=task.platform, action=task.action, sessionId=session_id, holderId=holder)
+
+
+class SessionNotice(WireModel):
+    id: UUID
+    kind: Literal["session"]
+    sessionId: UUID
+
+
+class ProfileNotice(WireModel):
+    id: UUID
+    kind: Literal["profile"]
+    provider: Provider
+    profileId: Identifier
+
+    def fulfilled_by(self, record):
+        task = record["task"]
+        return (self.provider == task["provider"] and self.profileId == task["profileId"]
+                and record.get("operation") != "prepare")
+
+
+NOTICE = TypeAdapter(TaskNotice | SessionNotice | ProfileNotice)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,17 +77,26 @@ class Waiter:
     session_id: UUID
     scope: Scope
     accept_preparation: bool
+    order: int
+    pending: set[UUID] = field(default_factory=set)
+    check: int = 0
     signal: asyncio.Event = field(default_factory=asyncio.Event)
 
     def consume(self):
         # Always consume before the DB call. New work may arrive during the query.
         notified = self.signal.is_set()
         self.signal.clear()
+        self.check += 1
         return notified
 
-    def matches(self, notice: TaskNotice):
+    def runnable(self):
+        return {pair for pair in self.scope.capabilities if pair[1] == "check" or self.scope.prepared_starts}
+
+    def matches(self, notice: TaskNotice | ProfileNotice):
         if not self.scope.free_slots or (notice.kind == "preparation" and not self.accept_preparation):
             return False
+        if isinstance(notice, ProfileNotice):
+            return bool(self.runnable())
         if notice.sessionId:
             return self.session_id == notice.sessionId
         return ((notice.action == "check" or self.scope.prepared_starts)
@@ -95,6 +134,8 @@ class Registry:
     """All mutations are synchronous on the Gateway event loop."""
 
     def __init__(self):
+        self.arrivals = count()
+        self.handoffs = Handoffs(self.candidates)
         self.waiters: set[Waiter] = set()
         self.profiles = Index()
         self.sessions = Index()
@@ -102,7 +143,7 @@ class Registry:
 
     @contextmanager
     def register(self, session_id, scope, accept_preparation):
-        waiter = Waiter(session_id, scope, accept_preparation)
+        waiter = Waiter(session_id, scope, accept_preparation, next(self.arrivals))
         self.waiters.add(waiter)
         self.sessions.add(session_id, waiter)
         for key in scope.profiles:
@@ -114,6 +155,7 @@ class Registry:
             self.sessions.remove(session_id, waiter)
             for key in waiter.scope.profiles:
                 self.profiles.remove(key, waiter)
+            self.handoffs.outcome(waiter, None, leaving=True)
 
     def notify(self, notice=None):
         if notice is None:
@@ -129,12 +171,17 @@ class Registry:
         if len(self.seen) >= 4096:
             self.seen.popitem(last=False)
         self.seen[notice.id] = now + 60
-        for waiter in self.candidates(notice):
-            waiter.signal.set()
+        if isinstance(notice, SessionNotice):
+            for waiter in self.sessions.lookup(notice.sessionId):
+                waiter.signal.set()
+        else:
+            self.handoffs.start(notice)
 
     def candidates(self, notice):
-        routes = (self.sessions.lookup(notice.sessionId) if notice.sessionId else
-                  self.profiles.lookup((notice.provider, notice.profileId)))
+        if isinstance(notice, TaskNotice) and notice.sessionId:
+            routes = self.sessions.lookup(notice.sessionId)
+        else:
+            routes = self.profiles.lookup((notice.provider, notice.profileId))
         return (waiter for waiter in routes if waiter.matches(notice))
 
     def receive(self, data):
@@ -142,7 +189,7 @@ class Registry:
             self.notify()
             return
         try:
-            notice = TaskNotice.model_validate_json(data)
+            notice = NOTICE.validate_json(data)
         except ValidationError:
             return
         self.notify(notice)
