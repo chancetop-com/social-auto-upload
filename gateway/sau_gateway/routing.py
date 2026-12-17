@@ -7,9 +7,9 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from .models import Action, CheckTarget
+from .models import Action, CheckTarget, WireModel
 
 
 class TaskNotice(CheckTarget):
@@ -25,20 +25,31 @@ class TaskNotice(CheckTarget):
                    platform=task.platform, action=task.action, sessionId=session_id)
 
 
+class SessionNotice(WireModel):
+    id: UUID
+    kind: Literal["session"]
+    sessionId: UUID
+
+
+NOTICES = TypeAdapter(TaskNotice | SessionNotice)
+
+
 @dataclass(frozen=True, slots=True)
 class Scope:
     profiles: frozenset[tuple[str, str]]
     capabilities: frozenset[tuple[str, str]]
+    capacity: int
     free_slots: int
-    prepared_starts: bool
 
     @classmethod
     def from_report(cls, report):
+        worker = report["mode"] == "worker"
         return cls(
             frozenset((p["provider"], w["profileId"]) for p in report["providers"]
-                      if p["available"] and report["mode"] == "worker" for w in p["profiles"]),
-            frozenset((c["platform"], c["action"]) for c in report["capabilities"]),
-            report["freeSlots"], report.get("preparedStarts", False),
+                      if worker and p["available"] for w in p["profiles"]),
+            frozenset((c["platform"], c["action"]) for c in report["capabilities"]
+                      if worker and (c["action"] == "check" or report.get("preparedStarts", False))),
+            report["capacity"], report["freeSlots"],
         )
 
 
@@ -62,8 +73,7 @@ class Waiter:
             return False
         if notice.sessionId:
             return self.session_id == notice.sessionId
-        return ((notice.action == "check" or self.scope.prepared_starts)
-                and (notice.platform, notice.action) in self.scope.capabilities)
+        return (notice.platform, notice.action) in self.scope.capabilities
 
 
 class Index:
@@ -101,6 +111,7 @@ class Registry:
         self.profiles = Index()
         self.sessions = Index()
         self.seen: OrderedDict[UUID, float] = OrderedDict()
+        self.work_generation = 0
 
     @contextmanager
     def register(self, session_id, scope, accept_preparation):
@@ -119,6 +130,22 @@ class Registry:
             for key in waiter.scope.profiles:
                 self.profiles.remove(key, waiter)
 
+    def reindex(self, waiter, scope, generation):
+        if scope == waiter.scope:
+            return
+        # A notice received during the query may have missed a newly eligible
+        # route in the old index. Coalesce it with any already pending wakeup.
+        if generation != self.work_generation and scope.free_slots and (
+            not waiter.scope.free_slots or not scope.profiles <= waiter.scope.profiles
+            or not scope.capabilities <= waiter.scope.capabilities
+        ):
+            waiter.signal.set()
+        for key in waiter.scope.profiles - scope.profiles:
+            self.profiles.remove(key, waiter)
+        for key in scope.profiles - waiter.scope.profiles:
+            self.profiles.add(key, waiter)
+        waiter.scope = scope
+
     def notify(self, notice=None):
         if notice is None:
             for waiter in self.waiters:
@@ -133,6 +160,11 @@ class Registry:
         if len(self.seen) >= 4096:
             self.seen.popitem(last=False)
         self.seen[notice.id] = now + 60
+        if isinstance(notice, SessionNotice):
+            for waiter in self.sessions.lookup(notice.sessionId):
+                waiter.signal.set()
+            return
+        self.work_generation += 1
         for waiter in self.candidates(notice):
             waiter.signal.set()
 
@@ -146,7 +178,7 @@ class Registry:
             self.notify()
             return
         try:
-            notice = TaskNotice.model_validate_json(data)
+            notice = NOTICES.validate_json(data)
         except ValidationError:
             return
         self.notify(notice)

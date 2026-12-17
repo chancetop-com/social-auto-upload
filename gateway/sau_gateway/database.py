@@ -13,6 +13,7 @@ from sqlalchemy.types import BigInteger, DateTime
 
 from . import leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
+from .routing import Scope
 from .schema import AuthSession, Base, DesktopSession, Occurrence, build_engine
 from .session_cache import SessionCache
 
@@ -29,6 +30,7 @@ class Conflict(Exception):
 class ClaimDecision:
     task: dict | None = None
     may_prepare: bool = False
+    scope: Scope | None = None
 
 
 MIGRATION_LOCK_ID = 893672101
@@ -301,6 +303,14 @@ class Store:
             if not session.recheckingStarts:
                 payload.pop("recheckingStarts")
             previous_sequence = DesktopSession.report["reportSequence"].astext
+            # Read the prior version under the upsert's row lock. Referencing
+            # it in the conflict guard captures it before replacing the report.
+            previous = (
+                select(DesktopSession.report)
+                .where(DesktopSession.session_id == session.sessionId)
+                .with_for_update()
+                .cte("previous")
+            )
             stmt = pg_insert(DesktopSession).values(
                 session_id=session.sessionId,
                 client_id=client_id,
@@ -323,14 +333,22 @@ class Store:
                     # Older workers never set a sequence on their process UUID.
                     or_(previous_sequence.is_(None),
                         cast(previous_sequence, BigInteger) < (session.reportSequence or 0)),
+                    select(previous).exists(),
                 ),
             ).returning(
                 DesktopSession.session_id.label("sessionId"),
                 DesktopSession.last_contact_at.label("lastContactAt"),
+                select(previous.c.report).scalar_subquery().label("previous"),
             )
             result = one(db.execute(stmt))
             if not result:
+                # A concurrent first registration can conflict with INSERT
+                # while still invisible to the prior-row snapshot. Retry once
+                # under the same lock, including all ownership/sequence guards.
+                result = one(db.execute(stmt))
+            if not result:
                 raise Conflict()
+            prior = result.pop("previous")
             if session.reportSequence is not None:
                 result["reportSequence"] = session.reportSequence
             if (install := session.installation) and session.mode == "worker":
@@ -341,7 +359,7 @@ class Store:
                     install.revision,
                     session.sessionId,
                 )
-            return result
+            return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
 
     def session(self, session_id):
         with self.connect() as db:
@@ -501,11 +519,12 @@ class Store:
             if row is None:
                 raise Missing()
             report = row["report"]
+            scope = Scope.from_report(report)
             if not report["freeSlots"] or releases.blocked_claim(db, report):
-                return ClaimDecision()
+                return ClaimDecision(scope=scope)
             # The session row serializes concurrent polls even if a stale report advertises free slots.
             if leases.occupied_slots(db, session_id) >= report["capacity"]:
-                return ClaimDecision()
+                return ClaimDecision(scope=scope)
             visible = [
                 {"provider": p["provider"], "profileId": profile["profileId"]}
                 for p in report["providers"]
@@ -514,7 +533,7 @@ class Store:
             ]
             # Decide whether to consult the preparation queue from the locked
             # report, never from the potentially stale routing snapshot.
-            empty = ClaimDecision(may_prepare=(
+            empty = ClaimDecision(scope=scope, may_prepare=(
                 report["mode"] == "worker" and report.get("preparedStarts", False)
                 and bool(visible) and any(c["action"] != "check" for c in report["capabilities"])
             ))
