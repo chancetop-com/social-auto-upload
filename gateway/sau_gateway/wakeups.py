@@ -13,7 +13,7 @@ from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from .deadlines import ExpiryTimers, due_notices, fresh_candidates
+from .deadlines import ExpiryTimers, has_urgent_work, urgent_candidates
 from .routing import Registry
 
 
@@ -164,16 +164,8 @@ class Wakeups:
             if self.degraded_since is not None:
                 continue  # the disconnected listener already schedules full checks
             try:
-                missing = []
-                notices = await asyncio.to_thread(due_notices, store)
-                if notices is None:
-                    notices = await asyncio.to_thread(due_notices, store, self.registry.waiting_sessions())
-                for notice in notices:
-                    if not notice.sessionId and not any(self.registry.candidates(notice)):
-                        missing.append(notice)
-                    self.registry.notify(notice)
-                if missing and self.registry.waiters:
-                    candidates = await asyncio.to_thread(fresh_candidates, store, missing, **self.registry.waiting_sessions())
+                if await asyncio.to_thread(has_urgent_work, store) and self.registry.waiters:
+                    candidates = await asyncio.to_thread(urgent_candidates, store, **self.registry.waiting_sessions())
                     for session, kind in candidates:
                         self.registry.wake_session(session, kind)
             except SQLAlchemyError:

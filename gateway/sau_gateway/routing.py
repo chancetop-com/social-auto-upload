@@ -164,12 +164,14 @@ class Registry:
             self.handoffs.outcome(waiter, None, leaving=True)
 
     def waiting_sessions(self):
-        return {"sessions": list(self.sessions.entries),
-                "preparers": [w.session_id for w in self.waiters if w.accept_preparation]}
+        ordered = sorted(self.waiters, key=lambda w: (w.last_attempt, w.order))
+        return {"sessions": list(dict.fromkeys(w.session_id for w in ordered)),
+                "preparers": [w.session_id for w in ordered if w.accept_preparation]}
 
     def wake_session(self, session, kind):
         for waiter in self.sessions.lookup(session):
             if kind == "task" or waiter.accept_preparation:
+                waiter.last_attempt = monotonic()
                 waiter.signal.set()
                 break
 

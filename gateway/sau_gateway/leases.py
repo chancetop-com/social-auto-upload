@@ -25,7 +25,7 @@ ELIGIBLE_PROFILE = """
         SELECT 1 FROM profile_lease lease
         WHERE lease.provider = pending.task->>'provider' AND lease.profile_id = pending.task->>'profileId'
           AND lease.expires_at > clock_timestamp()
-          AND (lease.session_id != :session_id OR EXISTS (
+          AND (lease.session_id != {session} OR EXISTS (
               SELECT 1 FROM occurrence member WHERE member.lease_grant_id = lease.grant_id
                 AND member.command_ended_at IS NULL AND member.task->>'platform' = pending.task->>'platform'
           ))

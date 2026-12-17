@@ -240,3 +240,46 @@ async def test_one_shared_scan_can_reach_both_queues_behind_blocked_work(
             assert publish["workflowId"] == "z-work"
             assert prepare["workflowId"] == "prep-z-work"
             assert dispatch.metrics.woken == {w.session_id for w in workers[:2]}
+
+
+@pytest.mark.asyncio
+async def test_full_indexed_waiter_cannot_mask_a_silently_restored_window(one_scan, dispatch, gateway_env, monkeypatch):
+    busy = dispatch.worker("operator-approved,active")
+    restored = dispatch.worker("operator-approved")
+    await busy.report()
+    dispatch.api.internal.post("/internal/occurrences", json=dict(video("active"), profileId="active")).raise_for_status()
+    assert (await busy.claim(0))["workflowId"] == "active"
+    await busy.report_session()
+    report = session_report(restored.session_id)
+    await restored.post("/session/report", dict(report, providers=[], freeSlots=0))
+    monkeypatch.delenv("GATEWAY_REDIS_URL")
+    with live_gateway(tls=dispatch.tls) as publisher:
+        async with waiting(dispatch, busy.claim(15), restored.claim(15)) as (_, poll):
+            publisher.public.post("/session/report", json=report, auth=restored.settings.auth).raise_for_status()
+            cutoff = (db_now(gateway_env) + timedelta(seconds=4)).isoformat()
+            publisher.internal.post("/internal/occurrences", json=dict(video("urgent"), claimDeadlineAt=cutoff)
+                                    ).raise_for_status()
+            assert (await asyncio.wait_for(poll, timeout=3.5))["workflowId"] == "urgent"
+
+
+@pytest.mark.asyncio
+async def test_first_scan_prioritizes_unleased_work_over_128_distinct_held_profiles(
+        one_scan, dispatch, gateway_env, monkeypatch):
+    profiles = [f"held-{i}" for i in range(128)]
+    owner = dispatch.worker(",".join(profiles), capacity=len(profiles))
+    waiting_for_held = dispatch.worker(",".join(profiles))
+    free = dispatch.worker("operator-approved")
+    await asyncio.gather(owner.report(), waiting_for_held.report(), free.report())
+    for key in profiles:
+        dispatch.api.internal.post("/internal/occurrences", json=dict(video(key), profileId=key)).raise_for_status()
+        assert (await owner.claim(0))["workflowId"] == key
+    monkeypatch.delenv("GATEWAY_REDIS_URL")
+    with live_gateway(tls=dispatch.tls) as publisher:
+        cutoff = (db_now(gateway_env) + timedelta(seconds=8)).isoformat()
+        for key in profiles:
+            task = dict(video("again-" + key), profileId=key, claimDeadlineAt=cutoff)
+            publisher.internal.post("/internal/occurrences", json=task).raise_for_status()
+        async with waiting(dispatch, waiting_for_held.claim(15), free.claim(15)) as (_, poll):
+            publisher.internal.post("/internal/occurrences", json=dict(video("z-free"), claimDeadlineAt=cutoff)
+                                    ).raise_for_status()
+            assert (await asyncio.wait_for(poll, timeout=3.5))["workflowId"] == "z-free"

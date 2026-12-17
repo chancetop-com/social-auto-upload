@@ -3,12 +3,10 @@ import asyncio
 from dataclasses import dataclass
 from uuid import uuid4
 
-from pydantic import ValidationError
-from sqlalchemy import bindparam, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import text
 
-from .leases import OCCUPIED_SLOTS
-from .routing import ProfileNotice, TaskNotice
+from .leases import ELIGIBLE_PROFILE, OCCUPIED_SLOTS
+from .routing import ProfileNotice
 
 
 @dataclass(frozen=True)
@@ -68,106 +66,74 @@ class ExpiryTimers:
         self.timers.clear()
 
 
-# Only expand live inventory when the ordinary bounded read fills a page.
-# Match before LIMIT, so work for offline profiles cannot occlude every
-# local route. Reports on another instance may have changed without notice.
-LOCAL_ROUTES = f"""
-    WITH available AS MATERIALIZED (
-        SELECT session_id, report FROM desktop_session s
-        WHERE s.session_id = ANY(:sessions) AND s.report->>'mode' = 'worker'
-          AND (s.report->>'freeSlots')::int > 0
-          AND ({OCCUPIED_SLOTS.format(session="s.session_id")}) < (s.report->>'capacity')::int
-    ), routes AS MATERIALIZED (
-        SELECT provider->>'provider' AS provider, profile->>'profileId' AS profile,
-               capability->>'platform' AS platform, capability->>'action' AS action,
-               s.session_id = ANY(:preparers) AS prepares
-        FROM available s
-        CROSS JOIN jsonb_array_elements(s.report->'providers') provider
-        CROSS JOIN jsonb_array_elements(provider->'profiles') profile
-        CROSS JOIN jsonb_array_elements(s.report->'capabilities') capability
-        WHERE provider->'available' = 'true'::jsonb
-          AND (capability->>'action' = 'check' OR s.report->'preparedStarts' = 'true'::jsonb)
-    )
+# Only publications have a claim deadline. Session-bound self-checks are
+# deliberately excluded from this profile-based recovery path.
+DUE_TASK = """
+    pending.state = 'pending' AND pending.target_session IS NULL
+    AND pending.claim_deadline > statement_timestamp()
+    AND pending.claim_deadline <= statement_timestamp() + interval '35 seconds'
 """
-ROUTE = "task->>'provider', task->>'profileId', task->>'platform', task->>'action'"
+DUE_PREPARATION = """
+    pending.offered_at IS NULL AND pending.expires_at > statement_timestamp()
+    AND pending.expires_at <= statement_timestamp() + interval '35 seconds'
+    AND NOT EXISTS (SELECT 1 FROM occurrence o WHERE o.workflow_id = pending.workflow_id)
+"""
 
 
-def due_notices(store, waiting=None):
-    # Only overflow needs live inventory and grouping. One busy route cannot
-    # fill a second page and hide an entirely different available profile.
-    if waiting is None:
-        formal = preparation = ""
-        task_order = "claim_deadline, workflow_id"
-        prep_order = "expires_at, workflow_id"
-    else:
-        formal = f"""
-            AND (target_session = ANY(:sessions) OR (target_session IS NULL AND
-                 ({ROUTE}) IN (SELECT provider, profile, platform, action FROM routes)))
-            GROUP BY target_session, {ROUTE}
-        """
-        preparation = f"""
-            AND ({ROUTE}) IN (SELECT provider, profile, platform, action FROM routes WHERE prepares)
-            GROUP BY {ROUTE}
-        """
-        task_order = "min(claim_deadline), min(workflow_id)"
-        prep_order = "min(expires_at), min(workflow_id)"
+def has_urgent_work(store):
+    # No inventory expansion or per-session reads on an idle instance.
     with store.connect() as db:
-        rows = db.execute(text(f"""
-            {LOCAL_ROUTES if waiting is not None else ""}
-            SELECT work.*, lease.session_id AS holder
-            FROM (
-                (SELECT 'task' AS kind, target_session, {ROUTE} FROM occurrence
-                 WHERE state = 'pending' AND claim_deadline > statement_timestamp()
-                   AND claim_deadline <= statement_timestamp() + interval '35 seconds'
-                 {formal}
-                 ORDER BY {task_order} LIMIT 128)
-                UNION ALL
-                (SELECT 'preparation', NULL, {ROUTE} FROM media_preparation p
-                 WHERE offered_at IS NULL AND expires_at > statement_timestamp()
-                   AND expires_at <= statement_timestamp() + interval '35 seconds'
-                   AND NOT EXISTS (SELECT 1 FROM occurrence o WHERE o.workflow_id = p.workflow_id)
-                 {preparation}
-                 ORDER BY {prep_order} LIMIT 128)
-            ) work(kind, target_session, provider, profile, platform, action)
-            LEFT JOIN profile_lease lease
-              ON lease.provider = work.provider AND lease.profile_id = work.profile
-             AND lease.expires_at > statement_timestamp()
-        """), waiting or {}).all()
-    if waiting is None and any(sum(row.kind == kind for row in rows) >= 128 for kind in ("task", "preparation")):
-        return None  # One additional bounded read with current waiting sessions.
-    notices = []
-    for row in rows:
-        try:
-            notices.append(TaskNotice(id=uuid4(), kind=row.kind, provider=row.provider, profileId=row.profile,
-                                      platform=row.platform, action=row.action, sessionId=row.target_session,
-                                      holderId=row.holder))
-        except ValidationError:
-            # Ignore malformed legacy routing data just as on Redis.
-            continue
-    return notices
+        return db.scalar(text(f"""
+            SELECT EXISTS (SELECT 1 FROM occurrence pending WHERE {DUE_TASK})
+                OR EXISTS (SELECT 1 FROM media_preparation pending WHERE {DUE_PREPARATION})
+        """))
 
 
-def fresh_candidates(store, missing, sessions, preparers):
-    # A missed report can leave even a zero-slot or windowless waiter
-    # eligible. Consult live sessions in one batch only on a routing miss.
-    routes = [dict(provider=n.provider, profile=n.profileId, platform=n.platform,
-                   action=n.action, kind=n.kind, holder=str(n.holderId) if n.holderId else None) for n in missing]
+ROUTE = "r.provider, r.profile, pending.task->>'platform', pending.task->>'action'"
+MATCH = """
+    r.provider = pending.task->>'provider' AND r.profile = pending.task->>'profileId'
+    AND r.capabilities @> jsonb_build_array(jsonb_build_object(
+        'platform', pending.task->'platform', 'action', pending.task->'action'))
+"""
+
+
+def urgent_candidates(store, sessions, preparers):
+    # A positive index hit may be full while a missed report made another
+    # session eligible. Consult live inventory in one batch. Prefer claimable
+    # work before limiting routes, but keep spare room for expiry hints.
     with store.connect() as db:
-        return db.execute(text("""
-            SELECT DISTINCT ON (r.provider, r.profile, r.platform, r.action, r.kind)
-                s.session_id, r.kind
-            FROM desktop_session s CROSS JOIN jsonb_to_recordset(:routes) AS r(
-                provider text, profile text, platform text, action text, kind text, holder uuid)
-            WHERE s.session_id = ANY(:sessions) AND (r.kind = 'task' OR s.session_id = ANY(:preparers))
-              AND s.report->>'mode' = 'worker' AND (s.report->>'freeSlots')::int > 0
-              AND s.report->'preparedStarts' = 'true'::jsonb
-              AND s.report->'capabilities' @> jsonb_build_array(
-                    jsonb_build_object('platform', r.platform, 'action', r.action))
-              AND s.report->'providers' @> jsonb_build_array(jsonb_build_object(
-                    'available', true, 'provider', r.provider,
-                    'profiles', jsonb_build_array(jsonb_build_object('profileId', r.profile))))
-            ORDER BY r.provider, r.profile, r.platform, r.action, r.kind,
-                     (s.session_id = r.holder) DESC, s.session_id
-            LIMIT 128
-        """).bindparams(bindparam("routes", type_=JSONB)),
-            {"routes": routes, "sessions": sessions, "preparers": preparers}).all()
+        return db.execute(text(f"""
+            WITH available AS MATERIALIZED (
+                SELECT s.session_id, s.report, w.priority
+                FROM unnest(CAST(:sessions AS uuid[])) WITH ORDINALITY w(id, priority)
+                JOIN desktop_session s ON s.session_id = w.id
+                WHERE s.report->>'mode' = 'worker' AND (s.report->>'freeSlots')::int > 0
+                  AND s.report->'preparedStarts' = 'true'::jsonb
+                  AND ({OCCUPIED_SLOTS.format(session="s.session_id")}) < (s.report->>'capacity')::int
+            ), routes AS MATERIALIZED (
+                SELECT s.session_id, s.priority, s.report->'capabilities' AS capabilities,
+                       provider->>'provider' AS provider, profile->>'profileId' AS profile
+                FROM available s
+                CROSS JOIN jsonb_array_elements(s.report->'providers') provider
+                CROSS JOIN jsonb_array_elements(provider->'profiles') profile
+                WHERE provider->'available' = 'true'::jsonb
+            ), tasks AS (
+                SELECT DISTINCT ON ({ROUTE}) r.session_id, pending.claim_deadline,
+                       pending.workflow_id, ({ELIGIBLE_PROFILE.format(session="r.session_id")}) AS claimable
+                FROM occurrence pending JOIN routes r ON {MATCH}
+                WHERE {DUE_TASK}
+                ORDER BY {ROUTE}, claimable DESC, pending.claim_deadline, r.priority
+            ), preparations AS (
+                SELECT DISTINCT ON ({ROUTE}) r.session_id, pending.expires_at, pending.workflow_id
+                FROM media_preparation pending JOIN routes r ON {MATCH}
+                LEFT JOIN profile_lease l ON l.provider = r.provider AND l.profile_id = r.profile
+                                         AND l.expires_at > statement_timestamp()
+                WHERE {DUE_PREPARATION} AND r.session_id = ANY(:preparers)
+                ORDER BY {ROUTE}, pending.expires_at, (l.session_id = r.session_id) DESC, r.priority
+            )
+            (SELECT session_id, 'task' FROM tasks
+             ORDER BY claimable DESC, claim_deadline, workflow_id LIMIT 128)
+            UNION ALL
+            (SELECT session_id, 'preparation' FROM preparations
+             ORDER BY expires_at, workflow_id LIMIT 128)
+        """), {"sessions": sessions, "preparers": preparers}).all()

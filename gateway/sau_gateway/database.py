@@ -569,7 +569,7 @@ class Store:
             """
             query = f"""
                 SELECT workflow_id, task FROM occurrence AS pending
-                WHERE {matching} AND {leases.ELIGIBLE_PROFILE}
+                WHERE {matching} AND {leases.ELIGIBLE_PROFILE.format(session=":session_id")}
                 ORDER BY created_at, workflow_id LIMIT 1 FOR UPDATE SKIP LOCKED
             """
             if self.watch_expiry:
