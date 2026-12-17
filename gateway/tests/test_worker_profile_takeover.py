@@ -300,6 +300,14 @@ else:
     Path('escaped').touch()
 """)
     script.chmod(0o700)
+    # A console entry point may keep a wrapper process waiting on Python.
+    # Killing just that direct child must not let the actual command escape.
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(f"#!{sys.executable}\n" + """
+import subprocess, sys
+sys.exit(subprocess.call([sys.executable, 'sau_cli.py', *sys.argv[1:]]))
+""")
+    wrapper.chmod(0o700)
     launcher = tmp_path / "desktop.py"
     launcher.write_text("""
 import asyncio, httpx, os, ssl, sys
@@ -310,6 +318,8 @@ async def run():
     settings = Settings.from_env(os.environ)
     if not os.environ.get('SAU_CLI_PATH'):
         settings.cli = (sys.executable, '-m', 'sau_cli')
+    elif os.name == 'nt':
+        settings.cli = (sys.executable, 'wrapper.py')
     async def observe(response):
         if response.request.url.path.endswith('/renew'):
             if Path('renewed').exists():
@@ -335,7 +345,7 @@ asyncio.run(run())
         if installed:
             env["SAU_INSTALL_ROOT"] = str(tmp_path)
         if external:
-            env["SAU_CLI_PATH"] = str(script)
+            env["SAU_CLI_PATH"] = str(wrapper if installed else script)
         try:
             await asyncio.to_thread(subprocess.run, [sys.executable, str(launcher), str(tls[0])],
                                     check=True, env=env, cwd=tmp_path, timeout=10)

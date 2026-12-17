@@ -143,6 +143,9 @@ def remaining(marker, leased=True):
 def run_external(marker):
     # Own the process handle until exit, including after the Worker crashes.
     # Inherit the original pipes so streaming and late receipts stay intact.
+    if os.name == "nt":
+        from .windows_job import contain_watchdog
+        contain_watchdog()
     if remaining(marker) <= 0:
         sys.exit(125)
     with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=os.name == "posix") as child:

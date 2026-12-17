@@ -40,8 +40,8 @@ class LeasedClaim(dict):
 
     def __init__(self, record, sent):
         super().__init__(record)
-        # Both timestamps come from the same DB clock. Starting before the
-        # request conservatively charges even long polling and reply latency.
+        # All expiries use the same DB clock as claimedAt. Anchor their
+        # differences to the request origin plus any verified pre-check wait.
         self.sent = sent
         self.claimed_at = expiry(record.get("claimedAt"))
         expires = expiry(record.get("leaseExpiresAt"))
