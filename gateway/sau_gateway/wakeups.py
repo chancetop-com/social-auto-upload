@@ -1,27 +1,74 @@
 """Loss-tolerant wake-ups for one Gateway process. PostgreSQL arbitrates claims."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import logging
 import math
 import os
+import random
+import time
 
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
 from .routing import Registry
 
 
+log = logging.getLogger(__name__)
+
+
 class Wakeups:
     def __init__(self):
         self.targeted = os.environ.get("GATEWAY_TARGETED_WAKEUPS", "0") == "1"
+        self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "1") != "0"
         url = os.environ.get("GATEWAY_REDIS_URL")
         self.channel = os.environ.get("GATEWAY_REDIS_CHANNEL")
         if url and not self.channel:
             raise ValueError("Set GATEWAY_REDIS_CHANNEL to an environment-specific service channel")
-        self.redis = Redis.from_url(url, socket_connect_timeout=1) if url else None
+        # Redis-py can reconnect inside its failure callback even with zero retries.
+        # Surface the disconnect so this listener alone controls retry timing.
+        self.redis = Redis.from_url(
+            url, socket_connect_timeout=1, retry=Retry(NoBackoff(), 0, supported_errors=())
+        ) if url else None
         self.recheck = float(os.environ.get("GATEWAY_RECHECK_SECONDS", 5))
         if not math.isfinite(self.recheck) or not 0 < self.recheck <= 30:
             raise ValueError("GATEWAY_RECHECK_SECONDS must be positive and at most 30")
         self.registry = Registry()
+        # Assume degraded until Redis confirms the subscription. With no URL
+        # local delivery is intentional and there is nothing to reconnect.
+        self.degraded_since = time.monotonic() if self.redis else None
+
+    def _schedule(self, waiter, delay):
+        # A tick due during a DB call already guarantees another check.
+        if waiter.tick.done():
+            return
+        if waiter.recheck:
+            waiter.recheck.cancel()
+        waiter.recheck = asyncio.get_running_loop().call_later(delay, waiter.tick.set_result, None)
+
+    def _disconnected(self):
+        if self.degraded_since is not None:
+            return
+        self.degraded_since = time.monotonic()
+        for waiter in self.registry.waiters:
+            self._schedule(waiter, random.uniform(0, self.recheck))
+
+    def _subscribed(self):
+        # Replace any degraded timers, including on transparent resubscription.
+        # Spread catch-up across at most 100 batches within the next second.
+        count = len(self.registry.waiters)
+        if self.degraded_since is not None:
+            elapsed = time.monotonic() - self.degraded_since
+            self.degraded_since = None
+            log.info("Redis subscribed after %.3f s with %d pending polls", elapsed, count,
+                     extra={"degraded_seconds": elapsed, "catch_up_waiters": count})
+        if not count:
+            return
+        batch_size = math.ceil(count / 100)
+        spacing = min(.05, min(1, self.recheck) * batch_size / count)
+        for i, waiter in enumerate(self.registry.waiters):
+            self._schedule(waiter, (i // batch_size) * spacing)
 
     async def wait(self, waiter, deadline, disconnect, stop):
         """Return whether there is time to recheck within the original request."""
@@ -29,13 +76,24 @@ class Wakeups:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
+        if waiter.recheck is None:
+            if self.degraded_since is not None:
+                self._schedule(waiter, random.uniform(0, self.recheck))
+            elif self.healthy_rechecks:
+                self._schedule(waiter, self.recheck)
         notice = asyncio.create_task(waiter.signal.wait())
         try:
-            await asyncio.wait((notice, disconnect, stop), timeout=min(remaining, self.recheck),
+            await asyncio.wait((notice, waiter.tick, disconnect, stop), timeout=remaining,
                                return_when=asyncio.FIRST_COMPLETED)
         finally:
             notice.cancel()
             await asyncio.gather(notice, return_exceptions=True)
+        # Timed checks must not count as notification hits.
+        if waiter.tick.done():
+            waiter.tick = loop.create_future()
+            waiter.recheck = None
+            if self.degraded_since is not None or self.healthy_rechecks:
+                self._schedule(waiter, self.recheck)
         return loop.time() < deadline
 
     async def publish(self, notice=None):
@@ -51,17 +109,23 @@ class Wakeups:
                 pass
 
     async def listen(self):
+        cap = 1
         while True:
             try:
                 async with self.redis.pubsub() as subscription:
                     await subscription.subscribe(self.channel)
                     async for notice in subscription.listen():
                         if notice["type"] == "subscribe":
-                            self.registry.notify()
+                            cap = 1
+                            self._subscribed()
                         elif notice["type"] == "message":
                             self.registry.receive(notice["data"])
             except (RedisError, OSError):
-                await asyncio.sleep(1)
+                pass
+            self._disconnected()
+            # Also back off on end of stream without an explicit error.
+            await asyncio.sleep(random.uniform(0, cap))
+            cap = min(30, cap * 2)
 
     @asynccontextmanager
     async def lifespan(self, app):
@@ -69,6 +133,9 @@ class Wakeups:
         try:
             yield
         finally:
+            for waiter in self.registry.waiters:
+                if waiter.recheck:
+                    waiter.recheck.cancel()
             if listener:
                 listener.cancel()
                 with suppress(asyncio.CancelledError):
