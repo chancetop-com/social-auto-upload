@@ -106,6 +106,8 @@ ceiling. A healthy provider with zero profiles follows the normal sync interval.
 For temporary claim failures the worker draws a uniform delay from zero to the current
 ceiling (2, 4, 8, 16, 32, then 60 seconds by default). Retries continue at the capped
 ceiling until a valid claim response, including an empty one, resets this sequence.
+A malformed lease stays on the claim retry schedule. A recovery report must
+receive its matching session ID or sequence, with all supplied echoes matching.
 On HTTP 429 or 503 a valid `Retry-After` in seconds or HTTP date sets a minimum wait
 even beyond the local ceiling. The worker adds 0.1–1 second of jitter to the longer wait.
 
@@ -118,6 +120,18 @@ The worker keeps one claim open while it has capacity. An empty response starts
 the next claim immediately. During stop or upgrade, the worker withdraws capacity
 and waits for the outstanding response, which may carry a committed task.
 The HTTP timeout remains 40 seconds.
+
+The Worker measures lease time from the start of the claim request using the
+difference between the Gateway’s `claimedAt` and the latest confirmed expiry.
+The Gateway credits time spent waiting before the successful check. The
+transaction and response still consume lease time. With an older Gateway,
+the Worker can derive a conservative wait from its previous acknowledged
+report and the server's `lastContactAt`. If both timing hints are missing,
+the whole request counts against the lease. A backward wall clock adjustment
+cannot extend a grant. A forward jump can end it early.
+A leased CLI also enforces this deadline independently if the Worker exits,
+including when launched via `SAU_CLI_PATH` or outside an installation. An
+interrupted publish remains subject to the original receipt and reconciliation rules.
 
 Each provider refreshes independently. A claim failure backs off the next claim while
 heartbeats and provider timers continue. On reconnect the worker rechecks previously
