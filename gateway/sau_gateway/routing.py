@@ -83,6 +83,8 @@ class Waiter:
     pending: set[UUID] = field(default_factory=set)
     check: int = 0
     signal: asyncio.Event = field(default_factory=asyncio.Event)
+    tick: asyncio.Future = field(default_factory=asyncio.Future)
+    recheck: asyncio.TimerHandle | None = None
 
     def consume(self):
         # Always consume before the DB call. New work may arrive during the query.
@@ -150,6 +152,8 @@ class Registry:
         try:
             yield waiter
         finally:
+            if waiter.recheck:
+                waiter.recheck.cancel()
             self.waiters.remove(waiter)
             self.sessions.remove(session_id, waiter)
             for key in waiter.scope.profiles:
