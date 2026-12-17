@@ -95,14 +95,24 @@ Use `restart` to change a running supervisor.
 | `WORKER_CLAIM_WAIT_SECONDS` | 25–30 | Each normal claim picks a random whole-second wait in this range. Set 1–30 to use a fixed wait. Self-checks always use 5 seconds. |
 | `WORKER_HEARTBEAT_INTERVAL_SECONDS` | 30 | Send a full session report using cached profiles when nothing changes (1–59). Keep below the Gateway online window (default 90 seconds). |
 | `WORKER_PROFILE_SYNC_INTERVAL_SECONDS` | 60 | Refresh each healthy provider's window list. New or removed profiles may take one interval to appear. |
-| `WORKER_RETRY_INITIAL_SECONDS` | 2 | Initial retry delay after a failed poll or probe. |
-| `WORKER_RETRY_MAX_SECONDS` | 60 | Maximum delay for Gateway reporting and claiming. |
+| `WORKER_RETRY_INITIAL_SECONDS` | 2 | Initial retry ceiling after a failed poll or probe. |
+| `WORKER_RETRY_MAX_SECONDS` | 60 | Maximum local retry ceiling for Gateway reporting and claiming. |
 | `WORKER_PROVIDER_RETRY_MAX_SECONDS` | 30 | Maximum delay for each unavailable browser provider and the paired CLI version check. |
 
-Both retry limits must be at least the initial delay. Consecutive failures double the delay
-up to the limit. Each retry waits a random 80–100% of that delay. Success resets only the
-corresponding retry sequence. A healthy provider with zero profiles follows the normal
-sync interval.
+Both retry limits must be at least the initial ceiling. Consecutive failures double the
+ceiling up to the limit. Browser probes and CLI pairing wait a random 80–100% of their
+ceiling. A healthy provider with zero profiles follows the normal sync interval.
+
+For temporary claim failures the worker draws a uniform delay from zero to the current
+ceiling (2, 4, 8, 16, 32, then 60 seconds by default). Retries continue at the capped
+ceiling until a valid claim response, including an empty one, resets this sequence.
+On HTTP 429 or 503 a valid `Retry-After` in seconds or HTTP date sets a minimum wait
+even beyond the local ceiling. The worker adds 0.1–1 second of jitter to the longer wait.
+
+After a claim returns HTTP 401 the worker tries to authenticate once. Another 401, or
+HTTP 400, 403 or 422, pauses identical claims and writes the status to `state/worker.log`.
+Check the Gateway URL, credentials and claim settings. Restart after correcting the
+installed configuration. Pending commands can still renew leases and return receipts.
 
 The worker keeps one claim open while it has capacity. An empty response starts
 the next claim immediately. During stop or upgrade, the worker withdraws capacity
