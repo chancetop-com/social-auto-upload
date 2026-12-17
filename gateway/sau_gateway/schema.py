@@ -162,6 +162,11 @@ class Occurrence(Base):
             postgresql_where=text("state IN ('claimed', 'started')"),
         ),
         Index(
+            "occurrence_live_session",
+            "session_id",
+            postgresql_where=text("command_ended_at IS NULL"),
+        ),
+        Index(
             "occurrence_live_grant",
             "lease_grant_id",
             text("(task ->> 'platform')"),
