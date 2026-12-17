@@ -38,6 +38,7 @@ class Grant:
     def __init__(self, expires):
         self.process = None
         self.child_deadline = None
+        self.finished = False
         self.timer = None
         self.confirm(expires)
 
@@ -46,9 +47,9 @@ class Grant:
             self.timer.cancel()
         self.expires = expires
         self.timer = asyncio.get_running_loop().call_later(expires - time.time(), self.revoke)
-        if self.child_deadline is not None:
+        if (deadline := self.child_deadline) is not None:
             try:
-                write(self.child_deadline, expires)
+                write(deadline, expires)
             except OSError:
                 self.revoke()  # No safe way to propagate ownership to this CLI.
 
@@ -77,7 +78,7 @@ async def heartbeat(worker, body, interval, grant):
     retry = GatewayRetry(worker.settings.polling)
     delay = interval
     retrying = False
-    while True:
+    while not grant.finished:
         await asyncio.sleep(delay)
         if grant.remaining <= (GATEWAY_TIMEOUT if retrying else 0):
             return
@@ -92,7 +93,7 @@ async def heartbeat(worker, body, interval, grant):
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
                 grant.revoke()
                 return
-            if grant.remaining <= GATEWAY_TIMEOUT:
+            if grant.finished or grant.remaining <= GATEWAY_TIMEOUT:
                 return  # Even an immediate retry after authentication cannot fit.
             delay = await retry.failed(exc, auth=worker.settings.auth, client=worker.client)
             if delay is None:
@@ -150,6 +151,9 @@ async def command_lease(worker, record):
             cancelled = True
             raise
         finally:
+            # wait_for can deliver a just-completed reply concurrently with
+            # cancellation. Never begin another interval once the CLI returned.
+            grant.finished = True
             renewal.cancel()
             with suppress(asyncio.CancelledError):
                 await renewal

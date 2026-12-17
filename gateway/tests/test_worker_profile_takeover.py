@@ -1,6 +1,6 @@
 """Two local worker sessions, real PostgreSQL and HTTP, controlled browser commands."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,9 +18,10 @@ import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
+from dispatch_fixture import dispatch
 from gateway_fixture import MACHINES, credentials, live_gateway, loopback_tls
 from test_profile_leases import enqueue_video
-from test_publish_api import postiz
+from test_publish_api import postiz, video
 
 
 @contextmanager
@@ -334,3 +335,61 @@ asyncio.run(run())
                     assert restarted.free_slots == slots
         finally:
             (tmp_path / "finish").touch()
+
+
+@pytest.fixture
+def rapid_renewal(monkeypatch):
+    monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "1")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "90")
+
+
+@pytest.mark.asyncio
+async def test_signed_renewal_retry_and_receipt_during_session_recovery(postiz, rapid_renewal, dispatch):
+    task = video("renew-under-recovery")
+    postiz[1]["task"] = task
+    dispatch.api.internal.post("/internal/occurrences", json=task).raise_for_status()
+    worker = dispatch.worker("operator-approved", WORKER_HEARTBEAT_INTERVAL_SECONDS="1",
+                             WORKER_RETRY_INITIAL_SECONDS="1")
+    started, recovering, renewed, finished = (asyncio.Event() for _ in range(4))
+    reports, renewals, results = [], [], []
+
+    async def interrupt(response):
+        await response.aread()
+        path = response.request.url.path
+        if path == "/publish-task/start":
+            response.raise_for_status()
+            started.set()
+            await renewed.wait()  # Hold the original start response until a retry succeeds.
+        if path == "/session/report" and started.is_set():
+            reports.append(response.json()["sessionId"])
+            if len(reports) == 1:
+                response.status_code = 503
+            else:
+                recovering.set()
+                await finished.wait()  # Neither renewal nor the final receipt may need this ACK.
+        if path == "/publish-task/profile-lease/renew":
+            response.raise_for_status()
+            await recovering.wait()
+            if not renewals:
+                response.status_code = 503
+            else:
+                renewed.set()
+            renewals.append(response.status_code)
+        if path == "/publish-task/result":
+            response.raise_for_status()
+            results.append(response.json())
+            finished.set()
+
+    dispatch.client.event_hooks["response"].append(interrupt)
+    poll = asyncio.create_task(worker.poll())
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=12)
+    finally:
+        poll.cancel()
+        with suppress(asyncio.CancelledError):
+            await poll
+    assert reports[:2] == [worker.session_id, worker.session_id]
+    assert renewals[:2] == [503, 200]
+    result, = results
+    assert result["state"] == "succeeded" and result["sessionId"] == worker.session_id
+    assert len(dispatch.uploads()) == len(postiz[0]) == 1

@@ -251,3 +251,16 @@ async def test_invalid_renewal_interval_does_not_launch_a_cli_or_spin(monkeypatc
     desk = LeaseDesktop(interval=interval, duration=1)
     await desk.run(monkeypatch)
     assert desk.calls == desk.renewals == []
+
+
+@pytest.mark.asyncio
+async def test_renewal_reply_racing_cli_exit_cannot_hold_up_receipt(monkeypatch):
+    async def renewal():
+        await asyncio.sleep(10)
+        return httpx.Response(200, json={"expiresAt": expiry(100)})
+
+    desk = LeaseDesktop(renewal, duration=20)
+    await desk.run(monkeypatch)
+    assert desk.renewals == [10]
+    assert desk.completions == [20]
+    assert [t for t, _ in desk.receipts] == [20]
