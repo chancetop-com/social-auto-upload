@@ -44,7 +44,10 @@ class LeasedClaim(dict):
         # request conservatively charges even long polling and reply latency.
         self.sent = sent
         self.claimed_at = expiry(record.get("claimedAt"))
-        self.deadline = self.until(expiry(record.get("leaseExpiresAt")))
+        expires = expiry(record.get("leaseExpiresAt"))
+        if expires <= self.claimed_at:
+            raise httpx.RemoteProtocolError("Gateway returned an invalid Profile lease lifetime")
+        self.deadline = self.until(expires)
 
     def until(self, server_expiry):
         return self.sent.after(server_expiry - self.claimed_at)

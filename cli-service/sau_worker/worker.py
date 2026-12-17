@@ -175,6 +175,10 @@ class Worker:
         return (provider, profile, platform) if provider and profile and platform else None
 
     async def post(self, path, body):
+        result, _ = await self._post_response(path, body)
+        return result
+
+    async def _post_response(self, path, body):
         response = await self.client.post(self.settings.gateway + path, json=body,
                                           auth=self.settings.auth, follow_redirects=False, timeout=GATEWAY_TIMEOUT)
         response.raise_for_status()
@@ -184,7 +188,7 @@ class Worker:
             raise httpx.RemoteProtocolError("Gateway returned invalid JSON", request=response.request) from exc
         if not isinstance(body, dict):
             raise httpx.RemoteProtocolError("Gateway returned an invalid object", request=response.request)
-        return body
+        return body, response.headers
 
     def command(self, args, provider=None, timeout=120, on_processing=None):
         env = {
@@ -361,8 +365,9 @@ class Worker:
         if wait_seconds is None:
             wait_seconds = self.settings.polling.next_claim_wait()
         sent = Deadline.now()
-        response = await self.post("/publish-task/claim", {"sessionId": self.session_id, "waitSeconds": wait_seconds,
-                                                          "acceptPreparation": not self.self_check})
+        response, headers = await self._post_response("/publish-task/claim", {
+            "sessionId": self.session_id, "waitSeconds": wait_seconds, "acceptPreparation": not self.self_check,
+        })
         if "task" in response and response["task"] is None:
             return None
         record = response.get("task")
@@ -371,6 +376,13 @@ class Worker:
         if (not isinstance(task, dict) or task.get("workflowId") != record.get("workflowId")
                 or not all(isinstance(task.get(key), str) and task[key] for key in required)):
             raise httpx.RemoteProtocolError("Gateway returned an invalid claim")
+        # Older Gateways may omit this hint. Never credit more than the
+        # requested wait or the locally measured request duration.
+        elapsed = headers.get("X-SAU-Claim-Wait-Ms", "")
+        if re.fullmatch(r"[0-9]{1,5}", elapsed):
+            seconds = int(elapsed) / 1000
+            if seconds <= min(wait_seconds, time.monotonic() - sent.monotonic):
+                sent = sent.after(seconds)
         return validate_lease(record, sent)
 
     async def target(self, task):

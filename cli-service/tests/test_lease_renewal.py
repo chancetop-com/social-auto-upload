@@ -297,3 +297,23 @@ async def test_only_database_time_and_elapsed_requests_define_grant_lifetime(mon
     assert desk.completions == []
     if delivery != "late-claim":
         assert [t for t, _ in desk.receipts] == [24]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_ms", ["4000", "99999", "-4000", "invalid"])
+async def test_poll_wait_hint_cannot_hide_a_reply_delayed_past_expiry(monkeypatch, wait_ms):
+    desk = LeaseDesktop(interval=1, validity=3)
+    normal = desk.respond
+
+    async def gateway(request):
+        if request.url.path == "/publish-task/claim" and not desk.assigned:
+            await asyncio.sleep(4)
+            reply = await normal(request)
+            reply.headers["X-SAU-Claim-Wait-Ms"] = wait_ms
+            await asyncio.sleep(4)
+            return reply
+        return await normal(request)
+
+    desk.respond = gateway
+    await desk.run(monkeypatch)
+    assert desk.calls == desk.renewals == []

@@ -1,4 +1,5 @@
 """Signed desktop claims through loopback HTTPS and a disposable Gateway schema."""
+import asyncio
 import json
 import ssl
 import sys
@@ -6,6 +7,8 @@ import sys
 import httpx
 import pytest
 
+from dispatch_fixture import dispatch
+from test_targeted_dispatch import waiting
 from gateway_fixture import credentials, tls_ingress
 from sau_worker import __version__
 from sau_worker.worker import Settings, Worker
@@ -48,3 +51,23 @@ async def test_signed_long_poll_keeps_task_empty_and_self_check_contracts(gatewa
     assert claims[2][1] == {"task": claimed}
     assert claims[3][0] == {"sessionId": checker.session_id, "waitSeconds": 5, "acceptPreparation": False}
     assert claims[3][1]["task"]["workflowId"] == checked["workflowId"]
+
+
+@pytest.fixture
+def short_lease(monkeypatch):
+    monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "1")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "3")
+    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "1")
+
+
+@pytest.mark.asyncio
+async def test_poll_waiting_longer_than_validity_can_still_execute_a_fresh_grant(short_lease, dispatch):
+    worker = dispatch.worker("window")
+    await worker.report()
+    async with waiting(dispatch, worker.claim(25)) as (poll,):
+        await asyncio.sleep(4)
+        task = {"workflowId": "fresh", "platform": "tiktok", "action": "check",
+                "requiredCapability": "tiktok.check", "provider": "local-chrome", "profileId": "window"}
+        dispatch.api.internal.post("/internal/occurrences", json=task).raise_for_status()
+        claimed = await asyncio.wait_for(poll, timeout=3)
+        assert (await worker.finish(claimed))["state"] == "succeeded"

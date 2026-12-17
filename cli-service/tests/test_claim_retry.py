@@ -223,7 +223,10 @@ async def test_corrected_credentials_can_exchange_again_without_resetting_backof
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", [{"renewAfterSeconds": 0}, {"leaseExpiresAt": "bad"}, {"leaseGrantId": ""}])
+@pytest.mark.parametrize("invalid", [
+    {"renewAfterSeconds": 0}, {"leaseExpiresAt": "bad"}, {"leaseGrantId": ""},
+    {"claimedAt": "2030-01-01T00:00:00Z"}, {"claimedAt": "2030-01-01T00:00:01Z"},
+])
 async def test_bad_grant_does_not_reset_claim_backoff_or_start_a_command(monkeypatch, invalid):
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
     task = {"workflowId": "item", "provider": "bitbrowser", "profileId": "one",

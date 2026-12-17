@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from .authentication import SignedRoute, session_signed_route, signing_key
 
@@ -118,7 +118,7 @@ def create_apps(stopping: asyncio.Event):
         return store.get(workflow_id)
 
     @desktop.post("/publish-task/claim")
-    async def claim(body: Claim, request: Request):
+    async def claim(body: Claim, request: Request, response: Response):
         if stopping.is_set():
             raise HTTPException(503, "Gateway is draining")
         scope = Scope.from_report(await asyncio.to_thread(
@@ -126,7 +126,8 @@ def create_apps(stopping: asyncio.Event):
         if stopping.is_set():
             raise HTTPException(503, "Gateway is draining")
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + body.waitSeconds
+        entered = loop.time()
+        deadline = entered + body.waitSeconds
         # FastAPI has consumed the claim body. The next ASGI message signals disconnect.
         disconnect = asyncio.create_task(request.receive())
         try:
@@ -134,8 +135,13 @@ def create_apps(stopping: asyncio.Event):
                 while not stopping.is_set() and not disconnect.done():
                     notified = waiter.consume()
                     generation = wakeups.registry.work_generation
+                    before_check = loop.time()
                     decision = await asyncio.to_thread(store.claim, body.sessionId)
                     task = decision.task
+                    if task:
+                        # Credit only elapsed time before the winning check. The
+                        # transaction and response delay still consume the lease.
+                        response.headers["X-SAU-Claim-Wait-Ms"] = str(int((before_check - entered) * 1000))
                     if decision.expiry is not None:
                         wakeups.expiries.arm(decision.expiry)
                     if decision.scope is not None:
