@@ -2,11 +2,11 @@
 import sys
 
 
-def stub_commands(directory):
+def stub_commands(directory, *, defer_app=False):
     directory.mkdir(exist_ok=True)
     for name in ("launchctl", "open"):
         exe = directory / name
-        exe.write_text(f"#!{sys.executable}\n" + NATIVE)
+        exe.write_text(f"#!{sys.executable}\ndefer_app = {defer_app!r}\n" + NATIVE)
         exe.chmod(0o755)
     return str(directory) + ":/usr/bin:/bin:/usr/sbin"
 
@@ -46,6 +46,11 @@ if spec['Label'].endswith('.app'):
     root = Path(info['SAUInstallRoot'])
     cwd = root
     env = {'HOME': str(home), 'PATH': os.environ['PATH'], **spec['EnvironmentVariables']}
+    if defer_app:
+        # Let the test own and reap the native host process group across switches.
+        (home/'launch.tmp').write_text(env['SAU_VOLUME_LOGIN_GENERATION'])
+        (home/'launch.tmp').replace(home/'launch')
+        sys.exit()
     command = [root/'release-host.sh']
     output = root/'state/launcher.log'
 else:
