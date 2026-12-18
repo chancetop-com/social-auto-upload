@@ -86,6 +86,9 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/session/heartbeat")
     async def heartbeat(body: Heartbeat, request: Request):
+        # A peer unable to publish a replacement fences the Redis generation
+        # through the same demand-driven SQL summary. Observe it before renewal.
+        await hints.read()
         try:
             reply = await asyncio.to_thread(store.heartbeat, body, request.state.client_id)
         except WrongDevice:

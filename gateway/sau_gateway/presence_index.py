@@ -5,11 +5,9 @@ from threading import Lock
 from time import monotonic
 
 from fastapi import HTTPException
-from redis.exceptions import RedisError
-from sqlalchemy.exc import SQLAlchemyError
-
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 
 # Only cardinalities are checked on the request path. A missing index must
@@ -45,7 +43,7 @@ return {result, 0}
 """
 
 _CHECK = _FENCE + """
-if not valid() then return false end
+if not valid() or redis.call('HGET', KEYS[4], 'server') ~= ARGV[1] then return false end
 return redis.call('HGET', KEYS[4], 'start')
 """
 
@@ -55,7 +53,7 @@ if epoch and tonumber(epoch) >= tonumber(ARGV[1]) then return end
 redis.call('UNLINK', unpack(KEYS))
 local now = redis.call('TIME')
 local start = ARGV[2] == '1' and '0' or now[1] .. string.format('%06d', now[2])
-redis.call('HSET', KEYS[4], 'epoch', ARGV[1], 'start', start,
+redis.call('HSET', KEYS[4], 'epoch', ARGV[1], 'start', start, 'server', ARGV[3],
            'sessions', 0, 'installations', 0, 'confirmed', 0)
 """
 
@@ -83,11 +81,19 @@ class Index:
         self._check = redis.register_script(_CHECK)
         self._complete = redis.register_script(_COMPLETE)
 
+    @property
+    def recovering(self):
+        return bool(self._delay or self._rebuilding or self.epoch < self._floor)
+
+    @property
+    def needs_check(self):
+        return bool(self._delay or self.epoch < self._floor)
+
     @contextmanager
     def admission(self, device):
         # An outage drives Workers back to full reports. Leave connections
         # available for leases and receipts, coalescing concurrent retries.
-        if not self._delay and not self._rebuilding:
+        if not self.recovering:
             yield
             return
         with self._reports:
@@ -132,7 +138,7 @@ class Index:
         command = self.redis.register_script(_BEGIN + body + _END)
 
         def execute(*, keys, args):
-            if self._delay or self.epoch < self._floor:
+            if self.needs_check:
                 self.ensure(report=report)
             try:
                 result, probe = command(keys=[*keys, self.keys[-1]], args=[*args, self.window(), self.epoch])
@@ -154,8 +160,14 @@ class Index:
                 raise
         return guarded
 
+    def _server(self):
+        # A persistent Redis restart may restore apparently complete but old
+        # sorted sets. Check the server identity and eviction watermark only
+        # on audits, never on every heartbeat or new long poll.
+        return self.redis.info("server")["run_id"] + ":" + str(self.redis.info("stats")["evicted_keys"])
+
     def inspected(self):
-        return self._check(keys=self.keys, args=[self.epoch])
+        return self._check(keys=self.keys, args=[self._server(), self.epoch])
 
     def ensure(self, *, report=False):
         # The SQL compare-and-set elects one generation even when several
@@ -178,13 +190,21 @@ class Index:
                 if self.epoch == 1:
                     with self.store.connect() as db:
                         fresh = not db.scalar(text("SELECT EXISTS (SELECT 1 FROM desktop_installation)"))
-                self._start(keys=self.keys, args=[self.epoch, int(fresh)])
+                self._start(keys=self.keys, args=[self.epoch, int(fresh), self._server()])
                 start = self.inspected()
                 if start is None:
                     raise ResponseError("PRESENCE recovery superseded")
             self._delay = self._retry = 0
             self._rebuilding = bool(int(start))
             return int(start)
+
+    def invalidate(self, epoch):
+        with self._lock:
+            if epoch != self.epoch:
+                return
+            self.epoch = self._advance()
+            self._start(keys=self.keys, args=[self.epoch, 0, self._server()])
+            self._rebuilding = True
 
     def complete(self, epoch):
         if self._complete(keys=self.keys, args=[epoch]):

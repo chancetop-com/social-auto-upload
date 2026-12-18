@@ -478,6 +478,7 @@ class Summary:
     session_id: UUID | None
     deadline: datetime | None
     now: datetime
+    has_releases: bool
 
 
 class Rollout:
@@ -514,7 +515,10 @@ class Rollout:
             row = db.execute(text("""
                 SELECT q.sequence, q.pending, q.presence_epoch, coalesce(b.release_id, r.release_id) AS release_id,
                        b.batch_id, b.machine_id, m.worker_session AS session_id, b.deadline,
-                       clock_timestamp() AS now
+                       clock_timestamp() AS now,
+                       CASE WHEN q.pending THEN EXISTS (
+                           SELECT 1 FROM desktop_release WHERE pause_reason IS NULL
+                       ) ELSE false END AS has_releases
                 FROM desktop_release_schedule q
                 LEFT JOIN desktop_release r ON NOT r.superseded AND r.pause_reason IS NULL
                 LEFT JOIN desktop_release_batch b ON b.phase IN ('assigned','draining','staging','switched')
@@ -550,7 +554,8 @@ class Rollout:
                             if expire(db, state.batch_id):
                                 request_schedule(db)
                     elif state.pending:
-                        self._dispatch(state)
+                        if self._dispatch(state) is False:
+                            break
                     else:
                         break
                     state = self.summary()
@@ -570,7 +575,8 @@ class Rollout:
                 logging.exception("Release notification failed after commit")
 
     def _dispatch(self, state):
-        if state.batch_id:
+        index = self.store.presence
+        if state.batch_id or (not state.has_releases and (index.redis is None or not index.index.recovering)):
             with self.store.connect() as db:
                 db.execute(update(DesktopReleaseSchedule).where(
                     DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending,
@@ -578,10 +584,10 @@ class Rollout:
             return
         presence = self.store.presence.snapshot() if self.store.presence.redis is not None else None
         if presence is not None and not presence.trusted:
-            return
+            return False
         with self.store.connect() as db:
             if not published(db, presence):
-                return
+                return False
             candidate = candidate_for(db, presence)
         with self.store.connect() as db:
             current_lock(db)

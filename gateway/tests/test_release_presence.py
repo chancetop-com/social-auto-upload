@@ -164,3 +164,113 @@ async def test_failed_handoff_blocks_old_heartbeat_and_release_across_instances(
         new = peer.public.post("/session/report", auth=auth, json=dict(replacement, reportSequence=2))
         assert new.raise_for_status().json()["heartbeatEnabled"] is True
         assert status(api, release)["batches"] == []
+
+@pytest.mark.asyncio
+async def test_partitioned_handoff_immediately_fences_claims_and_next_shared_refresh(dispatch, monkeypatch):
+    from uuid import uuid4
+
+    import redis
+    from gateway_fixture import live_gateway
+
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    auth = worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    with live_gateway(tls=dispatch.tls) as peer:
+        peer.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).raise_for_status()
+
+        def disconnected(*args, **kwargs):
+            raise redis.ConnectionError("only the reporting gateway was disconnected")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(redis.Redis, "execute_command", disconnected)
+            result = api.public.post("/session/report", auth=auth, json=dict(
+                report(worker), sessionId=str(uuid4()), providers=[])).raise_for_status().json()
+            assert not result["heartbeatEnabled"]
+        claim = {"sessionId": worker.session_id, "waitSeconds": 0}
+        assert peer.public.post("/publish-task/claim", auth=auth, json=claim).status_code == 409
+        assert peer.internal.get("/internal/browser-windows").json()["windows"] == []
+        monkeypatch.setattr("sau_gateway.release_hints.monotonic", lambda: 1e12)
+        assert peer.public.post("/session/heartbeat", auth=auth, json=pulse(worker, 2)).status_code == 409
+        assert not register(peer, manifest())["batches"]
+
+@pytest.mark.asyncio
+async def test_missing_two_heartbeat_bindings_holds_release_admission(dispatch):
+    import os
+
+    import redis
+
+    api = dispatch.api
+    nodes = [dispatch.worker("operator-approved") for _ in range(2)]
+    with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as cache:
+        for node in nodes:
+            api.public.post("/session/report", auth=node.settings.auth, json=report(node)).raise_for_status()
+        for node in nodes:
+            key, = cache.scan_iter(match="*:" + node.session_id)
+            assert cache.delete(key)
+        release = register(api, manifest())
+        assert not release["batches"] and release["presenceStatus"] == "rebuilding"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["evicted_keys", "run_id"])
+async def test_redis_eviction_or_restored_backup_invalidates_fresh_members(dispatch, monkeypatch, field):
+    import redis
+
+    worker = dispatch.worker("operator-approved")
+    api, auth = dispatch.api, worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    info = redis.Redis.info
+
+    def changed(server, *args, **kwargs):
+        result = info(server, *args, **kwargs)
+        if field in result:
+            result[field] = "restarted" if field == "run_id" else result[field] + 1
+        return result
+
+    monkeypatch.setattr(redis.Redis, "info", changed)
+    release = register(api, manifest())
+    assert not release["batches"] and release["presenceStatus"] == "rebuilding"
+    assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 409
+
+@pytest.mark.asyncio
+async def test_stale_installation_scores_cannot_hide_an_unready_device(dispatch):
+    import os
+
+    import redis
+
+    api = dispatch.api
+    node = dispatch.worker("operator-approved")
+    machine = node.installation["machineId"]
+    api.public.post("/session/report", auth=node.settings.auth, json=report(node)).raise_for_status()
+    release = register(api, manifest())
+    trial = {**release, **release["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        assert progress(api, machine, trial, phase)["active"]
+    sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
+    assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
+    assert status(api, release)["onlineReady"]
+    other = dispatch.worker("operator-approved")
+    api.public.post("/session/report", auth=other.settings.auth, json=report(other)).raise_for_status()
+    with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as cache:
+        index = next(key for key in cache.scan_iter(match="*:installations")
+                     if cache.zscore(key, machine) is not None)
+        cache.zadd(index, {other.installation["machineId"]: 1})
+        partial = status(api, release)
+        assert partial["presenceStatus"] == "rebuilding" and not partial["onlineReady"]
+        assert api.public.post("/session/heartbeat", auth=other.settings.auth, json=pulse(other)).status_code == 409
+
+@pytest.mark.asyncio
+async def test_no_release_registration_does_not_depend_on_fleet_scan(dispatch, monkeypatch):
+    import redis
+
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    auth = worker.settings.auth
+
+    def scan_unavailable(*args, **kwargs):
+        raise redis.TimeoutError("fleet scans are temporarily unavailable")
+
+    monkeypatch.setattr(redis.Redis, "zscan", scan_unavailable)
+    result = api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status().json()
+    assert result["heartbeatEnabled"]
+    assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 200
