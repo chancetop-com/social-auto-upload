@@ -72,10 +72,10 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert len(Base.metadata.tables) == 9
+            assert len(Base.metadata.tables) == 10
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0004_live_session_commands"
+            assert version == "0005_release_schedule"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -173,7 +173,7 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0004_live_session_commands"
+            assert version == "0005_release_schedule"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -218,7 +218,7 @@ def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
     with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
         command.downgrade(cfg, "base")
     with psycopg.connect(gateway_env) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_live_session_commands"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
         assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
     _assert_schema_parity(gateway_env)
 
@@ -281,7 +281,7 @@ def test_downgrade_restores_the_schema_an_older_image_expects():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_live_session_commands"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
             assert conn.execute(
                 "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
             ).fetchone() == ("e" * 40,)
@@ -313,7 +313,7 @@ def test_migrate_from_0002_backfills_reported_at_and_downgrade_drops_it():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_live_session_commands"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
             contacted, reported = conn.execute(
                 "SELECT last_contact_at, reported_at FROM desktop_session WHERE session_id = %s",
                 (session_id,),
@@ -584,7 +584,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_live_session_commands"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
             release_columns = {
                 row[0]
                 for row in conn.execute(
@@ -636,8 +636,8 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
                     ).mappings().one()
                 )
                 assert active["revision"] == "b" * 40
-                batch = releases.next_batch(db, active)
-                assert batch["machine_id"] == new_machine_id
+            store.rollout.recover()
+            assert store.rollout.summary().machine_id == new_machine_id
         finally:
             store.close()
         _assert_schema_parity(dsn)
@@ -718,3 +718,37 @@ def test_serve_runs_startup_migration_before_starting_server(monkeypatch):
     assert events[0] == ("migrate", "postgresql://gateway_app:pw@127.0.0.1:5432/gateway")
     assert events[1][0] == "init"
     assert events[2] == ("run", 2)
+
+
+def test_global_batch_slot_preserves_active_and_historical_batches_across_rollback(gateway_env):
+    downgrade(gateway_env, "0004_live_session_commands")
+    active, prior, machine = uuid4(), uuid4(), uuid4()
+    with psycopg.connect(gateway_env) as conn:
+        conn.execute(
+            "INSERT INTO desktop_installation (machine_id, target) VALUES (%s, 'macos-arm64')",
+            (machine,),
+        )
+        conn.execute(
+            "INSERT INTO desktop_release (release_id, revision, version, superseded) "
+            "VALUES (%s, %s, '0.2.0', false), (%s, %s, '0.1.0', true)",
+            (active, "a" * 40, prior, "b" * 40),
+        )
+        expected = conn.execute(
+            "INSERT INTO desktop_release_batch (batch_id, release_id, machine_id, target, phase, deadline) "
+            "VALUES (%s, %s, %s, 'macos-arm64', 'ready', now()), "
+            "(%s, %s, %s, 'macos-arm64', 'switched', now() + interval '1 hour') "
+            "RETURNING batch_id, phase, deadline",
+            (uuid4(), prior, machine, uuid4(), active, machine),
+        ).fetchall()
+    migrate(gateway_env)
+    with psycopg.connect(gateway_env) as conn, pytest.raises(psycopg.errors.UniqueViolation):
+        conn.execute(
+            "INSERT INTO desktop_release_batch (batch_id, release_id, machine_id, target, phase, deadline) "
+            "VALUES (%s, %s, %s, 'windows-x86_64', 'assigned', now() + interval '1 hour')",
+            (uuid4(), prior, machine),
+        )
+    downgrade(gateway_env, "0004_live_session_commands")
+    with psycopg.connect(gateway_env) as conn:
+        assert conn.execute(
+            "SELECT batch_id, phase, deadline FROM desktop_release_batch ORDER BY phase"
+        ).fetchall() == expected

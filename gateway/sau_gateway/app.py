@@ -33,6 +33,7 @@ def create_apps(stopping: asyncio.Event):
         cleanup = asyncio.create_task(store.presence.cleanup()) if store.presence.redis is not None else None
         try:
             async with wakeups.lifespan(app, store):
+                await asyncio.to_thread(store.rollout.recover)
                 yield
         finally:
             if cleanup is not None:

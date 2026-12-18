@@ -5,7 +5,9 @@ from uuid import UUID
 
 from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy import (
+    BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Engine,
@@ -242,6 +244,16 @@ class DesktopInstallation(Base):
     )
 
 
+class DesktopReleaseSchedule(Base):
+    __tablename__ = "desktop_release_schedule"
+
+    singleton: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    pending: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+    __table_args__ = (CheckConstraint("singleton"),)
+
+
 class DesktopReleaseBatch(Base):
     __tablename__ = "desktop_release_batch"
 
@@ -274,6 +286,12 @@ class DesktopReleaseBatch(Base):
     switched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
+        Index(
+            "desktop_global_batch",
+            text("(1)"),
+            unique=True,
+            postgresql_where=text("phase IN ('assigned', 'draining', 'staging', 'switched')"),
+        ),
         Index(
             "desktop_one_active_batch",
             "release_id",

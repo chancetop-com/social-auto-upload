@@ -1,5 +1,9 @@
 """Git-revision-pinned desktop releases and serialized, durable rollout decisions."""
+import logging
 import os
+import threading
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -8,11 +12,14 @@ from pydantic import ConfigDict, Field
 from sqlalchemy import bindparam, case, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 
+from . import leases
 from .models import DesktopTarget as Target, Identifier, ReleaseSha as Sha, WireModel
 from .schema import (
     DesktopInstallation,
     DesktopRelease,
     DesktopReleaseBatch,
+    DesktopReleaseSchedule,
+    DesktopSession,
     desktop_release_late_report,
 )
 
@@ -37,6 +44,7 @@ class Discovery(WireModel):
     target: Target
     revision: Sha | None = None
     sessionId: UUID | None = None
+    batchId: UUID | None = None
 
 
 class Progress(WireModel):
@@ -62,18 +70,29 @@ def _one(result) -> dict | None:
     return dict(row) if row is not None else None
 
 
-def expire(db):
-    db.execute(
+def expire(db, batch_id):
+    changed = db.execute(
         update(DesktopReleaseBatch)
         .where(
+            DesktopReleaseBatch.batch_id == batch_id,
             DesktopReleaseBatch.phase.in_(ACTIVE),
             DesktopReleaseBatch.deadline <= func.clock_timestamp(),
         )
         .values(phase="expired")
-    )
+    ).rowcount
+    return changed
 
 
-def observe(db, machine_id, target, revision, session_id=None):
+def lock_installation(db, machine_id):
+    return _one(db.execute(
+        select(*DesktopInstallation.__table__.columns, func.clock_timestamp().label("now"))
+        .where(DesktopInstallation.machine_id == machine_id)
+        .with_for_update()
+    ))
+
+
+def observe(db, machine_id, target, revision, session_id=None, *, previous):
+    """Record an authenticated installation, without renewing any grant."""
     stmt = pg_insert(DesktopInstallation).values(
         machine_id=machine_id,
         target=target,
@@ -92,17 +111,12 @@ def observe(db, machine_id, target, revision, session_id=None):
         },
     )
     db.execute(stmt)
-    db.execute(
-        update(DesktopReleaseBatch)
-        .where(
-            DesktopReleaseBatch.machine_id == machine_id,
-            DesktopReleaseBatch.phase.in_(ACTIVE),
-            DesktopReleaseBatch.deadline > func.clock_timestamp(),
-        )
-        .values(
-            deadline=func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, disconnect_seconds())
-        )
-    )
+    if (not previous or previous["target"] != target or previous["revision"] != revision
+            or (session_id and previous["worker_session"] != session_id)
+            or (previous["now"] - previous["last_seen"]).total_seconds() >= online_seconds()):
+        request_schedule(db)
+        return True
+    return False
 
 
 def release_pin(row, target):
@@ -134,46 +148,70 @@ def approved_release(db, target):
     )
 
 
-def next_batch(db, release):
-    # Reserve an online candidate even if a different desktop happened to poll first.
-    # Prefer idle and untried nodes. Once it is the last node a busy machine still wins.
-    candidate = _one(
-        db.execute(
-            text(
-                """
-                SELECT m.*
-                FROM desktop_installation m
-                LEFT JOIN desktop_session s ON s.session_id = m.worker_session
-                LEFT JOIN LATERAL (
-                    SELECT b.batch_id, b.phase FROM desktop_release_batch b
-                    WHERE b.release_id = :release_id AND b.machine_id = m.machine_id
-                    ORDER BY b.created_at DESC LIMIT 1
-                ) last_try ON true
-                WHERE m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds)
-                  AND NOT (coalesce(last_try.phase = 'ready', false) AND m.revision = :revision)
-                  AND (m.revision IS NOT NULL OR NOT EXISTS (
-                      SELECT 1 FROM desktop_release_batch b
-                      JOIN desktop_release r USING (release_id)
-                      WHERE b.target = m.target AND b.phase = 'ready' AND r.pause_reason IS NULL
-                  ))
-                ORDER BY last_try.batch_id IS NOT NULL,
-                    coalesce((s.report->>'freeSlots')::int < (s.report->>'capacity')::int, false),
-                    m.last_seen DESC, m.machine_id LIMIT 1
-                """
-            ),
-            {
-                "release_id": release["release_id"],
-                "online_seconds": online_seconds(),
-                "revision": release["revision"],
-            },
+def candidate_for(db):
+    # Rank in the database, returning just one row to the dispatcher. Approved
+    # pins apply per platform only when the current rollout is unavailable.
+    return _one(db.execute(text(f"""
+        WITH approved AS (
+            SELECT DISTINCT ON (b.target) b.target, r.release_id
+            FROM desktop_release_batch b JOIN desktop_release r USING (release_id)
+            WHERE b.phase = 'ready' AND r.pause_reason IS NULL
+            ORDER BY b.target, r.created_at DESC
         )
-    )
-    if not candidate:
-        return None
-    return assign(db, release, candidate)
+        SELECT m.*, pin.release_id, s.reported_at, s.report->>'freeSlots' AS slots,
+               commands.occupied
+        FROM desktop_installation m
+        LEFT JOIN desktop_session s ON s.session_id = m.worker_session
+        CROSS JOIN LATERAL ({leases.OCCUPIED_SLOTS.format(session="s.session_id")}) commands(occupied)
+        LEFT JOIN desktop_release installed ON installed.revision = m.revision
+        LEFT JOIN desktop_release rollout ON NOT rollout.superseded AND rollout.pause_reason IS NULL
+        LEFT JOIN approved ON approved.target = m.target
+        JOIN desktop_release pin ON pin.release_id = coalesce(rollout.release_id, approved.release_id)
+        LEFT JOIN LATERAL (
+            SELECT b.phase FROM desktop_release_batch b
+            WHERE b.release_id = pin.release_id AND b.machine_id = m.machine_id
+            ORDER BY b.created_at DESC LIMIT 1
+        ) last_try ON true
+        WHERE m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds)
+          AND (m.revision IS NOT NULL OR approved.release_id IS NULL)
+          AND (installed.release_id IS NULL OR installed.created_at < pin.created_at
+               OR (rollout.release_id = installed.release_id AND last_try.phase IS DISTINCT FROM 'ready'))
+        ORDER BY last_try.phase IS NOT NULL,
+                 (coalesce((s.report->>'freeSlots')::int < (s.report->>'capacity')::int, false)
+                  OR commands.occupied > 0),
+                 m.last_seen DESC, m.machine_id LIMIT 1
+    """), {"online_seconds": online_seconds()}))
 
 
-def assign(db, release, candidate):
+def still_eligible(db, candidate):
+    # Global lock -> installation -> Worker (the claim fence) -> schedule.
+    # Never lock the schedule before an installation: reports update it last.
+    machine = lock_installation(db, candidate["machine_id"])
+    if not machine or any(machine[k] != candidate[k] for k in ("worker_session", "target", "revision")):
+        return False
+    if sid := machine["worker_session"]:
+        worker = _one(db.execute(select(
+            DesktopSession.reported_at,
+            DesktopSession.report["freeSlots"].astext.label("slots"),
+        ).where(
+            DesktopSession.session_id == sid, DesktopSession.client_id == machine["machine_id"],
+            DesktopSession.report["mode"].astext == "worker",
+        ).with_for_update()))
+        if not worker or any(worker[k] != candidate[k] for k in ("reported_at", "slots")):
+            return False
+        if leases.occupied_slots(db, sid) != candidate["occupied"]:
+            return False
+    return db.scalar(select(1).where(
+        DesktopRelease.release_id == candidate["release_id"],
+        DesktopRelease.pause_reason.is_(None),
+        ~select(1).where(DesktopReleaseBatch.phase.in_(ACTIVE)).exists(),
+        func.clock_timestamp() < machine["last_seen"] + func.make_interval(
+            0, 0, 0, 0, 0, 0, online_seconds()
+        ),
+    )) is not None
+
+
+def assign(db, candidate):
     expired_subq = (
         select(
             case(
@@ -181,7 +219,7 @@ def assign(db, release, candidate):
                 else_=None,
             )
         )
-        .where(DesktopReleaseBatch.release_id == release["release_id"])
+        .where(DesktopReleaseBatch.release_id == candidate["release_id"])
         .order_by(DesktopReleaseBatch.created_at.desc())
         .limit(1)
         .scalar_subquery()
@@ -191,7 +229,7 @@ def assign(db, release, candidate):
             pg_insert(DesktopReleaseBatch)
             .values(
                 batch_id=uuid4(),
-                release_id=release["release_id"],
+                release_id=candidate["release_id"],
                 machine_id=candidate["machine_id"],
                 target=candidate["target"],
                 prior_session=candidate["worker_session"],
@@ -298,17 +336,15 @@ def blocked_claim(db, session):
         ).first()
         if not ready:
             return True
-    return (
-        db.execute(
-            select(1)
-            .where(
-                DesktopReleaseBatch.machine_id == installation["machineId"],
-                DesktopReleaseBatch.phase.in_(ACTIVE),
-            )
-            .limit(1)
-        ).first()
-        is not None
-    )
+    current = select(1).where(
+        DesktopInstallation.machine_id == installation["machineId"],
+        DesktopInstallation.worker_session == session["sessionId"],
+    ).exists()
+    assigned = select(1).where(
+        DesktopReleaseBatch.machine_id == installation["machineId"],
+        DesktopReleaseBatch.phase.in_(ACTIVE),
+    ).exists()
+    return db.scalar(select(~current | assigned))
 
 
 def details(db, release_id):
@@ -379,6 +415,130 @@ def details(db, release_id):
     return release
 
 
+def request_schedule(db):
+    db.execute(update(DesktopReleaseSchedule).values(
+        sequence=DesktopReleaseSchedule.sequence + 1, pending=True,
+    ))
+
+
+@dataclass(frozen=True)
+class Summary:
+    sequence: int
+    pending: bool
+    release_id: UUID | None
+    batch_id: UUID | None
+    machine_id: UUID | None
+    session_id: UUID | None
+    deadline: datetime | None
+    now: datetime
+
+
+class Rollout:
+    def __init__(self, store):
+        self.store = store
+        self.notify = None
+        self._guard = threading.Lock()
+        self._timer = None
+        self._closed = False
+        self._backoff = 1
+        self._watched = -1
+
+    def close(self):
+        with self._guard:
+            self._closed = True
+            if self._timer:
+                self._timer.cancel()
+
+    def _arm(self, seconds):
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if seconds is not None:
+            self._timer = threading.Timer(max(seconds, .01), self.recover)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _retry(self):
+        self._arm(self._backoff)
+        self._backoff = min(30, self._backoff * 2)
+
+    def summary(self):
+        with self.store.connect() as db:
+            row = db.execute(text("""
+                SELECT q.sequence, q.pending, coalesce(b.release_id, r.release_id) AS release_id,
+                       b.batch_id, b.machine_id, m.worker_session AS session_id, b.deadline,
+                       clock_timestamp() AS now
+                FROM desktop_release_schedule q
+                LEFT JOIN desktop_release r ON NOT r.superseded AND r.pause_reason IS NULL
+                LEFT JOIN desktop_release_batch b ON b.phase IN ('assigned','draining','staging','switched')
+                LEFT JOIN desktop_installation m ON m.machine_id = b.machine_id
+            """)).mappings().one()
+            return Summary(**row)
+
+    def watch(self, state):
+        """Arm a remote assignment from a refreshed summary without rebroadcasting it."""
+        with self._guard:
+            if not self._closed and state.sequence > self._watched and not state.pending:
+                self._watch(state)
+
+    def _watch(self, state):
+        self._watched = state.sequence
+        self._arm((state.deadline - state.now).total_seconds() if state.batch_id else None)
+
+    def recover(self):
+        """Consume committed work, then set one timer based on the database clock."""
+        with self._guard:
+            if self._closed:
+                return
+            try:
+                state = self.summary()
+                for _ in range(3):
+                    if state.batch_id and state.deadline <= state.now:
+                        with self.store.connect() as db:
+                            current_lock(db)
+                            if expire(db, state.batch_id):
+                                request_schedule(db)
+                    elif state.pending:
+                        self._dispatch(state)
+                    else:
+                        break
+                    state = self.summary()
+                if state.pending or (state.batch_id and state.deadline <= state.now):
+                    self._retry()
+                    return
+                self._backoff = 1
+                self._watch(state)
+            except Exception:
+                logging.exception("Release recovery failed, retrying committed work")
+                self._retry()
+                return
+        if self.notify:
+            try:
+                self.notify(state.machine_id, state.session_id, state.batch_id, state.sequence)
+            except Exception:
+                logging.exception("Release notification failed after commit")
+
+    def _dispatch(self, state):
+        if state.batch_id:
+            with self.store.connect() as db:
+                db.execute(update(DesktopReleaseSchedule).where(
+                    DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending,
+                ).values(pending=False))
+            return
+        with self.store.connect() as db:
+            candidate = candidate_for(db)
+        with self.store.connect() as db:
+            current_lock(db)
+            if candidate and not still_eligible(db, candidate):
+                return
+            if not db.execute(update(DesktopReleaseSchedule).where(
+                DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending
+            ).values(pending=False, sequence=state.sequence + 1)).rowcount:
+                return
+            if candidate:
+                assign(db, candidate)
+
+
 def register(desktop, internal, store):
     @internal.post("/internal/releases")
     def create(release: NewRelease):
@@ -397,33 +557,35 @@ def register(desktop, internal, store):
             if installed:
                 if installed["version"] != release.version:
                     raise HTTPException(409, "Revision already pinned to another manifest")
-                return details(db, installed["release_id"])
-            db.execute(
-                update(DesktopReleaseBatch)
-                .where(DesktopReleaseBatch.phase.in_(ACTIVE))
-                .values(phase="superseded")
-            )
-            db.execute(
-                update(DesktopRelease)
-                .where(~DesktopRelease.superseded)
-                .values(superseded=True)
-            )
-            release_id = uuid4()
-            db.execute(
-                pg_insert(DesktopRelease).values(
-                    release_id=release_id,
-                    revision=release.revision,
-                    version=release.version,
+                release_id = installed["release_id"]
+            else:
+                db.execute(
+                    update(DesktopReleaseBatch)
+                    .where(DesktopReleaseBatch.phase.in_(ACTIVE))
+                    .values(phase="superseded")
                 )
-            )
-            expire(db)
+                db.execute(
+                    update(DesktopRelease)
+                    .where(~DesktopRelease.superseded)
+                    .values(superseded=True)
+                )
+                release_id = uuid4()
+                db.execute(
+                    pg_insert(DesktopRelease).values(
+                        release_id=release_id,
+                        revision=release.revision,
+                        version=release.version,
+                    )
+                )
+                request_schedule(db)
+        if not installed:
+            store.rollout.recover()
+        with store.connect() as db:
             return details(db, release_id)
 
     @internal.get("/internal/releases/{release_id}")
     def status(release_id: UUID):
         with store.connect() as db:
-            current_lock(db)
-            expire(db)
             return details(db, release_id)
 
     @desktop.post("/session/release/discover")
@@ -431,91 +593,49 @@ def register(desktop, internal, store):
         if body.machineId != request.state.client_id:
             raise HTTPException(403, "Installation belongs to another client")
         with store.connect() as db:
-            current_lock(db)
-            expire(db)
-            # A bootstrap has no worker session yet. Accept only a live session
-            # reporting the same installation as the source of occupancy information.
-            session_id = None
-            if body.sessionId:
-                session_row = _one(
-                    db.execute(
-                        text(
-                            """
-                            SELECT session_id FROM desktop_session
-                            WHERE session_id = :session_id AND client_id = :client_id
-                              AND report->>'mode' = 'worker'
-                              AND report->'installation' @> :expected
-                              AND last_contact_at > clock_timestamp() - make_interval(secs => :online_seconds)
-                            """
-                        ).bindparams(bindparam("expected", type_=JSONB)),
-                        {
-                            "session_id": body.sessionId,
-                            "client_id": body.machineId,
-                            "expected": {
-                                "machineId": str(body.machineId),
-                                "target": body.target,
-                                "revision": body.revision,
-                            },
-                            "online_seconds": online_seconds(),
-                        },
-                    )
-                )
-                session_id = session_row["session_id"] if session_row else None
-            observe(db, body.machineId, body.target, body.revision, session_id)
+            previous = lock_installation(db, body.machineId)
+            # Discovery can never transfer a Worker binding. Only accepted reports
+            # can install a new session, including during a switch.
+            if previous and previous["target"] != body.target:
+                return {"assignment": None, "approved": None}
+            if (body.sessionId and previous and previous["worker_session"]
+                    and (body.sessionId != previous["worker_session"] or body.revision != previous["revision"])):
+                return {"assignment": None, "approved": None}
+            if body.batchId:
+                db.execute(update(DesktopReleaseBatch).where(
+                    DesktopReleaseBatch.batch_id == body.batchId,
+                    DesktopReleaseBatch.machine_id == body.machineId,
+                    DesktopReleaseBatch.target == body.target,
+                    DesktopReleaseBatch.phase.in_(ACTIVE),
+                    DesktopReleaseBatch.deadline > func.clock_timestamp(),
+                ).values(deadline=func.clock_timestamp() + func.make_interval(
+                    0, 0, 0, 0, 0, 0, disconnect_seconds()
+                )))
+            # Take the schedule row last, after any batch update.
+            pending = observe(db, body.machineId, body.target, body.revision, previous=previous)
+        if pending:
+            store.rollout.recover()
+        with store.connect() as db:
             approved = approved_release(db, body.target)
             response = {
                 "assignment": None,
                 "approved": release_pin(approved, body.target) if approved else None,
             }
-            # Catch-up on a previously approved release shares the rollout slot across all targets.
-            batch = _one(
-                db.execute(
-                    select(*DesktopReleaseBatch.__table__.columns).where(
-                        DesktopReleaseBatch.phase.in_(ACTIVE)
-                    )
+            assignment = _one(db.execute(
+                select(*DesktopRelease.__table__.columns, DesktopReleaseBatch.batch_id)
+                .join(DesktopReleaseBatch, DesktopRelease.release_id == DesktopReleaseBatch.release_id)
+                .where(
+                    DesktopReleaseBatch.machine_id == body.machineId,
+                    DesktopReleaseBatch.target == body.target,
+                    DesktopReleaseBatch.phase.in_(ACTIVE),
+                    DesktopReleaseBatch.deadline > func.clock_timestamp(),
+                    DesktopRelease.pause_reason.is_(None),
                 )
-            )
-            if batch:
-                release = _one(
-                    db.execute(
-                        select(*DesktopRelease.__table__.columns).where(
-                            DesktopRelease.release_id == batch["release_id"]
-                        )
-                    )
-                )
-            else:
-                release = _one(
-                    db.execute(
-                        select(*DesktopRelease.__table__.columns).where(
-                            ~DesktopRelease.superseded,
-                            DesktopRelease.pause_reason.is_(None),
-                        )
-                    )
-                )
-                if release:
-                    batch = next_batch(db, release)
-                if not batch and approved and body.revision and body.revision != approved["revision"]:
-                    # Legacy installations have no registration. For registered revisions, only move forward.
-                    newer = db.execute(
-                        select(1).where(
-                            DesktopRelease.revision == body.revision,
-                            DesktopRelease.created_at >= approved["created_at"],
-                        )
-                    ).first()
-                    if not newer:
-                        release = approved
-                        machine = _one(
-                            db.execute(
-                                select(*DesktopInstallation.__table__.columns).where(
-                                    DesktopInstallation.machine_id == body.machineId
-                                )
-                            )
-                        )
-                        batch = assign(db, release, machine)
-            if batch and batch["machine_id"] == body.machineId:
+            ))
+            if assignment:
                 response["assignment"] = {
-                    **release_pin(release, batch["target"]),
-                    "batchId": batch["batch_id"],
+                    **release_pin(assignment, body.target),
+                    "batchId": assignment["batch_id"],
                 }
             return response
 
@@ -524,91 +644,103 @@ def register(desktop, internal, store):
         if body.machineId != request.state.client_id:
             raise HTTPException(403, "Installation belongs to another client")
         with store.connect() as db:
-            current_lock(db)
-            expire(db)
-            batch = _one(
-                db.execute(
-                    select(*DesktopReleaseBatch.__table__.columns).where(
-                        DesktopReleaseBatch.release_id == body.releaseId,
-                        DesktopReleaseBatch.batch_id == body.batchId,
-                        DesktopReleaseBatch.machine_id == body.machineId,
-                    )
-                )
-            )
-            if not batch:
-                raise HTTPException(404, "Unknown release batch for this installation")
-            release = _one(
-                db.execute(
-                    select(*DesktopRelease.__table__.columns).where(
-                        DesktopRelease.release_id == body.releaseId
-                    )
-                )
-            )
-            if body.phase == "defect":
-                if not body.reason or not body.reason.strip():
-                    raise HTTPException(422, "A release defect requires a reason")
-                db.execute(
-                    update(DesktopRelease)
-                    .where(DesktopRelease.release_id == body.releaseId)
-                    .values(pause_reason=func.coalesce(DesktopRelease.pause_reason, body.reason))
-                )
-                db.execute(
-                    update(DesktopReleaseBatch)
-                    .where(
-                        DesktopReleaseBatch.release_id == body.releaseId,
-                        DesktopReleaseBatch.batch_id != body.batchId,
-                        DesktopReleaseBatch.phase.in_(ACTIVE),
-                    )
-                    .values(phase="paused")
-                )
-            if batch["phase"] not in ACTIVE:
-                if batch["phase"] == "ready" and body.phase == "ready":
-                    return {"active": False, "confirmed": True}
-                db.execute(
-                    pg_insert(desktop_release_late_report)
-                    .values(
-                        batch_id=body.batchId,
-                        evidence=body.model_dump(mode="json", exclude_none=True),
-                    )
-                    .on_conflict_do_nothing()
-                )
-                db.execute(
-                    update(DesktopReleaseBatch)
-                    .where(DesktopReleaseBatch.batch_id == body.batchId)
-                    .values(
-                        late_phase=body.phase,
-                        late_at=func.clock_timestamp(),
-                        late_reason=body.reason,
-                    )
-                )
-                return {"active": False, "confirmed": False}
-            if body.phase == "ready":
-                if batch["phase"] != "switched" or not evidence(db, batch, release, body):
-                    return {"active": True, "confirmed": False}
-                db.execute(
-                    update(DesktopReleaseBatch)
-                    .where(DesktopReleaseBatch.batch_id == body.batchId)
-                    .values(
-                        confirmed_session=body.sessionId,
-                        check_workflow=body.checkWorkflowId,
-                    )
-                )
-            elif body.phase in ACTIVE and ACTIVE.index(body.phase) > ACTIVE.index(batch["phase"]) + 1:
-                raise HTTPException(409, "Desktop must drain, stage and switch in order")
-            elif body.phase in ACTIVE and ACTIVE.index(body.phase) < ACTIVE.index(batch["phase"]):
-                return {"active": True, "confirmed": False}
-            switched_at = (
-                func.coalesce(DesktopReleaseBatch.switched_at, func.clock_timestamp())
-                if body.phase == "switched"
-                else DesktopReleaseBatch.switched_at
-            )
-            db.execute(
-                update(DesktopReleaseBatch)
-                .where(DesktopReleaseBatch.batch_id == body.batchId)
-                .values(
-                    phase=body.phase,
-                    deadline=func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, disconnect_seconds()),
-                    switched_at=switched_at,
-                )
-            )
-            return {"active": body.phase in ACTIVE, "confirmed": body.phase == "ready"}
+            decision = record_progress(db, body)
+            if decision.contact:
+                db.execute(update(DesktopInstallation).where(
+                    DesktopInstallation.machine_id == body.machineId
+                ).values(last_seen=func.clock_timestamp()))
+            if decision.schedule:
+                request_schedule(db)
+        if decision.schedule:
+            store.rollout.recover()
+        return {"active": decision.active, "confirmed": decision.confirmed}
+
+
+@dataclass(frozen=True)
+class ProgressDecision:
+    active: bool = False
+    confirmed: bool = False
+    schedule: bool = False
+    contact: bool = False
+
+
+def record_progress(db, body):
+    current_lock(db)
+    machine = lock_installation(db, body.machineId)
+    batch = _one(db.execute(select(*DesktopReleaseBatch.__table__.columns).where(
+        DesktopReleaseBatch.release_id == body.releaseId,
+        DesktopReleaseBatch.batch_id == body.batchId,
+        DesktopReleaseBatch.machine_id == body.machineId,
+    ).with_for_update()))
+    if not batch:
+        raise HTTPException(404, "Unknown release batch for this installation")
+    release = _one(db.execute(select(*DesktopRelease.__table__.columns).where(
+        DesktopRelease.release_id == body.releaseId
+    )))
+    active = batch["phase"] in ACTIVE
+    if active and batch["deadline"] <= db.scalar(select(func.clock_timestamp())):
+        expire(db, body.batchId)
+        active = False
+
+    if body.phase == "defect":
+        if not body.reason or not body.reason.strip():
+            raise HTTPException(422, "A release defect requires a reason")
+        db.execute(update(DesktopRelease).where(
+            DesktopRelease.release_id == body.releaseId
+        ).values(pause_reason=func.coalesce(DesktopRelease.pause_reason, body.reason)))
+        db.execute(update(DesktopReleaseBatch).where(
+            DesktopReleaseBatch.release_id == body.releaseId,
+            DesktopReleaseBatch.phase.in_(ACTIVE),
+        ).values(phase=case((DesktopReleaseBatch.batch_id == body.batchId, "defect"), else_="paused")))
+        if active:
+            return ProgressDecision(schedule=True, contact=True)
+
+    if not active:
+        if batch["phase"] == "ready" and body.phase == "ready":
+            return ProgressDecision(confirmed=True)
+        record_late(db, body)
+        return ProgressDecision(schedule=body.phase == "defect" or batch["phase"] in ACTIVE)
+
+    if machine["target"] != batch["target"]:
+        return ProgressDecision()
+    changes = {}
+    if body.phase == "ready":
+        if batch["phase"] != "switched" or not evidence(db, batch, release, body):
+            return ProgressDecision(active=True)
+        changes.update(confirmed_session=body.sessionId, check_workflow=body.checkWorkflowId)
+    else:
+        advance = ACTIVE.index(body.phase) - ACTIVE.index(batch["phase"])
+        if advance > 1:
+            raise HTTPException(409, "Desktop must drain, stage and switch in order")
+        if advance < 0:
+            return ProgressDecision(active=True)
+        if body.phase == "switched":
+            changes["switched_at"] = func.coalesce(DesktopReleaseBatch.switched_at, func.clock_timestamp())
+
+    # Evidence can take time. Recheck the deadline at the actual transition,
+    # keeping evidence and phase in the same conditional update.
+    changed = db.execute(update(DesktopReleaseBatch).where(
+        DesktopReleaseBatch.batch_id == body.batchId,
+        DesktopReleaseBatch.phase == batch["phase"],
+        DesktopReleaseBatch.deadline > func.clock_timestamp(),
+    ).values(
+        phase=body.phase,
+        deadline=func.clock_timestamp() + func.make_interval(0, 0, 0, 0, 0, 0, disconnect_seconds()),
+        **changes,
+    )).rowcount
+    if not changed:
+        expire(db, body.batchId)
+        record_late(db, body)
+        return ProgressDecision(schedule=True)
+    ready = body.phase == "ready"
+    return ProgressDecision(active=not ready, confirmed=ready, schedule=ready, contact=True)
+
+
+def record_late(db, body):
+    db.execute(pg_insert(desktop_release_late_report).values(
+        batch_id=body.batchId,
+        evidence=body.model_dump(mode="json", exclude_none=True),
+    ).on_conflict_do_nothing())
+    db.execute(update(DesktopReleaseBatch).where(
+        DesktopReleaseBatch.batch_id == body.batchId
+    ).values(late_phase=body.phase, late_at=func.clock_timestamp(), late_reason=body.reason))

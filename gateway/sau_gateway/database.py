@@ -109,7 +109,7 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
             )
         # Retire every legacy ZIP release before adopting the source-pull schema.
         # Otherwise approved_release() keeps selecting an unbuildable old pin and
-        # next_batch() excludes new desktops behind its ready batch.
+        # the scheduler excludes new desktops behind its ready batch.
         conn.execute(
             text(
                 "UPDATE desktop_release SET superseded = true, "
@@ -200,6 +200,7 @@ _OCCURRENCE_COLUMNS = (
 class Store:
     def __init__(self, dsn: str, *, watch_expiry=False):
         self.watch_expiry = watch_expiry
+        self.rollout = releases.Rollout(self)
         self.dsn = dsn
         self.engine = build_engine(dsn)
         self.session_cache = SessionCache()
@@ -214,6 +215,7 @@ class Store:
         return self.engine.begin()
 
     def close(self):
+        self.rollout.close()
         self.session_cache.close()
         self.engine.dispose()
 
@@ -322,24 +324,24 @@ class Store:
     def _lock_installation(db, installation, session_id):
         # Serialize the first registration as well as later handoffs. A
         # claimant holds its own session lock until task or preparation commit.
-        query = select(DesktopInstallation.worker_session).where(
-            DesktopInstallation.machine_id == installation.machineId).with_for_update()
-        row = db.execute(query).first()
+        row = releases.lock_installation(db, installation.machineId)
         if row is None:
             db.execute(pg_insert(DesktopInstallation).values(
                 machine_id=installation.machineId, target=installation.target,
                 revision=installation.revision).on_conflict_do_nothing())
-            row = db.execute(query).one()
-        current = row[0]
+            row = releases.lock_installation(db, installation.machineId)
+        current = row["worker_session"]
         if current and current != session_id:
             db.execute(select(DesktopSession.session_id).where(
                 DesktopSession.session_id == current).with_for_update())
-        return current
+        return row
 
     def report(self, session, client_id):
         with self.connect() as db:
             install = session.installation if session.mode == "worker" else None
-            current = self._lock_installation(db, install, session.sessionId) if install else None
+            previous_installation = self._lock_installation(db, install, session.sessionId) if install else None
+            current = previous_installation["worker_session"] if previous_installation else None
+            pending = False
             payload = session.model_dump(mode="json")
             if not session.installation:
                 payload.pop("installation")
@@ -406,14 +408,17 @@ class Store:
                 # survive replacement or revocation for authorized late receipts.
                 if prior is not None and current != session.sessionId:
                     raise Conflict()
-                releases.observe(
+                pending = releases.observe(
                     db,
                     install.machineId,
                     install.target,
                     install.revision,
                     session.sessionId,
+                    previous=previous_installation,
                 )
         enabled = self.presence.bind(session, client_id, result["lastContactAt"], current)
+        if pending:
+            self.rollout.recover()
         result.update(heartbeatEnabled=enabled, upgradePending=False)
         return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
 
