@@ -46,6 +46,16 @@ local function touch(key, id, prefix)
     redis.call('HSET', KEYS[#KEYS], prefix .. id, redis.call('ZSCORE', key, id))
 end
 local function confirm(paired)
+    local result = 1
+    if paired == '1' then
+        -- Membership can expire between the pre-transaction read and this
+        -- publication. Report a return once, atomically with both touches.
+        local prior = redis.call('HMGET', KEYS[#KEYS], 's' .. sid, 'm' .. device)
+        local cutoff = (clock[1] - ttl) * 1000000 + clock[2]
+        if not prior[1] or not prior[2] or math.min(tonumber(prior[1]), tonumber(prior[2])) <= cutoff then
+            result = 2
+        end
+    end
     touch(KEYS[1], sid, 's')
     local confirmed = redis.call('HGET', KEYS[2], sid)
     if not confirmed or confirmed < now then
@@ -58,6 +68,7 @@ local function confirm(paired)
         redis.call('EXPIRE', KEYS[5], ttl)
     end
     redis.call('EXPIRE', KEYS[4], ttl)
+    return result
 end
 """
 
@@ -80,8 +91,7 @@ if paired == '1' then
     redis.call('HSET', KEYS[5], 'session', sid, 'stamp', stamp)
 end
 redis.call('HSET', KEYS[4], 'device', device, 'version', version, 'paired', paired, 'stamp', stamp)
-confirm(paired)
-return 1
+return confirm(paired)
 """
 
 _HEARTBEAT = _CONTACT + """
@@ -102,8 +112,7 @@ if last == seq then
     return 0
 end
 redis.call('HSET', KEYS[4], 'seq', seq, 'seqVersion', version)
-confirm(paired)
-return 1
+return confirm(paired)
 """
 
 
@@ -177,7 +186,9 @@ class Presence:
                 self.index.failed()
             self._bind = self.index.script(_BIND, report=True)
             self._heartbeat = self.index.script(_HEARTBEAT)
-            self._revoke = self.index.script(_REVOKE)
+            # Revocation is also replayed by the scheduler itself. It cannot
+            # restore online evidence or recursively start another recovery.
+            self._revoke = self.index.script(_REVOKE, wake_scheduler=False)
             self._touch_session = self.index.script(_TOUCH_SESSION)
             self._touch_installation = self.index.script(_TOUCH_INSTALLATION)
             self._prune = self.index.script(_PRUNE)
@@ -212,7 +223,7 @@ class Presence:
 
     def bind(self, session, client_id, committed, previous):
         if self.redis is None:
-            return False
+            return False, False
         paired = session.mode == "worker" and session.installation is not None
         try:
             keys = self._keys(session.sessionId, client_id)
@@ -220,12 +231,12 @@ class Presence:
             accepted = self._bind(keys=keys, args=[
                 str(session.sessionId), str(client_id), session.reportSequence or 0,
                 self.online_seconds(), int(paired), committed.isoformat(), str(previous or "")])
-            return bool(accepted and session.reportSequence)
+            return bool(accepted and session.reportSequence), accepted == 2
         except (OSError, RedisError):
             self._invalidate(session.sessionId, committed.isoformat())
             if previous and previous != session.sessionId:
                 self._invalidate(previous, committed.isoformat())
-            return False
+            return False, False
 
     def touch_installation(self, machine_id):
         """Record an accepted, committed Supervisor contact independently of the Worker."""
@@ -257,16 +268,16 @@ class Presence:
 
     def heartbeat(self, body, client_id):
         if self.redis is None:
-            return False
+            return False, False
         try:
             result = self._heartbeat(keys=self._keys(body.sessionId, client_id), args=[
                 str(body.sessionId), str(client_id), body.snapshotVersion,
                 self.online_seconds(), f"{body.heartbeatSeq:019d}", self._watermark(body.sessionId)])
         except (OSError, RedisError):
-            return False
+            return False, False
         if result == -1:
             raise WrongDevice()
-        return bool(result)
+        return bool(result), result == 2
 
     def contact(self, index, identifier):
         """Return last evidence and tri-state online status using the same clock as writes."""

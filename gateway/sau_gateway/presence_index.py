@@ -137,7 +137,7 @@ class Index:
             """), {"old": self.epoch})
             return epoch or db.scalar(text("SELECT presence_epoch FROM desktop_release_schedule"))
 
-    def script(self, body, *, report=False):
+    def script(self, body, *, report=False, wake_scheduler=True):
         command = self.redis.register_script(_BEGIN + body + _END)
 
         def execute(*, keys, args):
@@ -151,7 +151,7 @@ class Index:
                 self.ensure()
                 result, probe = command(keys=[*keys, self.keys[-1]], args=[*args, self.window(), self.epoch])
 
-            if probe:
+            if probe and wake_scheduler:
                 self.store.rollout.recover()
             return result
 

@@ -64,7 +64,9 @@ async def test_fresh_heartbeat_keeps_trial_eligible_beyond_snapshot_window(fast_
     assert status(api, release)["onlineReady"] is False
 
 @pytest.mark.asyncio
-async def test_concurrent_registration_before_contact_publication_keeps_pending_work(dispatch, monkeypatch):
+@pytest.mark.parametrize("crosses_expiry", [False, True])
+async def test_concurrent_registration_before_contact_publication_keeps_pending_work(
+        fast_expiry, dispatch, monkeypatch, crosses_expiry):
     import threading
 
     import redis
@@ -83,11 +85,15 @@ async def test_concurrent_registration_before_contact_publication_keeps_pending_
         return execute(client, script, count, *args, **kwargs)
 
     with live_gateway(tls=dispatch.tls) as peer:
+        if crosses_expiry:
+            await worker.post("/session/report", report(worker))
         monkeypatch.setattr(redis.Redis, "evalsha", delayed)
         reporting = asyncio.create_task(asyncio.to_thread(
-            api.public.post, "/session/report", auth=worker.settings.auth, json=report(worker)))
+            api.public.post, "/session/report", auth=worker.settings.auth, json=report(worker, 2)))
         try:
             assert await asyncio.to_thread(written.wait, 5)
+            if crosses_expiry:
+                await asyncio.sleep(1.1)
             release = register(peer, manifest())
             assert not release["batches"] and not release["onlineReady"]
         finally:

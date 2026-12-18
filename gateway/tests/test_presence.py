@@ -352,3 +352,24 @@ def test_database_only_completed_lease_refreshes_contact_once(gateway):
     assert after["reportedAt"] == before["reportedAt"]
     assert gateway.public.post(complete, auth=desktop_auth(), json=command).status_code == 409
     assert gateway.internal.get(path).raise_for_status().json() == after
+
+
+@pytest.mark.asyncio
+async def test_restart_drains_lost_revocation_just_after_rebuild_window(fast_expiry, dispatch, monkeypatch):
+    import asyncio
+    from interrupted_gateway import crash_gateway
+
+    worker = dispatch.worker("operator-approved")
+    api, auth = dispatch.api, worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    # Leave a cold namespace in recovery with no process available to audit it.
+    monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", "test:rebuild:" + uuid4().hex)
+    with live_gateway(tls=dispatch.tls):
+        pass
+    path = f"/internal/sessions/{worker.session_id}/revoke"
+    lose_commit_response(dispatch, monkeypatch, path, lambda: api.internal.post(path))
+    await asyncio.sleep(1.1)
+    # A disposable process bounds the failure if startup stalls.
+    with crash_gateway(dispatch.tls, "restart") as restarted:
+        status = restarted.internal.get(f"/internal/sessions/{worker.session_id}").raise_for_status().json()
+        assert not status["online"]

@@ -456,15 +456,25 @@ class Store:
                     session.sessionId,
                     previous=previous_installation, online=online, reported_at=result["lastContactAt"],
                 )
-        enabled = self.presence.bind(session, client_id, result["lastContactAt"], current)
+        enabled, restored = self.presence.bind(session, client_id, result["lastContactAt"], current)
         if pending:
             self.rollout.recover()
+        elif restored:
+            self._reschedule_return()
         result.update(heartbeatEnabled=enabled, upgradePending=False)
         return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
 
+    def _reschedule_return(self):
+        with self.connect() as db:
+            releases.request_schedule(db)
+        self.rollout.recover()
+
     def heartbeat(self, body, client_id):
-        if not self.presence.heartbeat(body, client_id):
+        accepted, restored = self.presence.heartbeat(body, client_id)
+        if not accepted:
             return None
+        if restored:
+            self._reschedule_return()
         return {**body.model_dump(), "upgradePending": False}
 
     def revoke_binding(self, session_id):
