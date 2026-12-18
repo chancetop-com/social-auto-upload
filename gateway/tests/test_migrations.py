@@ -636,8 +636,8 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
                     ).mappings().one()
                 )
                 assert active["revision"] == "b" * 40
-                batch = releases.next_batch(db, active)
-                assert batch["machine_id"] == new_machine_id
+            store.rollout.recover()
+            assert store.rollout.summary().machine_id == new_machine_id
         finally:
             store.close()
         _assert_schema_parity(dsn)

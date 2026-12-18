@@ -2,16 +2,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
-from gateway_fixture import MACHINES, live_gateway, loopback_tls
+from gateway_fixture import MACHINES, desktop_auth, live_gateway, loopback_tls
+from test_publish_api import claim, session_report, video
 from test_releases import TARGET, manifest, poll, post, progress, session
 
 
 def worker(gateway, machine, *, slots=1, target=TARGET):
     sid = str(uuid4())
     report = {
-        "sessionId": sid, "mode": "worker", "release": "0.1.0", "cliRelease": "0.1.0",
-        "preparedStarts": True, "capacity": 1, "freeSlots": slots, "providers": [],
-        "capabilities": [{"platform": "tiktok", "action": "upload-video"}],
+        **session_report(sid), "freeSlots": slots,
         "installation": {"machineId": machine, "target": target, "revision": "0" * 40},
     }
     post(gateway, "/session/report", report, machine)
@@ -63,6 +62,11 @@ def test_first_report_and_ready_drive_rollout_to_last_busy_machine(gateway):
 
 def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkeypatch):
     import time
+    from datetime import datetime
+
+    def wait_past(batch):
+        deadline = datetime.fromisoformat(batch["validationDeadline"]).timestamp()
+        time.sleep(max(0, deadline - time.time() + .2))
 
     monkeypatch.setenv("GATEWAY_RELEASE_DISCONNECT_SECONDS", "2")
     a, b = MACHINES[:2]
@@ -82,11 +86,122 @@ def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkey
         poll(peer, a, batchId=original["batchId"], **old)
         renewed, = batches(peer, release)
         assert renewed["validationDeadline"] > original["validationDeadline"]
-        time.sleep(1.65)
+        wait_past(original)
         assert batches(restarted, release) == [renewed]
-        time.sleep(.65)
+        wait_past(renewed)
         expired, replacement = batches(restarted, release)
         assert expired["phase"] == "expired"
         assert replacement["replacementFor"] == original["batchId"]
         assert replacement["machineId"] == b and replacement["phase"] == "assigned"
         assert not progress(peer, a, {**release, **original}, "ready")["confirmed"]
+
+
+def test_previous_worker_cannot_claim_after_replacement(gateway):
+    machine = MACHINES[0]
+    original = worker(gateway, machine)
+    current = worker(gateway, machine)
+    task = video("current-binding-only")
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    stale = gateway.public.post("/publish-task/claim", auth=desktop_auth(machine),
+                                json={"sessionId": original["sessionId"], "waitSeconds": 0})
+    assert stale.status_code in (404, 409) or stale.json()["task"] is None
+    assert claim(gateway, current["sessionId"])["task"] == task
+
+
+def test_committed_claim_outweighs_a_delayed_free_slot_report(gateway):
+    idle, claimed = MACHINES[:2]
+    worker(gateway, idle)
+    owner = worker(gateway, claimed)
+    task = video("claimed-before-registration")
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    grant = claim(gateway, owner["sessionId"], claimed)
+    assert grant["task"] == task
+    post(gateway, "/session/report", owner, claimed)
+    release = register(gateway, manifest())
+    batch, = batches(gateway, release)
+    assert batch["machineId"] == idle
+    status = gateway.internal.get("/internal/occurrences/" + task["workflowId"]).json()
+    assert status["sessionId"] == owner["sessionId"] and status["state"] == "claimed"
+
+
+def test_late_defect_immediately_rechecks_available_approved_catchup(gateway):
+    a, b = MACHINES[:2]
+    worker(gateway, a)
+    good = register(gateway, manifest())
+    initial = {**good, **good["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        progress(gateway, a, initial, phase)
+    sid = session(gateway, a, initial, "worker", releaseCheckConfigured=False)
+    assert progress(gateway, a, initial, "ready", sessionId=sid)["confirmed"]
+
+    bad = register(gateway, manifest("2" * 40))
+    trial = {**bad, **bad["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        progress(gateway, a, trial, phase)
+    sid = session(gateway, a, trial, "worker", releaseCheckConfigured=False)
+    assert progress(gateway, a, trial, "ready", sessionId=sid)["confirmed"]
+    worker(gateway, b)
+    assert batches(gateway, bad)[-1]["phase"] == "assigned"
+    progress(gateway, a, trial, "defect", reason="late paired runtime failure")
+    assert batches(gateway, bad)[-1]["phase"] == "paused"
+    catchup = batches(gateway, good)[-1]
+    assert catchup["machineId"] == b and catchup["phase"] == "assigned"
+
+
+def test_concurrent_releases_keep_only_latest_pin_even_when_older_registration_replays(gateway_env):
+    with live_gateway() as a, live_gateway() as b:
+        worker(a, MACHINES[0])
+        worker(b, MACHINES[1], target="windows-x86_64")
+        with ThreadPoolExecutor(2) as pool:
+            releases = list(pool.map(register, (a, b), (manifest(), manifest("2" * 40))))
+        statuses = [register(b, manifest(r["revision"])) for r in releases]
+        latest, = [r for r in statuses if not r["superseded"]]
+        retired, = [r for r in statuses if r["superseded"]]
+        assert all(batch["phase"] == "superseded" for batch in retired["batches"])
+        active, = latest["batches"]
+        assert active["phase"] == "assigned"
+        assert batches(a, latest) == [active]
+
+
+def test_wrong_target_cannot_renew_or_redirect_an_existing_assignment(gateway):
+    machine = MACHINES[0]
+    report = worker(gateway, machine)
+    release = register(gateway, manifest())
+    assignment = {**release, **release["batches"][0]}
+    wrong = poll(gateway, machine, sessionId=report["sessionId"], revision="0" * 40,
+                 target="windows-x86_64", batchId=assignment["batchId"])
+    assert wrong["assignment"] is None
+    assert batches(gateway, release) == release["batches"]
+    assert progress(gateway, machine, assignment, "draining")["active"]
+
+
+def test_migrated_registration_recovers_and_expires_without_any_worker(gateway_env, monkeypatch):
+    import time
+
+    import psycopg
+
+    from sau_gateway.database import downgrade, migrate
+
+    monkeypatch.setenv("GATEWAY_RELEASE_DISCONNECT_SECONDS", "2")
+    with live_gateway() as initial:
+        for machine in MACHINES[:2]:
+            assert poll(initial, machine)["assignment"] is None
+
+    # Reproduce a registration from the previous schema committed before
+    # discovery, with neither a valid Worker nor a notification producer.
+    downgrade(gateway_env, "0004_live_session_commands")
+    release_id = uuid4()
+    with psycopg.connect(gateway_env) as db:
+        db.execute(
+            "INSERT INTO desktop_release (release_id, revision, version) VALUES (%s, %s, '0.1.0')",
+            (release_id, "1" * 40),
+        )
+    migrate(gateway_env)
+    with live_gateway() as restarted:
+        release = {"releaseId": str(release_id)}
+        first, = batches(restarted, release)
+        assert first["phase"] == "assigned"
+        time.sleep(2.25)
+        expired, second = batches(restarted, release)
+        assert expired["phase"] == "expired"
+        assert second["machineId"] != first["machineId"] and second["phase"] == "assigned"

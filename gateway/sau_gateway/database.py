@@ -108,7 +108,7 @@ def _adopt_legacy_sql_schema(conn, cfg: Config) -> None:
             )
         # Retire every legacy ZIP release before adopting the source-pull schema.
         # Otherwise approved_release() keeps selecting an unbuildable old pin and
-        # next_batch() excludes new desktops behind its ready batch.
+        # the scheduler excludes new desktops behind its ready batch.
         conn.execute(
             text(
                 "UPDATE desktop_release SET superseded = true, "
