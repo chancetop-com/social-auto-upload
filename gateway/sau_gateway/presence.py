@@ -125,7 +125,7 @@ return now
 
 _REVOKE = """
 local current = redis.call('HGET', KEYS[5], 'stamp')
-if current and ARGV[2] <= current then return 0 end
+if current and ARGV[2] < current then return 0 end
 redis.call('HSET', KEYS[5], 'session', '', 'stamp', ARGV[2])
 redis.call('EXPIRE', KEYS[5], ARGV[3])
 redis.call('ZREM', KEYS[1], ARGV[1])
@@ -250,8 +250,10 @@ class Presence:
             try:
                 self._revoke(keys=self._keys(session_id, client_id),
                              args=[str(session_id), stamp.isoformat(), self.online_seconds()])
+                return True
             except (OSError, RedisError):
                 self._invalidate(session_id, stamp.isoformat())
+                return False
 
     def heartbeat(self, body, client_id):
         if self.redis is None:
@@ -285,6 +287,13 @@ class Presence:
             except (OSError, RedisError, ValueError):
                 self.index.failed()
         return None, None
+
+    def pair_online(self, session_id, machine_id):
+        # A claim or returned slot only restores the Worker. A Supervisor
+        # discovery only restores the installation. Either may have lapsed.
+        if self.redis is None:
+            return None
+        return self.session(session_id) is not None and self.installation(machine_id) is not None
 
     def session(self, session_id):
         contact, online = self.contact(self.sessions, session_id)

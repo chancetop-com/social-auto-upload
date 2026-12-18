@@ -94,6 +94,10 @@ class AuthSession(Base):
 
 class DesktopSession(Base):
     __tablename__ = "desktop_session"
+    __table_args__ = (Index("pending_session_invalidations", "session_id",
+                            postgresql_where=text("invalidation_pending")),)
+
+    invalidation_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
 
     session_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
     client_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
@@ -231,6 +235,7 @@ class DesktopRelease(Base):
 
 
 class DesktopInstallation(Base):
+    binding_revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     presence_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __tablename__ = "desktop_installation"
 

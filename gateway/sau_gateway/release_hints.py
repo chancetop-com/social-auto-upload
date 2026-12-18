@@ -69,7 +69,7 @@ class ReleaseHints:
                         and state.batch_id and state.deadline > state.now):
                     # A peer can still be holding this session's poll. Relay a
                     # missed commit once, never on a normal TTL refresh.
-                    self.rollout.notify(state.machine_id, state.session_id, state.batch_id, state.sequence)
+                    self.rollout.notify(state)
                 self.sequence = max(sequence, state.sequence)
                 self.backoff = 1
                 self.state = state

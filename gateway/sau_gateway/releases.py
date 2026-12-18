@@ -97,7 +97,8 @@ def observe(db, machine_id, target, revision, session_id=None, *, previous, onli
     # In Redis mode the installation only changes on a binding/version
     # transition or a return from offline. Track that publication separately
     # from the old database-only contact clock.
-    pending = (not previous or previous["target"] != target or previous["revision"] != revision
+    pending = (not previous or previous["binding_revoked"]
+               or previous["target"] != target or previous["revision"] != revision
                or (session_id and previous["worker_session"] != session_id)
                or (not online if online is not None else
                    (previous["now"] - previous["last_seen"]).total_seconds() >= online_seconds()))
@@ -115,6 +116,7 @@ def observe(db, machine_id, target, revision, session_id=None, *, previous, onli
         set_={
             **({"last_seen": func.clock_timestamp()} if online is None else
                {"presence_due_at": stmt.excluded.presence_due_at}),
+            "binding_revoked": False,
             "target": stmt.excluded.target,
             "revision": stmt.excluded.revision,
             "worker_session": func.coalesce(
@@ -205,7 +207,8 @@ def candidate_for(db, presence):
             WHERE b.release_id = pin.release_id AND b.machine_id = m.machine_id
             ORDER BY b.created_at DESC LIMIT 1
         ) last_try ON true
-        WHERE {eligible} > clock_timestamp() - make_interval(secs => :online_seconds)
+        WHERE NOT m.binding_revoked
+          AND {eligible} > clock_timestamp() - make_interval(secs => :online_seconds)
           AND (m.revision IS NOT NULL OR approved.release_id IS NULL)
           AND (installed.release_id IS NULL OR installed.created_at < pin.created_at
                OR (rollout.release_id = installed.release_id AND last_try.phase IS DISTINCT FROM 'ready'))
@@ -220,7 +223,8 @@ def still_eligible(db, candidate):
     # Global lock -> installation -> Worker (the claim fence) -> schedule.
     # Never lock the schedule before an installation: reports update it last.
     machine = lock_installation(db, candidate["machine_id"])
-    if not machine or any(machine[k] != candidate[k] for k in ("worker_session", "target", "revision")):
+    if (not machine or machine["binding_revoked"]
+            or any(machine[k] != candidate[k] for k in ("worker_session", "target", "revision"))):
         return False
     if sid := machine["worker_session"]:
         worker = _one(db.execute(select(
@@ -420,7 +424,7 @@ def release_details(db, release_id, snapshot):
         for row in db.execute(
             text(
                 """
-                SELECT m.machine_id AS "machineId", m.target, m.revision,
+                SELECT m.machine_id AS "machineId", m.target, m.revision, m.binding_revoked,
                     m.last_seen AS "lastContactAt", m.worker_session AS "workerSessionId",
                     s.last_contact_at AS "workerLastContactAt",
                     coalesce(s.last_contact_at > clock_timestamp() -
@@ -455,6 +459,9 @@ def release_details(db, release_id, snapshot):
                         online=True if installation else (False if trusted else None),
                         workerLastContactAt=worker or node["workerLastContactAt"],
                         workerOnline=True if worker else (False if trusted else None))
+    for node in release["nodes"]:
+        if node.pop("binding_revoked"):
+            node.update(online=False, workerOnline=False)
     online = [node for node in release["nodes"] if node["online"]]
     release["onlineReady"] = bool(
         trusted and online and not release["pauseReason"] and all(n["ready"] for n in online)
@@ -513,7 +520,8 @@ class Rollout:
     def summary(self):
         with self.store.connect() as db:
             row = db.execute(text("""
-                SELECT q.sequence, q.pending, q.presence_epoch, coalesce(b.release_id, r.release_id) AS release_id,
+                SELECT EXISTS (SELECT 1 FROM desktop_session WHERE invalidation_pending) AS invalidations,
+                       q.sequence, q.pending, q.presence_epoch, coalesce(b.release_id, r.release_id) AS release_id,
                        b.batch_id, b.machine_id, m.worker_session AS session_id, b.deadline,
                        clock_timestamp() AS now,
                        CASE WHEN q.pending THEN EXISTS (
@@ -526,14 +534,33 @@ class Rollout:
             """)).mappings().one()
             fields = dict(row)
             epoch = fields.pop("presence_epoch")
+            invalidations = fields.pop("invalidations")
         if self.store.presence.redis is not None:
             self.store.presence.index.observe(epoch)
+            if invalidations:
+                self.store.flush_invalidations()
         return Summary(**fields)
 
     def watch(self, state):
         """Arm a remote assignment from a refreshed summary without rebroadcasting it."""
         with self._guard:
             if not self._closed and state.sequence > self._watched and not state.pending:
+                self._watch(state)
+
+    def watch_commit(self, sequence):
+        """A peer can exit after publishing to a fleet without Workers."""
+        with self._guard:
+            if self._closed or sequence <= self._watched:
+                return
+            try:
+                state = self.summary()
+            except Exception:
+                logging.exception("Remote release unavailable, retrying recovery")
+                self._retry()
+                return
+            if state.pending:
+                self._arm(0)
+            else:
                 self._watch(state)
 
     def _watch(self, state):
@@ -570,7 +597,7 @@ class Rollout:
                 return
         if self.notify:
             try:
-                self.notify(state.machine_id, state.session_id, state.batch_id, state.sequence)
+                self.notify(state)
             except Exception:
                 logging.exception("Release notification failed after commit")
 
@@ -661,7 +688,7 @@ def register(desktop, internal, store):
             # can install a new session, including during a switch.
             if previous and previous["target"] != body.target:
                 return {"assignment": None, "approved": None}
-            if (body.sessionId and previous and previous["worker_session"]
+            if (body.sessionId and previous
                     and (body.sessionId != previous["worker_session"] or body.revision != previous["revision"])):
                 return {"assignment": None, "approved": None}
             if body.batchId:

@@ -234,7 +234,7 @@ def create_apps(stopping: asyncio.Event):
         owner = await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id, returning_slot=True)
         status = await asyncio.to_thread(complete_transaction, body)
         if owner:
-            await asyncio.to_thread(store.presence.touch_session, body.sessionId, request.state.client_id, owner)
+            await asyncio.to_thread(store.record_contact, body.sessionId, request.state.client_id, owner)
         await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=body.sessionId))
         return status
 
@@ -291,7 +291,7 @@ def create_apps(stopping: asyncio.Event):
         owner = await asyncio.to_thread(store.require_owner, result.sessionId, request.state.client_id, returning_slot=True)
         record, capacity = await asyncio.to_thread(store.finish, result)
         if capacity.session and owner:
-            await asyncio.to_thread(store.presence.touch_session, result.sessionId, request.state.client_id, owner)
+            await asyncio.to_thread(store.record_contact, result.sessionId, request.state.client_id, owner)
             await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=result.sessionId))
         if capacity.profile:
             task = record["task"]

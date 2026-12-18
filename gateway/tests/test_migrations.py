@@ -75,7 +75,7 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert len(Base.metadata.tables) == 10
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0006_presence_epoch"
+            assert version == "0007_retire_bindings"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -173,7 +173,7 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0006_presence_epoch"
+            assert version == "0007_retire_bindings"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -218,7 +218,7 @@ def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
     with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
         command.downgrade(cfg, "base")
     with psycopg.connect(gateway_env) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
         assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
     _assert_schema_parity(gateway_env)
 
@@ -281,7 +281,7 @@ def test_downgrade_restores_the_schema_an_older_image_expects():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             assert conn.execute(
                 "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
             ).fetchone() == ("e" * 40,)
@@ -313,7 +313,7 @@ def test_migrate_from_0002_backfills_reported_at_and_downgrade_drops_it():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             contacted, reported = conn.execute(
                 "SELECT last_contact_at, reported_at FROM desktop_session WHERE session_id = %s",
                 (session_id,),
@@ -584,7 +584,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             release_columns = {
                 row[0]
                 for row in conn.execute(
@@ -779,3 +779,37 @@ async def test_reupgrade_requires_fresh_reports_even_if_the_previous_redis_index
         assert not release["batches"] and not release["onlineReady"]
         stale = retry.public.post("/session/heartbeat", auth=worker.settings.auth, json=pulse(worker, 2))
         assert stale.status_code == 409
+
+
+def test_database_only_rollback_preserves_current_contact_and_retires_previous_workers(gateway_env):
+    from gateway_fixture import MACHINES, live_gateway
+    from test_publish_api import claim
+    from test_release_schedule import worker
+
+    with live_gateway() as gateway:
+        first = worker(gateway, MACHINES[0])["sessionId"]
+        current = worker(gateway, MACHINES[0])["sessionId"]
+        revoked = worker(gateway, MACHINES[1])["sessionId"]
+        gateway.internal.post(f"/internal/sessions/{revoked}/revoke").raise_for_status()
+        assert claim(gateway, current, MACHINES[0]) is None
+        details = gateway.internal.get(f"/internal/sessions/{current}").raise_for_status().json()
+        assert details["lastContactAt"] > details["reportedAt"]
+
+    downgrade(gateway_env, "0004_live_session_commands")
+    with psycopg.connect(gateway_env) as db:
+        contacts = dict(db.execute("""
+            SELECT session_id::text, last_contact_at FROM desktop_session
+            WHERE last_contact_at > clock_timestamp() - interval '90 seconds'
+        """))
+        assert first not in contacts and revoked not in contacts
+        assert contacts[current].isoformat() == details["lastContactAt"].replace("Z", "+00:00")
+
+    _upgrade(gateway_env, "0006_presence_epoch")
+    migrate(gateway_env)
+    _assert_schema_parity(gateway_env)
+    with live_gateway() as upgraded:
+        release = upgraded.internal.post("/internal/releases", json={
+            "revision": "1" * 40, "version": "0.1.0",
+        }).raise_for_status().json()
+        selected, = release["batches"]
+        assert selected["machineId"] == MACHINES[0]
