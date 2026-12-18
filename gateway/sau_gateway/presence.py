@@ -11,6 +11,8 @@ from uuid import UUID
 
 from redis.exceptions import RedisError
 
+from .presence_index import Index
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -18,6 +20,7 @@ class Snapshot:
     sessions: dict[UUID, datetime]
     installations: dict[UUID, datetime]
     confirmed: dict[UUID, datetime]
+    epoch: int = 0
 
 
 def _instant(score):
@@ -56,6 +59,7 @@ local paired, stamp, previous = ARGV[5], ARGV[6], ARGV[7]
 -- supersede a newer installation generation.
 local committed = redis.call('HGET', KEYS[4], 'stamp')
 if committed and stamp <= committed then return 0 end
+redis.call('HSET', KEYS[4], 'epoch', ARGV[#ARGV])
 if paired == '1' then
     local generation = redis.call('HGET', KEYS[5], 'stamp')
     if generation and stamp <= generation then return 0 end
@@ -74,7 +78,7 @@ return 1
 _HEARTBEAT = _CONTACT + """
 local owner, snapshot, paired, stamp, confirmed, last, lastVersion = unpack(
     redis.call('HMGET', KEYS[4], 'device', 'version', 'paired', 'stamp', 'confirmed', 'seq', 'seqVersion'))
-if not owner then return 0 end
+if not owner or redis.call('HGET', KEYS[4], 'epoch') ~= ARGV[#ARGV] then return 0 end
 if owner ~= device then return -1 end
 if version ~= snapshot or not stamp or stamp <= ARGV[6] then return 0 end
 if not confirmed or confirmed ~= redis.call('HGET', KEYS[2], sid) then return 0 end
@@ -108,7 +112,7 @@ return 1
 _TOUCH_INSTALLATION = """
 local clock = redis.call('TIME')
 local now = clock[1] .. string.format('%06d', clock[2])
-redis.call('ZADD', KEYS[1], 'GT', now, ARGV[1])
+redis.call('ZADD', KEYS[3], 'GT', now, ARGV[1])
 return now
 """
 
@@ -140,7 +144,7 @@ return math.max(prune(KEYS[1], KEYS[2]), prune(KEYS[3]))
 
 
 class Presence:
-    def __init__(self, redis, online_seconds):
+    def __init__(self, store, redis, online_seconds):
         self.redis = redis
         # A failed post-commit write can leave the previous snapshot in Redis.
         # Retain the commit watermark locally until it expires or is replaced.
@@ -154,12 +158,18 @@ class Presence:
         self.confirmed = self.prefix + "confirmed"
         self.installations = self.prefix + "installations"
         if redis is not None:
-            self._bind = redis.register_script(_BIND)
-            self._heartbeat = redis.register_script(_HEARTBEAT)
-            self._revoke = redis.register_script(_REVOKE)
-            self._touch_session = redis.register_script(_TOUCH_SESSION)
-            self._touch_installation = redis.register_script(_TOUCH_INSTALLATION)
-            self._prune = redis.register_script(_PRUNE)
+            self.index = Index(store, redis, [self.sessions, self.confirmed, self.installations,
+                                              self.prefix + "index"], online_seconds)
+            try:
+                self.index.ensure()
+            except (RedisError, OSError):
+                self.index.failed()
+            self._bind = self.index.script(_BIND, report=True)
+            self._heartbeat = self.index.script(_HEARTBEAT)
+            self._revoke = self.index.script(_REVOKE)
+            self._touch_session = self.index.script(_TOUCH_SESSION)
+            self._touch_installation = self.index.script(_TOUCH_INSTALLATION)
+            self._prune = self.index.script(_PRUNE)
 
     async def cleanup(self):
         delay = min(30, self.online_seconds())
@@ -210,7 +220,7 @@ class Presence:
         """Record an accepted, committed Supervisor contact independently of the Worker."""
         if self.redis is not None:
             try:
-                return _instant(self._touch_installation(keys=[self.installations], args=[str(machine_id)]))
+                return _instant(self._touch_installation(keys=[self.sessions, self.confirmed, self.installations], args=[str(machine_id)]))
             except (OSError, RedisError, ValueError):
                 pass
         return None
@@ -249,14 +259,20 @@ class Presence:
         """Return last evidence and tri-state online status using the same clock as writes."""
         if self.redis is not None:
             try:
+                if self.index._delay or self.index.epoch < self.index._floor:
+                    self.index.ensure()
                 with self.redis.pipeline() as pipe:
-                    score, (seconds, micros) = pipe.zscore(index, str(identifier)).time().execute()
+                    score, (seconds, micros), current = (
+                        pipe.zscore(index, str(identifier)).time().hget(self.index.keys[-1], "epoch").execute())
+                if current != str(self.index.epoch).encode():
+                    self.index.ensure()
+                    return None, None
                 if score is not None:
                     cutoff = (seconds - self.online_seconds()) * 1_000_000 + micros
                     return _instant(score), score > cutoff
                 return None, False
             except (OSError, RedisError, ValueError):
-                pass
+                self.index.failed()
         return None, None
 
     def session(self, session_id):
@@ -280,6 +296,8 @@ class Presence:
     def snapshot(self):
         if self.redis is not None:
             try:
+                start = self.index.ensure()
+                epoch = self.index.epoch
                 seconds, micros = self.redis.time()
                 cutoff = (seconds - self.online_seconds()) * 1_000_000 + micros
                 sessions = self._online(self.sessions, cutoff)
@@ -290,7 +308,15 @@ class Presence:
                     page = ids[offset:offset + 256]
                     scores = self.redis.hmget(self.confirmed, [str(sid) for sid in page])
                     confirmed.update({sid: _instant(score) for sid, score in zip(page, scores) if score})
-                return Snapshot(True, sessions, installations, confirmed)
+                if self.index.inspected() is None or self.index.epoch != epoch:
+                    return Snapshot(False, {}, {}, {})
+                if start and start <= cutoff:
+                    sample = Snapshot(False, sessions, installations, confirmed, epoch)
+                    with self.index.store.connect() as db:
+                        complete = self.index.published(db, sample, self.online_seconds())
+                    if complete and self.index.complete(epoch):
+                        start = 0
+                return Snapshot(not start, sessions, installations, confirmed, epoch)
             except (OSError, RedisError, ValueError):
-                pass
+                self.index.failed()
         return Snapshot(False, {}, {}, {})

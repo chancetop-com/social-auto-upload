@@ -204,7 +204,7 @@ class Store:
         self.dsn = dsn
         self.engine = build_engine(dsn)
         self.session_cache = SessionCache()
-        self.presence = Presence(self.session_cache.redis, releases.online_seconds)
+        self.presence = Presence(self, self.session_cache.redis, releases.online_seconds)
         self.lease_policy = leases.LeasePolicy.from_env()
         self.claim_seconds = int(os.environ.get("GATEWAY_CLAIM_TIMEOUT_SECONDS", 1800))
         self.result_seconds = int(os.environ.get("GATEWAY_RESULT_TIMEOUT_SECONDS", 1800))
@@ -337,8 +337,16 @@ class Store:
         return row
 
     def report(self, session, client_id):
+        if self.presence.redis is None:
+            return self._report(session, client_id)
+        with self.presence.index.admission(client_id):
+            return self._report(session, client_id)
+
+    def _report(self, session, client_id):
+        install = session.installation if session.mode == "worker" else None
+        online = (self.presence.session(session.sessionId) is not None
+                  if install and self.presence.redis is not None else None)
         with self.connect() as db:
-            install = session.installation if session.mode == "worker" else None
             previous_installation = self._lock_installation(db, install, session.sessionId) if install else None
             current = previous_installation["worker_session"] if previous_installation else None
             pending = False
@@ -414,7 +422,7 @@ class Store:
                     install.target,
                     install.revision,
                     session.sessionId,
-                    previous=previous_installation,
+                    previous=previous_installation, online=online, reported_at=result["lastContactAt"],
                 )
         enabled = self.presence.bind(session, client_id, result["lastContactAt"], current)
         if pending:

@@ -231,6 +231,7 @@ class DesktopRelease(Base):
 
 
 class DesktopInstallation(Base):
+    presence_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __tablename__ = "desktop_installation"
 
     machine_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
@@ -247,6 +248,7 @@ class DesktopInstallation(Base):
 class DesktopReleaseSchedule(Base):
     __tablename__ = "desktop_release_schedule"
 
+    presence_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     singleton: Mapped[bool] = mapped_column(Boolean, primary_key=True)
     sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
     pending: Mapped[bool] = mapped_column(Boolean, nullable=False)

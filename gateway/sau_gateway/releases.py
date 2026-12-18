@@ -13,6 +13,7 @@ from sqlalchemy import bindparam, case, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 
 from . import leases
+from .presence_index import Index
 from .models import DesktopTarget as Target, Identifier, ReleaseSha as Sha, WireModel
 from .schema import (
     DesktopInstallation,
@@ -91,9 +92,19 @@ def lock_installation(db, machine_id):
     ))
 
 
-def observe(db, machine_id, target, revision, session_id=None, *, previous):
+def observe(db, machine_id, target, revision, session_id=None, *, previous, online=None, reported_at=None):
     """Record an authenticated installation, without renewing any grant."""
+    # In Redis mode the installation only changes on a binding/version
+    # transition or a return from offline. Track that publication separately
+    # from the old database-only contact clock.
+    pending = (not previous or previous["target"] != target or previous["revision"] != revision
+               or (session_id and previous["worker_session"] != session_id)
+               or (not online if online is not None else
+                   (previous["now"] - previous["last_seen"]).total_seconds() >= online_seconds()))
+    if not pending and online is not None:
+        return False
     stmt = pg_insert(DesktopInstallation).values(
+        presence_due_at=(reported_at or func.clock_timestamp()) if online is not None else None,
         machine_id=machine_id,
         target=target,
         revision=revision,
@@ -102,7 +113,8 @@ def observe(db, machine_id, target, revision, session_id=None, *, previous):
     stmt = stmt.on_conflict_do_update(
         index_elements=[DesktopInstallation.machine_id],
         set_={
-            "last_seen": func.clock_timestamp(),
+            **({"last_seen": func.clock_timestamp()} if online is None else
+               {"presence_due_at": stmt.excluded.presence_due_at}),
             "target": stmt.excluded.target,
             "revision": stmt.excluded.revision,
             "worker_session": func.coalesce(
@@ -111,9 +123,7 @@ def observe(db, machine_id, target, revision, session_id=None, *, previous):
         },
     )
     db.execute(stmt)
-    if (not previous or previous["target"] != target or previous["revision"] != revision
-            or (session_id and previous["worker_session"] != session_id)
-            or (previous["now"] - previous["last_seen"]).total_seconds() >= online_seconds()):
+    if pending:
         request_schedule(db)
         return True
     return False
@@ -148,7 +158,29 @@ def approved_release(db, target):
     )
 
 
-def candidate_for(db):
+def published(db, presence):
+    return presence is None or (presence.trusted and Index.published(db, presence, online_seconds()))
+
+
+def candidate_for(db, presence):
+    if presence is None:  # Local mode
+        join = ""
+        seen = "m.last_seen"
+        eligible = seen
+        args = {}
+    else:
+        join = '''
+            JOIN unnest(CAST(:machines AS uuid[]), CAST(:contact AS timestamptz[]))
+                AS device(machine_id, contact) ON device.machine_id = m.machine_id
+            LEFT JOIN unnest(CAST(:sessions AS uuid[]), CAST(:seen AS timestamptz[]))
+                AS worker(session_id, seen) ON worker.session_id = m.worker_session
+        '''
+        seen = "device.contact"
+        eligible = '''CASE WHEN m.worker_session IS NULL THEN device.contact
+                            WHEN worker.seen IS NOT NULL THEN least(device.contact, worker.seen) END'''
+        args = {"machines": list(presence.installations), "contact": list(presence.installations.values()),
+                "sessions": list(presence.sessions), "seen": list(presence.sessions.values())}
+
     # Rank in the database, returning just one row to the dispatcher. Approved
     # pins apply per platform only when the current rollout is unavailable.
     return _one(db.execute(text(f"""
@@ -158,9 +190,10 @@ def candidate_for(db):
             WHERE b.phase = 'ready' AND r.pause_reason IS NULL
             ORDER BY b.target, r.created_at DESC
         )
-        SELECT m.*, pin.release_id, s.reported_at, s.report->>'freeSlots' AS slots,
+        SELECT m.*, {eligible} AS eligible_at, pin.release_id, s.reported_at, s.report->>'freeSlots' AS slots,
                commands.occupied
         FROM desktop_installation m
+        {join}
         LEFT JOIN desktop_session s ON s.session_id = m.worker_session
         CROSS JOIN LATERAL ({leases.OCCUPIED_SLOTS.format(session="s.session_id")}) commands(occupied)
         LEFT JOIN desktop_release installed ON installed.revision = m.revision
@@ -172,15 +205,15 @@ def candidate_for(db):
             WHERE b.release_id = pin.release_id AND b.machine_id = m.machine_id
             ORDER BY b.created_at DESC LIMIT 1
         ) last_try ON true
-        WHERE m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds)
+        WHERE {eligible} > clock_timestamp() - make_interval(secs => :online_seconds)
           AND (m.revision IS NOT NULL OR approved.release_id IS NULL)
           AND (installed.release_id IS NULL OR installed.created_at < pin.created_at
                OR (rollout.release_id = installed.release_id AND last_try.phase IS DISTINCT FROM 'ready'))
         ORDER BY last_try.phase IS NOT NULL,
                  (coalesce((s.report->>'freeSlots')::int < (s.report->>'capacity')::int, false)
                   OR commands.occupied > 0),
-                 m.last_seen DESC, m.machine_id LIMIT 1
-    """), {"online_seconds": online_seconds()}))
+                 {seen} DESC, m.machine_id LIMIT 1
+    """), {**args, "online_seconds": online_seconds()}))
 
 
 def still_eligible(db, candidate):
@@ -205,7 +238,7 @@ def still_eligible(db, candidate):
         DesktopRelease.release_id == candidate["release_id"],
         DesktopRelease.pause_reason.is_(None),
         ~select(1).where(DesktopReleaseBatch.phase.in_(ACTIVE)).exists(),
-        func.clock_timestamp() < machine["last_seen"] + func.make_interval(
+        func.clock_timestamp() < candidate["eligible_at"] + func.make_interval(
             0, 0, 0, 0, 0, 0, online_seconds()
         ),
     )) is not None
@@ -242,7 +275,7 @@ def assign(db, candidate):
     )
 
 
-def evidence(db, batch, release, body):
+def evidence(db, batch, release, body, contact):
     expected = {
         "machineId": str(batch["machine_id"]),
         "target": batch["target"],
@@ -259,7 +292,8 @@ def evidence(db, batch, release, body):
             WHERE worker.session_id = :worker_session_id
               AND worker.session_id IS DISTINCT FROM :prior_session
               AND worker.first_seen_at >= :batch_created_at
-              AND worker.last_contact_at > clock_timestamp() - make_interval(secs => :online_seconds)
+              AND coalesce(CAST(:contact AS timestamptz), worker.reported_at) >
+                  clock_timestamp() - make_interval(secs => :online_seconds)
               AND worker.client_id = :machine_id AND worker.report->>'mode' = 'worker'
               AND worker.report->'installation' = :expected
               AND worker.report->>'release' = :version AND worker.report->>'cliRelease' = :version
@@ -293,6 +327,7 @@ def evidence(db, batch, release, body):
             "skip_requested": body.checkWorkflowId is None,
             "check_workflow_id": body.checkWorkflowId,
             "worker_session_id": body.sessionId,
+            "contact": contact,
             "prior_session": batch["prior_session"],
             "batch_created_at": batch["created_at"],
             "switched_at": batch["switched_at"],
@@ -347,7 +382,13 @@ def blocked_claim(db, session):
     return db.scalar(select(~current | assigned))
 
 
-def details(db, release_id):
+def details(store, release_id):
+    snapshot = store.presence.snapshot() if store.presence.redis is not None else None
+    with store.connect() as db:
+        return release_details(db, release_id, snapshot)
+
+
+def release_details(db, release_id, snapshot):
     release = _one(
         db.execute(
             select(
@@ -387,7 +428,10 @@ def details(db, release_id):
             text(
                 """
                 SELECT m.machine_id AS "machineId", m.target, m.revision,
-                    m.last_seen AS "lastContactAt",
+                    m.last_seen AS "lastContactAt", m.worker_session AS "workerSessionId",
+                    s.last_contact_at AS "workerLastContactAt",
+                    coalesce(s.last_contact_at > clock_timestamp() -
+                             make_interval(secs => :online_seconds), false) AS "workerOnline",
                     m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds) AS online,
                     s.report->'capabilities' AS capabilities, s.report->>'release' AS version,
                     coalesce(m.revision = :revision AND b.phase = 'ready', false) AS ready
@@ -408,9 +452,19 @@ def details(db, release_id):
             },
         ).mappings()
     ]
+    trusted = published(db, snapshot)
+    release["presenceStatus"] = "ready" if trusted else ("rebuilding" if snapshot.epoch else "unknown")
+    if snapshot is not None:
+        for node in release["nodes"]:
+            installation = snapshot.installations.get(node["machineId"])
+            worker = snapshot.sessions.get(node["workerSessionId"])
+            node.update(lastContactAt=installation or node["lastContactAt"],
+                        online=True if installation else (False if trusted else None),
+                        workerLastContactAt=worker or node["workerLastContactAt"],
+                        workerOnline=True if worker else (False if trusted else None))
     online = [node for node in release["nodes"] if node["online"]]
     release["onlineReady"] = bool(
-        online and not release["pauseReason"] and all(n["ready"] for n in online)
+        trusted and online and not release["pauseReason"] and all(n["ready"] for n in online)
     )
     return release
 
@@ -465,7 +519,7 @@ class Rollout:
     def summary(self):
         with self.store.connect() as db:
             row = db.execute(text("""
-                SELECT q.sequence, q.pending, coalesce(b.release_id, r.release_id) AS release_id,
+                SELECT q.sequence, q.pending, q.presence_epoch, coalesce(b.release_id, r.release_id) AS release_id,
                        b.batch_id, b.machine_id, m.worker_session AS session_id, b.deadline,
                        clock_timestamp() AS now
                 FROM desktop_release_schedule q
@@ -473,7 +527,11 @@ class Rollout:
                 LEFT JOIN desktop_release_batch b ON b.phase IN ('assigned','draining','staging','switched')
                 LEFT JOIN desktop_installation m ON m.machine_id = b.machine_id
             """)).mappings().one()
-            return Summary(**row)
+            fields = dict(row)
+            epoch = fields.pop("presence_epoch")
+        if self.store.presence.redis is not None:
+            self.store.presence.index.observe(epoch)
+        return Summary(**fields)
 
     def watch(self, state):
         """Arm a remote assignment from a refreshed summary without rebroadcasting it."""
@@ -525,14 +583,20 @@ class Rollout:
                     DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending,
                 ).values(pending=False))
             return
+        presence = self.store.presence.snapshot() if self.store.presence.redis is not None else None
+        if presence is not None and not presence.trusted:
+            return
         with self.store.connect() as db:
-            candidate = candidate_for(db)
+            if not published(db, presence):
+                return
+            candidate = candidate_for(db, presence)
         with self.store.connect() as db:
             current_lock(db)
             if candidate and not still_eligible(db, candidate):
                 return
             if not db.execute(update(DesktopReleaseSchedule).where(
-                DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending
+                DesktopReleaseSchedule.sequence == state.sequence, DesktopReleaseSchedule.pending,
+                DesktopReleaseSchedule.presence_epoch == presence.epoch if presence is not None else True,
             ).values(pending=False, sequence=state.sequence + 1)).rowcount:
                 return
             if candidate:
@@ -580,18 +644,18 @@ def register(desktop, internal, store):
                 request_schedule(db)
         if not installed:
             store.rollout.recover()
-        with store.connect() as db:
-            return details(db, release_id)
+        return details(store, release_id)
 
     @internal.get("/internal/releases/{release_id}")
     def status(release_id: UUID):
-        with store.connect() as db:
-            return details(db, release_id)
+        return details(store, release_id)
 
     @desktop.post("/session/release/discover")
     def discover(body: Discovery, request: Request):
         if body.machineId != request.state.client_id:
             raise HTTPException(403, "Installation belongs to another client")
+        online = (store.presence.installation(body.machineId) is not None
+                  if store.presence.redis is not None else None)
         with store.connect() as db:
             previous = lock_installation(db, body.machineId)
             # Discovery can never transfer a Worker binding. Only accepted reports
@@ -612,7 +676,8 @@ def register(desktop, internal, store):
                     0, 0, 0, 0, 0, 0, disconnect_seconds()
                 )))
             # Take the schedule row last, after any batch update.
-            pending = observe(db, body.machineId, body.target, body.revision, previous=previous)
+            pending = observe(db, body.machineId, body.target, body.revision, previous=previous, online=online)
+        store.presence.touch_installation(body.machineId)
         if pending:
             store.rollout.recover()
         with store.connect() as db:
@@ -643,14 +708,19 @@ def register(desktop, internal, store):
     def progress(body: Progress, request: Request):
         if body.machineId != request.state.client_id:
             raise HTTPException(403, "Installation belongs to another client")
+        contact = None
+        if body.phase == "ready" and body.sessionId and store.presence.redis is not None:
+            contact = store.presence.session(body.sessionId)
         with store.connect() as db:
-            decision = record_progress(db, body)
-            if decision.contact:
+            decision = record_progress(db, body, contact)
+            if decision.contact and store.presence.redis is None:
                 db.execute(update(DesktopInstallation).where(
                     DesktopInstallation.machine_id == body.machineId
                 ).values(last_seen=func.clock_timestamp()))
             if decision.schedule:
                 request_schedule(db)
+        if decision.contact:
+            store.presence.touch_installation(body.machineId)
         if decision.schedule:
             store.rollout.recover()
         return {"active": decision.active, "confirmed": decision.confirmed}
@@ -664,7 +734,7 @@ class ProgressDecision:
     contact: bool = False
 
 
-def record_progress(db, body):
+def record_progress(db, body, contact):
     current_lock(db)
     machine = lock_installation(db, body.machineId)
     batch = _one(db.execute(select(*DesktopReleaseBatch.__table__.columns).where(
@@ -705,7 +775,7 @@ def record_progress(db, body):
         return ProgressDecision()
     changes = {}
     if body.phase == "ready":
-        if batch["phase"] != "switched" or not evidence(db, batch, release, body):
+        if batch["phase"] != "switched" or not evidence(db, batch, release, body, contact):
             return ProgressDecision(active=True)
         changes.update(confirmed_session=body.sessionId, check_workflow=body.checkWorkflowId)
     else:
