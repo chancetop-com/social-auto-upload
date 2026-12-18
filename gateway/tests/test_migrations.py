@@ -75,7 +75,7 @@ def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
             assert len(Base.metadata.tables) == 10
             assert set(Base.metadata.tables.keys()) <= tables
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0005_release_schedule"
+            assert version == "0006_presence_epoch"
 
         engine = build_engine(dsn, null_pool=True)
         try:
@@ -173,7 +173,7 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
 
         with psycopg.connect(dsn) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0005_release_schedule"
+            assert version == "0006_presence_epoch"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -218,7 +218,7 @@ def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
     with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
         command.downgrade(cfg, "base")
     with psycopg.connect(gateway_env) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
         assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
     _assert_schema_parity(gateway_env)
 
@@ -281,7 +281,7 @@ def test_downgrade_restores_the_schema_an_older_image_expects():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
             assert conn.execute(
                 "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
             ).fetchone() == ("e" * 40,)
@@ -313,7 +313,7 @@ def test_migrate_from_0002_backfills_reported_at_and_downgrade_drops_it():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
             contacted, reported = conn.execute(
                 "SELECT last_contact_at, reported_at FROM desktop_session WHERE session_id = %s",
                 (session_id,),
@@ -584,7 +584,7 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_release_schedule"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_presence_epoch"
             release_columns = {
                 row[0]
                 for row in conn.execute(
