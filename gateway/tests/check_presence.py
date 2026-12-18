@@ -29,6 +29,7 @@ def validate_batch(run):
 
 
 def validate_duration(run):
+    assert not run.get("interrupted"), run["interrupted"]
     n, mode, elapsed = run["nodes"], run["mode"], run["elapsed_s"]
     assert elapsed >= run["duration"] >= 180 and run["warm_s"] >= 30
     assert run["remaining_waiters"] == run["remaining_connections"] == run["evictions"] == 0

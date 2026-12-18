@@ -3,15 +3,19 @@
 import asyncio
 import multiprocessing
 import time
+import ssl
+from contextlib import AsyncExitStack, asynccontextmanager
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+import httpx
 import psycopg
 from gateway_fixture import live_gateway
 from measure_presence import (
     CLAIM,
     DISCOVER,
     HEARTBEAT,
+    LIMIT,
     REPORT,
     Observe,
     now,
@@ -142,6 +146,25 @@ async def cancel_polls(polls, metrics):
     await released(metrics)
 
 
+@asynccontextmanager
+async def client_pools(workers, count, dispatch, sample):
+    """One event loop, same total socket budget, smaller independent HTTP/1.1 queues."""
+    async with AsyncExitStack() as cleanup:
+        if count > 1:
+            await dispatch.client.aclose()
+            context = ssl.create_default_context(cafile=dispatch.tls[0])
+            for i in range(count):
+                members = workers[i::count]
+                limit = len(members) + LIMIT // count + int(i < LIMIT % count)
+                limits = httpx.Limits(max_connections=limit, max_keepalive_connections=limit, keepalive_expiry=2)
+                client = await cleanup.enter_async_context(
+                    httpx.AsyncClient(verify=context, trust_env=False, limits=limits))
+                sample.attach_worker(client)
+                for worker in members:
+                    worker.client = client
+        yield
+
+
 async def sustained(sample, workers, args):
     """One real signed poll per node. Only the old install monitor waits after each reply."""
     m = sample.m
@@ -151,17 +174,31 @@ async def sustained(sample, workers, args):
     async def stream(worker, path, offset):
         due = start + offset
         sequence = 3  # warm() uses 1 and 2
+        last_ack = None
         while True:
             await asyncio.sleep(max(0, due - now()))
+            sent = now()
+            try:
+                if path == CLAIM:
+                    assert await worker.claim() is None
+                else:
+                    await send(worker, path, sequence)
+            except httpx.HTTPError as error:
+                # Keep the original request deadline. Retain an interrupted
+                # interval and its counters, never silently drop a failed node.
+                failed = {"path": path, "error": type(error).__name__,
+                          "schedule_delay_s": round(sent - due, 3), "http_s": round(now() - sent, 3),
+                          "since_ack_s": round(now() - last_ack, 3) if last_ack is not None else None}
+                if isinstance(error, httpx.HTTPStatusError):
+                    failed["status"] = error.response.status_code
+                return failed
+            last_ack = now()
+            sequence += 1
             if path == CLAIM:
-                assert await worker.claim() is None
-                due = now()
+                due = last_ack
             elif path == DISCOVER:
-                await send(worker, path, sequence)
-                due = now() + 5
+                due = last_ack + 5
             else:
-                await send(worker, path, sequence)
-                sequence += 1
                 due += 30
 
     try:
@@ -179,10 +216,14 @@ async def sustained(sample, workers, args):
             parked, held = m.waiters, m.checked_out
             sample.begin()
         done, _ = await asyncio.wait(tasks, timeout=args.duration, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
+        failures = [task.result() for task in done]
         with m.lock:
             result = sample.finish()
+        if failures:
+            result["interrupted"] = failures
+        if m.trace_heartbeats:
+            result["server_max_heartbeat_gap_s"] = max(m.heartbeat_gaps, default=0)
+            result["server_heartbeat_failures"] = m.heartbeat_errors[:]
     finally:
         await cancel_polls(tasks, m)
     return dict(result, initial_waiters=parked, initial_connections=held, warm_s=round(sample.start - start, 3),
@@ -231,8 +272,10 @@ async def replay(dispatch, workers, pg, cache, args, verify):
             monitor = asyncio.create_task(m.sample_resources(sampler, stop))
             try:
                 if args.duration:
-                    result = await sustained(sample, workers, args)
-                    verify()
+                    async with client_pools(workers, args.client_pools, dispatch, sample):
+                        result = await sustained(sample, workers, args)
+                    if "interrupted" not in result:
+                        verify()
                 elif args.mode == "fault":
                     result = await fault(sample, workers, dispatch, verify)
                 elif args.mode == "load":
@@ -508,11 +551,8 @@ async def load(sample, workers, dispatch):
 
 async def fault(sample, workers, dispatch, status):
     """Interrupt only this fixture's TLS sockets. No shared cache or pubsub mutation."""
-    import ssl
     import sys
-    from contextlib import AsyncExitStack, redirect_stdout
-
-    import httpx
+    from contextlib import redirect_stdout
 
     result = {}
     m = sample.m
@@ -563,13 +603,11 @@ async def fault(sample, workers, dispatch, status):
 
 
 async def rebuild(sample, workers, dispatch, status):
-    from contextlib import asynccontextmanager
     from os import environ
     from threading import Event
     from unittest.mock import patch
     from uuid import uuid4
 
-    import httpx
     from redis.asyncio import Redis
 
     # A cold namespace simulates cache loss in our private lab. Gate only
