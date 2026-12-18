@@ -14,8 +14,9 @@ from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
 from .routing import ProfileNotice, Scope, SessionNotice, TaskNotice
 from .wakeups import Wakeups
+from .presence import WrongDevice
 from .database import Conflict, Missing, Store
-from .models import PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
+from .models import Heartbeat, PreparedStart, CheckTarget, CheckTask, Claim, CreateAuthSession, LeaseCommand, LeaseRelease, Preparation, PublishTask, Result, RevokeOccurrence, Session
 
 
 claim_log = logging.getLogger("sau_gateway.claim")
@@ -29,11 +30,15 @@ def create_apps(stopping: asyncio.Event):
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        cleanup = asyncio.create_task(store.presence.cleanup()) if store.presence.redis is not None else None
         try:
             async with wakeups.lifespan(app, store):
                 await asyncio.to_thread(store.rollout.recover)
                 yield
         finally:
+            if cleanup is not None:
+                cleanup.cancel()
+                await asyncio.gather(cleanup, return_exceptions=True)
             store.close()
 
     public = FastAPI(lifespan=lifespan, **options)
@@ -76,9 +81,25 @@ def create_apps(stopping: asyncio.Event):
             await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=session.sessionId))
         return result
 
+    @desktop.post("/session/heartbeat")
+    def heartbeat(body: Heartbeat, request: Request):
+        try:
+            reply = store.heartbeat(body, request.state.client_id)
+        except WrongDevice:
+            raise HTTPException(403, "Session belongs to another device")
+        if reply is None:
+            raise HTTPException(409, "Full session report required")
+        return reply
+
     @internal.get("/internal/sessions/{session_id}")
     def get_session(session_id: UUID):
         return store.session(session_id)
+
+    @internal.post("/internal/sessions/{session_id}/revoke")
+    async def revoke_binding(session_id: UUID):
+        if await asyncio.to_thread(store.revoke_binding, session_id):
+            await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=session_id))
+        return {"revoked": True}
 
     @internal.get("/internal/browser-windows")
     def browser_windows():
@@ -178,8 +199,10 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/publish-task/profile-lease/complete")
     async def complete(body: LeaseCommand, request: Request):
-        await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id)
+        owner = await asyncio.to_thread(store.require_owner, body.sessionId, request.state.client_id, returning_slot=True)
         status = await asyncio.to_thread(complete_transaction, body)
+        if owner:
+            await asyncio.to_thread(store.presence.touch_session, body.sessionId, request.state.client_id, owner)
         await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=body.sessionId))
         return status
 
@@ -233,9 +256,10 @@ def create_apps(stopping: asyncio.Event):
 
     @desktop.post("/publish-task/result")
     async def finish(result: Result, request: Request):
-        await asyncio.to_thread(store.require_owner, result.sessionId, request.state.client_id)
+        owner = await asyncio.to_thread(store.require_owner, result.sessionId, request.state.client_id, returning_slot=True)
         record, capacity = await asyncio.to_thread(store.finish, result)
-        if capacity.session:
+        if capacity.session and owner:
+            await asyncio.to_thread(store.presence.touch_session, result.sessionId, request.state.client_id, owner)
             await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=result.sessionId))
         if capacity.profile:
             task = record["task"]
