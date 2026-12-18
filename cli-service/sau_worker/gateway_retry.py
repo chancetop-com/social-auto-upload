@@ -42,16 +42,26 @@ class GatewayRetry:
         self.auth_attempted = False
         self.status = None
 
+    def needs_auth(self, status):
+        if status != 401 or self.auth_attempted:
+            return False
+        self.auth_attempted = True
+        return True
+
     async def failed(self, error, *, auth, client) -> float | None:
         """Seconds until the next attempt, or None to await a corrected request."""
-        self.status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
-        if self.status == 401 and not self.auth_attempted:
-            self.auth_attempted = True
+        if isinstance(error, httpx.HTTPStatusError) and self.needs_auth(error.response.status_code):
+            self.status = 401
             try:
                 await auth.reauthenticate(client, error.request)
             except httpx.HTTPError as exchange_error:
                 return await self.failed(exchange_error, auth=auth, client=client)
             return 0
+        return self.backoff(error)
+
+    def backoff(self, error) -> float | None:
+        """Shared transient delays and permanent errors after any auth exchange."""
+        self.status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
         if self.status in (400, 401, 403, 422):
             return None
         delay = random.uniform(0, self.limit)

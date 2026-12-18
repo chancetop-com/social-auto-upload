@@ -132,6 +132,10 @@ class GatewayAuth(httpx.Auth):
         response.raise_for_status()
         self._accept_session(response)
 
+    def refresh_on_next_request(self):
+        """Re-exchange the saved token on the serialized Supervisor client."""
+        self._session_synced = False
+
     def auth_flow(self, request):
         # Kiosk clients exchange their stored token on startup so the server can
         # refresh device_id/version (or issue a new token if the old one is unknown).

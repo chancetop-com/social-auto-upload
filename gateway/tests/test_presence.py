@@ -1,10 +1,11 @@
 """Signed loopback Gateway requests with independent synthetic Worker processes."""
 from uuid import uuid4
 
+import psycopg
 import pytest
 
 from dispatch_fixture import dispatch
-from gateway_fixture import desktop_auth
+from gateway_fixture import desktop_auth, live_gateway
 from test_publish_api import session_report
 
 
@@ -88,7 +89,8 @@ async def test_replaced_binding_cannot_reclaim_the_installation(dispatch):
 
 
 @pytest.mark.asyncio
-async def test_revocation_is_idempotent_and_retains_existing_receipts(dispatch):
+@pytest.mark.parametrize("lost", [False, True])
+async def test_revocation_is_idempotent_and_retains_existing_receipts(dispatch, monkeypatch, lost):
     api = dispatch.api
     worker = dispatch.worker("operator-approved")
     auth = worker.settings.auth
@@ -100,7 +102,11 @@ async def test_revocation_is_idempotent_and_retains_existing_receipts(dispatch):
     claim = {"sessionId": worker.session_id, "waitSeconds": 0}
     assert api.public.post("/publish-task/claim", auth=auth, json=claim).json()["task"]["workflowId"] == "before"
     path = f"/internal/sessions/{worker.session_id}/revoke"
-    api.internal.post(path).raise_for_status()
+    if lost:
+        lose_commit_response(dispatch, monkeypatch, path, lambda: api.internal.post(path))
+    with live_gateway(tls=dispatch.tls) as restarted:
+        restarted.internal.post(path).raise_for_status()
+        assert restarted.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 409
     assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 409
     assert api.public.post("/session/report", auth=auth, json=dict(body, reportSequence=2)).status_code == 409
     assert api.public.post("/publish-task/claim", auth=auth, json=claim).status_code == 409
@@ -287,3 +293,83 @@ async def test_successful_lease_completion_after_expiry_still_marks_contact(fast
     api.public.post("/publish-task/profile-lease/complete", auth=auth, json=command).raise_for_status()
     assert details(api, worker)["online"] is True
     assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 409
+
+
+def lose_commit_response(dispatch, monkeypatch, path, send):
+    commit = psycopg.Connection.commit
+
+    def disconnect(db):
+        commit(db)
+        if dispatch.metrics.route.get() == path:
+            raise psycopg.OperationalError("response lost after commit")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(psycopg.Connection, "commit", disconnect)
+        assert send().status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_peer_fences_unacknowledged_retirement_without_revoke_retry(dispatch, monkeypatch, handoff):
+    worker = dispatch.worker("operator-approved")
+    api, auth = dispatch.api, worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    with live_gateway(tls=dispatch.tls) as peer:
+        peer.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).raise_for_status()
+        path = f"/internal/sessions/{worker.session_id}/revoke"
+        if handoff:
+            replacement = dict(report(worker), sessionId=str(uuid4()))
+            lose_commit_response(dispatch, monkeypatch, "/session/report", lambda:
+                api.public.post("/session/report", auth=auth, json=replacement))
+        else:
+            lose_commit_response(dispatch, monkeypatch, path, lambda: api.internal.post(path))
+        monkeypatch.setattr("sau_gateway.release_hints.monotonic", lambda: 1e12)
+        assert peer.public.post("/session/heartbeat", auth=auth, json=pulse(worker, 2)).status_code == 409
+        assert peer.public.post("/session/report", auth=auth, json=report(worker, 2)).status_code == 409
+        if handoff:
+            # Resume the same newly committed session after the interrupted response.
+            peer.public.post("/session/report", auth=auth, json=dict(replacement, reportSequence=2)).raise_for_status()
+            api.internal.post(path).raise_for_status()
+            current = dict(pulse(worker, 1, 2), sessionId=replacement["sessionId"])
+            peer.public.post("/session/heartbeat", auth=auth, json=current).raise_for_status()
+
+
+def test_database_only_completed_lease_refreshes_contact_once(gateway):
+    from test_publish_api import claim, register
+
+    sid = register(gateway, actions=("check",))
+    task = {"workflowId": "local", "action": "check", "platform": "tiktok",
+            "requiredCapability": "tiktok.check", "provider": "local-chrome", "profileId": "operator-approved"}
+    gateway.internal.post("/internal/occurrences", json=task).raise_for_status()
+    grant = claim(gateway, sid)
+    path = f"/internal/sessions/{sid}"
+    before = gateway.internal.get(path).raise_for_status().json()
+    command = {"workflowId": "local", "sessionId": sid, "leaseGrantId": grant["leaseGrantId"]}
+    complete = "/publish-task/profile-lease/complete"
+    gateway.public.post(complete, auth=desktop_auth(), json=command).raise_for_status()
+    after = gateway.internal.get(path).raise_for_status().json()
+    assert after["lastContactAt"] > before["lastContactAt"]
+    assert after["reportedAt"] == before["reportedAt"]
+    assert gateway.public.post(complete, auth=desktop_auth(), json=command).status_code == 409
+    assert gateway.internal.get(path).raise_for_status().json() == after
+
+
+@pytest.mark.asyncio
+async def test_restart_drains_lost_revocation_just_after_rebuild_window(fast_expiry, dispatch, monkeypatch):
+    import asyncio
+    from interrupted_gateway import crash_gateway
+
+    worker = dispatch.worker("operator-approved")
+    api, auth = dispatch.api, worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    # Leave a cold namespace in recovery with no process available to audit it.
+    monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", "test:rebuild:" + uuid4().hex)
+    with live_gateway(tls=dispatch.tls):
+        pass
+    path = f"/internal/sessions/{worker.session_id}/revoke"
+    lose_commit_response(dispatch, monkeypatch, path, lambda: api.internal.post(path))
+    await asyncio.sleep(1.1)
+    # A disposable process bounds the failure if startup stalls.
+    with crash_gateway(dispatch.tls, "restart") as restarted:
+        status = restarted.internal.get(f"/internal/sessions/{worker.session_id}").raise_for_status().json()
+        assert not status["online"]

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import ctypes
+import gc
 import json
 import os
 import platform
@@ -77,6 +78,44 @@ class Observe(Metrics):
         self.lock_peak = self.lock_probes = 0
         self.resource_peaks = Counter()
 
+    def middleware(self, app):
+        measured = super().middleware(app)
+        if not getattr(self, "trace_heartbeats", False):
+            return measured
+        previous = {}
+        self.heartbeat_gaps = []
+        self.heartbeat_errors = []
+        self.redis_failures = []
+        self.gc_pauses = []
+
+        async def interval(scope, receive, send):
+            # Capture the initial report too, so a late first heartbeat has
+            # a measured origin. No identities or request bodies are exported.
+            if scope.get("path") not in (REPORT, HEARTBEAT):
+                return await measured(scope, receive, send)
+            body = bytearray()
+            arrived = now()
+
+            async def incoming():
+                message = await receive()
+                body.extend(message.get("body", b""))
+                return message
+
+            async def outgoing(message):
+                if message["type"] == "http.response.start" and body:
+                    sid = json.loads(body)["sessionId"]
+                    gap = round(arrived - previous[sid], 3) if sid in previous else None
+                    if gap is not None and scope["path"] == HEARTBEAT:
+                        self.heartbeat_gaps.append(gap)
+                    if message["status"] == 200:
+                        previous[sid] = now()
+                    else:
+                        self.heartbeat_errors.append({"status": message["status"], "since_ack_s": gap})
+                await send(message)
+
+            return await measured(scope, incoming, outgoing)
+        return interval
+
     def before_sql(self, conn, cursor, sql, *args):
         if "pg_advisory_xact_lock(" in sql:
             self.lock_owner[conn.connection.driver_connection.info.backend_pid] = (self.route.get(), now())
@@ -124,6 +163,36 @@ class Observe(Metrics):
                     self.waiters -= 1
 
         with ExitStack() as s:
+            if getattr(self, "trace_heartbeats", False):
+                # Distinguish a genuinely late request from the Redis generation
+                # fence. Record exception names and pauses, never keys or bodies.
+                execute = redis.Redis.execute_command
+                origin = now()
+                gc_started = origin
+
+                def measured_command(client, name, *args, **kwargs):
+                    start = now()
+                    try:
+                        return execute(client, name, *args, **kwargs)
+                    except (OSError, redis.RedisError) as exc:
+                        self.redis_failures.append({
+                            "start_s": round(start - origin, 3), "elapsed_s": round(now() - start, 3),
+                            "error": type(exc).__name__, "command": str(name).split(" ")[0], "path": self.route.get(),
+                        })
+                        raise
+
+                def collection(phase, details):
+                    nonlocal gc_started
+                    if phase == "start":
+                        gc_started = now()
+                    elif now() - gc_started > .05:
+                        self.gc_pauses.append({
+                            "start_s": round(gc_started - origin, 3), "elapsed_s": round(now() - gc_started, 3),
+                        })
+
+                s.enter_context(patch.object(redis.Redis, "execute_command", measured_command))
+                gc.callbacks.append(collection)
+                s.callback(gc.callbacks.remove, collection)
             s.enter_context(patch.object(Registry, "register", measured_register))
             s.enter_context(patch.object(redis.connection.Connection, "send_packed_command", measured_sync))
             s.enter_context(patch.object(redis.asyncio.connection.Connection, "send_packed_command", measured_async))
@@ -365,6 +434,7 @@ async def main(args):
     )
     migrate(pg)
     metrics = Observe()
+    metrics.trace_heartbeats = args.duration and args.mode == "v3"
     with (
         tempfile.TemporaryDirectory() as root,
         redis.Redis.from_url(url) as cache,
@@ -387,7 +457,7 @@ async def main(args):
             while not cache.pubsub_numsub(channel)[0][1]:
                 assert now() < deadline, "Redis startup timeout"
                 await asyncio.sleep(0.01)
-            batch = args.mode in ("installed", "event", "v3")
+            batch = not args.duration and args.mode in ("installed", "event", "v3")
             limit = LIMIT if batch else args.nodes + LIMIT
             limits = httpx.Limits(
                 max_connections=limit, max_keepalive_connections=limit, keepalive_expiry=60 if batch else 2
@@ -424,4 +494,12 @@ if __name__ == "__main__":
         default="v3",
     )
     parser.add_argument("--version", required=True)
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--duration", type=int, help="seconds after long-poll warmup (installed/event/v3)")
+    parser.add_argument("--client-pools", type=int, default=1,
+                        help="partition duration clients without increasing aggregate connections")
+    args = parser.parse_args()
+    if not 1 <= args.client_pools <= min(args.nodes, LIMIT) or (args.client_pools > 1 and not args.duration):
+        parser.error("use 1 to min(nodes, 48) client pools in duration mode")
+    if args.duration is not None and (args.duration <= 0 or args.mode not in ("installed", "event", "v3")):
+        parser.error("supply positive --duration only for installed/event/v3")
+    asyncio.run(main(args))

@@ -236,7 +236,7 @@ class Registry:
                     if waiter.scope.machine_id == notice.machineId:
                         waiter.upgrade = notice
                         waiter.signal.set()
-            return
+            return notice
         if isinstance(notice, SessionNotice):
             for waiter in self.sessions.lookup(notice.sessionId):
                 waiter.signal.set()
@@ -259,4 +259,4 @@ class Registry:
             notice = NOTICES.validate_json(data)
         except ValidationError:
             return
-        self.notify(notice)
+        return self.notify(notice)

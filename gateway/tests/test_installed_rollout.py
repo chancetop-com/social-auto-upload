@@ -157,7 +157,7 @@ def test_supervisor_crash_during_drain_resumes_batch_without_replaying_authorize
     assert len(postiz[0]) == 1
 
 
-@pytest.mark.parametrize("point", ["staging", "activated", "validating"])
+@pytest.mark.parametrize("point", ["staging", "after-switch", "activated", "validating"])
 def test_host_restart_continues_the_same_batch_with_one_installed_image(fleet, point):
     node = fleet.install()
     original = node.await_ready("v1")
@@ -167,8 +167,9 @@ def test_host_restart_continues_the_same_batch_with_one_installed_image(fleet, p
     marker = node.home / "blocked"
     wait_for(lambda: (marker.exists() and marker.read_text() == point) or node.calls("check"))
     assert marker.exists() and marker.read_text() == point
-    assert node.status()["revision"] == fleet.pins["v1" if point == "staging" else "v2"]
-    if point != "staging":
+    pre_activation = point in ("staging", "after-switch")
+    assert node.status()["revision"] == fleet.pins["v1" if pre_activation else "v2"]
+    if not pre_activation:
         assert (node.root / ".versions/previous/release.revision").read_text() == fleet.pins["v1"]
     if point == "validating":
         assert any(e["phase"] == "switched" for e in fleet.events("progress"))
@@ -324,10 +325,11 @@ def test_crash_and_offline_return_catch_up_to_approved_release_without_a_configu
     assert first.installs() == ["v2"] and first.calls("check") == ["v2"]
 
 
-def test_no_worker_remains_when_activated_batch_expires_and_restart_restores_previous(fleet, monkeypatch):
+@pytest.mark.parametrize("point", ["before-switch", "after-switch", "activated"])
+def test_no_worker_remains_when_activated_batch_expires_and_restart_restores_previous(fleet, monkeypatch, point):
     node = fleet.install()
     original = node.await_ready("v1")
-    node.hold("activated")
+    node.hold(point)
     with monkeypatch.context() as short:
         short.setenv("GATEWAY_RELEASE_DISCONNECT_SECONDS", "4")
         release = fleet.release("v2")
@@ -342,7 +344,7 @@ def test_no_worker_remains_when_activated_batch_expires_and_restart_restores_pre
     expired, replacement = fleet.status(release)["batches"]
     assert expired["phase"] == "expired" and replacement["replacementFor"] == before["batchId"]
     assert replacement["machineId"] == MACHINES[1]
-    node.release("activated")
+    node.release(point)
     node.start()
     assert node.await_ready("v1") != original
     assert node.installs() == ["v1", "v2"] and not node.calls("check")

@@ -306,3 +306,29 @@ async def test_claim_committed_before_assignment_keeps_lease_start_and_receipt(d
     result = await worker.post("/publish-task/result", {**ref, "receipt": receipt})
     assert result["state"] == "succeeded"
     await worker.post("/publish-task/profile-lease/complete", lease)
+
+
+@pytest.mark.asyncio
+async def test_peer_owns_expiry_after_sender_exits_even_without_worker_traffic(dispatch, monkeypatch):
+    from datetime import datetime
+    import time
+
+    from gateway_fixture import MACHINES
+    from test_release_presence import status
+    from test_releases import poll
+
+    monkeypatch.setenv("GATEWAY_RELEASE_DISCONNECT_SECONDS", "2")
+    with live_gateway(tls=dispatch.tls) as publisher:
+        for machine in MACHINES[:2]:
+            assert poll(publisher, machine)["assignment"] is None
+        with observe() as (_, _, messages):
+            release = register(publisher, manifest())
+            batch, = release["batches"]
+            event = json.loads(messages.get_message(timeout=2)["data"])
+            assert event["batchId"] == batch["batchId"] and "sessionId" not in event
+    deadline = datetime.fromisoformat(batch["validationDeadline"]).timestamp()
+    await asyncio.sleep(max(0, deadline - time.time() + .5))
+    expired, assigned = status(dispatch.api, release)["batches"]
+    assert expired["phase"] == "expired" and assigned["phase"] == "assigned"
+    assert assigned["machineId"] != expired["machineId"]
+    assert assigned["replacementFor"] == expired["batchId"]

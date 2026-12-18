@@ -64,7 +64,9 @@ async def test_fresh_heartbeat_keeps_trial_eligible_beyond_snapshot_window(fast_
     assert status(api, release)["onlineReady"] is False
 
 @pytest.mark.asyncio
-async def test_concurrent_registration_before_contact_publication_keeps_pending_work(dispatch, monkeypatch):
+@pytest.mark.parametrize("crosses_expiry", [False, True])
+async def test_concurrent_registration_before_contact_publication_keeps_pending_work(
+        fast_expiry, dispatch, monkeypatch, crosses_expiry):
     import threading
 
     import redis
@@ -83,11 +85,15 @@ async def test_concurrent_registration_before_contact_publication_keeps_pending_
         return execute(client, script, count, *args, **kwargs)
 
     with live_gateway(tls=dispatch.tls) as peer:
+        if crosses_expiry:
+            await worker.post("/session/report", report(worker))
         monkeypatch.setattr(redis.Redis, "evalsha", delayed)
         reporting = asyncio.create_task(asyncio.to_thread(
-            api.public.post, "/session/report", auth=worker.settings.auth, json=report(worker)))
+            api.public.post, "/session/report", auth=worker.settings.auth, json=report(worker, 2)))
         try:
             assert await asyncio.to_thread(written.wait, 5)
+            if crosses_expiry:
+                await asyncio.sleep(1.1)
             release = register(peer, manifest())
             assert not release["batches"] and not release["onlineReady"]
         finally:
@@ -274,3 +280,40 @@ async def test_no_release_registration_does_not_depend_on_fleet_scan(dispatch, m
     result = api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status().json()
     assert result["heartbeatEnabled"]
     assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_revoked_installation_requires_new_supervisor_contact(dispatch):
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    auth = worker.settings.auth
+    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
+    api.internal.post(f"/internal/sessions/{worker.session_id}/revoke").raise_for_status()
+    release = register(api, manifest())
+    assert not release["batches"]
+    assert not release["nodes"][0]["online"]
+    discovery = "/session/release/discover"
+    stale = dict(worker.installation, sessionId=worker.session_id)
+    assert not api.public.post(discovery, auth=auth, json=stale).raise_for_status().json()["assignment"]
+    assert not status(api, release)["batches"]
+    fresh = api.public.post(discovery, auth=auth, json=worker.installation).raise_for_status().json()
+    assert fresh["assignment"]["releaseId"] == release["releaseId"]
+    assert status(api, release)["nodes"][0]["online"]
+
+
+@pytest.mark.asyncio
+async def test_report_restores_installation_after_a_claim_only_restored_the_session(fast_expiry, dispatch):
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    await worker.post("/session/report", report(worker))
+    await asyncio.sleep(1.1)
+    assert await worker.claim(0) is None
+    release = register(api, manifest())
+    assert not release["batches"]
+    node, = release["nodes"]
+    assert node["workerOnline"] and not node["online"]
+    await worker.post("/session/report", report(worker, 2))
+    reply = await worker.post("/session/heartbeat", pulse(worker, 1, 2))
+    assigned, = status(api, release)["batches"]
+    assert assigned["machineId"] == node["machineId"]
+    assert reply["upgradePending"] and reply["batchId"] == assigned["batchId"]

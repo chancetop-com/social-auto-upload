@@ -983,3 +983,151 @@ def test_validation_never_accepts_a_foreign_or_mispaired_activation(tmp_path, wr
         with pytest.raises(ValueError):
             agent.discover()
     assert phases == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX login host")
+@pytest.mark.parametrize("interrupted", ["before-switch", "after-switch", "after-validating"])
+@pytest.mark.parametrize("approved_elsewhere", [False, True])
+def test_stale_switch_interruption_restarts_only_the_prior_program(tmp_path, interrupted, approved_elsewhere):
+    from uuid import uuid4
+
+    from sau_worker.auth import GatewayAuth
+    from sau_worker.host import write_host
+    from sau_worker.rollout import ReleaseAgent
+    from sau_worker.state import write
+
+    state, program, versions = tmp_path / "state", tmp_path / "program", tmp_path / ".versions"
+    state.mkdir()
+    pin = {"releaseId": str(uuid4()), "batchId": str(uuid4()), "revision": "b" * 40,
+           "target": "macos-arm64"}
+    for folder, revision in [(program, "a" * 40), (versions / "next", pin["revision"])]:
+        folder.mkdir(parents=True)
+        (folder / "release.revision").write_text(revision)
+        write(folder / "release.json", {"revision": revision, "target": pin["target"]})
+    step = "validating" if interrupted == "after-validating" else "staging"
+    write(state / "upgrade.json", dict(pin, step=step))
+    if interrupted != "before-switch":
+        (versions / "switch").write_text(pin["revision"])
+    if interrupted == "after-switch":
+        # A staging process never acquired permission for a validation Worker.
+        write(state / "release-check-result.json", dict(batchId=pin["batchId"], sessionId=str(uuid4()),
+                                                        checkWorkflowId="old-process"))
+    host = write_host(tmp_path, windows=False)
+    subprocess.run([host, "recover"], check=True)
+    posted = []
+
+    def send(request):
+        assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
+        if (reply := session_reply(request)) is not None:
+            return reply
+        if request.url.path.endswith("/progress"):
+            posted.append(json.loads(request.content)["phase"])
+            return httpx.Response(200, json={"active": False, "confirmed": False})
+        approved = {k: pin[k] for k in ("releaseId", "revision", "target")} if approved_elsewhere else None
+        return httpx.Response(200, json={"assignment": None, "approved": approved})
+
+    with httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send)) as client:
+        def restart():
+            agent = ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS))
+            agent.discover()
+            return agent
+
+        recovered = restart()
+        if recovered.needs_drain():
+            # Restart a second time before the previous runtime is restored.
+            assert restart().after_drain()
+            subprocess.run([host, "recover"], check=True)
+            restart()
+    assert (program / "release.revision").read_text() == "a" * 40
+    assert not (state / "upgrade.json").exists() and not posted
+
+
+def monitor_with_gateway(tmp_path, receive):
+    from sau_worker.auth import GatewayAuth
+    from sau_worker.rollout import ReleaseAgent, ReleaseMonitor
+    from sau_worker.state import write
+
+    (tmp_path / "state").mkdir()
+    program = tmp_path / "program"
+    program.mkdir()
+    (program / "release.revision").write_text("a" * 40)
+    write(program / "release.json", {"revision": "a" * 40, "target": "macos-arm64"})
+
+    def send(request):
+        assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
+        return receive(request)
+
+    client = httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send))
+    return ReleaseMonitor(ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS)))
+
+
+@pytest.mark.parametrize("code", [429, 503])
+def test_discovery_respects_retry_after_even_when_a_hint_arrives(tmp_path, code):
+    from threading import Event, Thread
+    from uuid import uuid4
+    from sau_worker.state import write
+
+    times, failed, resumed = [], Event(), Event()
+
+    def gateway(request):
+        if (reply := session_reply(request)) is not None:
+            return reply
+        times.append(time.monotonic())
+        if len(times) == 1:
+            failed.set()
+            return httpx.Response(code, headers={"Retry-After": "1"})
+        resumed.set()
+        return httpx.Response(200, json={"assignment": None, "approved": None})
+
+    monitor = monitor_with_gateway(tmp_path, gateway)
+    thread = Thread(target=monitor.watch)
+    thread.start()
+    try:
+        assert failed.wait(2)
+        write(tmp_path / "state/upgrade-hint.json", {"batchId": str(uuid4()), "sessionId": str(uuid4())})
+        monitor.observe(None)
+        assert resumed.wait(4)
+        assert times[1] - times[0] >= 1
+    finally:
+        monitor.stop()
+        thread.join(2)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_supervisor_reauthenticates_only_once_on_discovery_401(tmp_path, persistent):
+    from threading import Event, Thread
+    from uuid import uuid4
+    from sau_worker.state import write
+
+    tokens, requests = [], []
+    retried, unexpected = Event(), Event()
+
+    def gateway(request):
+        if request.url.path == "/session":
+            tokens.append(str(uuid4()))
+            return httpx.Response(201, json={"token": tokens[-1]})
+        requests.append(request.headers.get("x-session-token"))
+        if len(requests) == 1:
+            return httpx.Response(401)
+        retried.set()
+        if len(requests) > 2:
+            unexpected.set()
+        if persistent:
+            return httpx.Response(401)
+        return httpx.Response(200, json={"assignment": None, "approved": None})
+
+    monitor = monitor_with_gateway(tmp_path, gateway)
+    thread = Thread(target=monitor.watch)
+    thread.start()
+    try:
+        assert retried.wait(2)
+        if persistent:
+            write(tmp_path / "state/upgrade-hint.json", {"batchId": str(uuid4()), "sessionId": str(uuid4())})
+            monitor.observe(None)
+            assert not unexpected.wait(.2)
+        assert len(tokens) == 2 and requests == tokens
+    finally:
+        monitor.stop()
+        thread.join(2)
+    assert not thread.is_alive()

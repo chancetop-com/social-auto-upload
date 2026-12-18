@@ -178,11 +178,9 @@ def supervise(root):
                         write(status_file, status)
                         if changing and not action and not (state / "disabled").exists():
                             if release.can_advance() and time.monotonic() >= retry_release:
-                                if release.after_drain():
+                                if monitor.after_drain():
                                     monitor.stop()
                                     return 0 if requested(state, generation) else 75
-                                if read(release.pending).get("defect"):
-                                    monitor.wake.set()
                                 retry_release = time.monotonic() + 5
                         else:
                             if monitor:

@@ -308,21 +308,30 @@ class Store:
                 return found[0] if self._current(found[0], session_id, found[1]) else None
             if contact and not self._current(found[0], session_id, found[1]):
                 raise Conflict()
-            if contact and self.presence.redis is None:
-                # Explicit local mode has no Redis reader or writer.
-                db.execute(update(DesktopSession).where(
-                    DesktopSession.session_id == session_id).values(last_contact_at=func.clock_timestamp()))
         if contact:
-            self.presence.touch_session(session_id, client_id, found[0])
+            self.record_contact(session_id, client_id, found[0])
         if with_report:
             return found[0]
+
+    def record_contact(self, session_id, client_id, report):
+        """A verified poll or a committed slot return, never a new snapshot."""
+        if self.presence.redis is not None:
+            self.presence.touch_session(session_id, client_id, report)
+            return
+        current = update(DesktopSession).where(DesktopSession.session_id == session_id,
+                                               DesktopSession.client_id == client_id)
+        if report["mode"] == "worker" and report.get("installation"):
+            current = current.where(select(1).where(
+                DesktopInstallation.machine_id == client_id, DesktopInstallation.worker_session == session_id
+            ).exists())
+        with self.connect() as db:
+            db.execute(current.values(last_contact_at=func.clock_timestamp()))
 
     @staticmethod
     def _current(report, session_id, current):
         return report["mode"] != "worker" or not report.get("installation") or session_id == current
 
-    @staticmethod
-    def _lock_installation(db, installation, session_id):
+    def _lock_installation(self, db, installation, session_id):
         # Serialize the first registration as well as later handoffs. A
         # claimant holds its own session lock until task or preparation commit.
         row = releases.lock_installation(db, installation.machineId)
@@ -333,9 +342,32 @@ class Store:
             row = releases.lock_installation(db, installation.machineId)
         current = row["worker_session"]
         if current and current != session_id:
-            db.execute(select(DesktopSession.session_id).where(
-                DesktopSession.session_id == current).with_for_update())
+            self._retire(db, current)
         return row
+
+    def _retire(self, db, session_id):
+        # The UPDATE takes the same session lock as a concurrent claim.
+        db.execute(update(DesktopSession).where(DesktopSession.session_id == session_id)
+                   .values(invalidation_pending=self.presence.redis is not None))
+
+    def flush_invalidations(self):
+        """Drain only retired rows, outside the transaction that changed the binding."""
+        pending = DesktopSession.invalidation_pending
+        while self.presence.redis is not None:
+            with self.connect() as db:
+                rows = db.execute(select(DesktopSession.session_id, DesktopSession.client_id,
+                                         DesktopSession.reported_at).where(pending).limit(128)).all()
+            if not rows:
+                return
+            for sid, client, stamp in rows:
+                if not self.presence.revoke(sid, client, stamp):
+                    return
+            with self.connect() as db:
+                db.execute(update(DesktopSession).where(
+                    pending, DesktopSession.session_id.in_([r.session_id for r in rows])
+                ).values(invalidation_pending=False))
+            if len(rows) < 128:
+                return
 
     def report(self, session, client_id):
         if self.presence.redis is None:
@@ -345,8 +377,7 @@ class Store:
 
     def _report(self, session, client_id):
         install = session.installation if session.mode == "worker" else None
-        online = (self.presence.session(session.sessionId) is not None
-                  if install and self.presence.redis is not None else None)
+        online = self.presence.pair_online(session.sessionId, client_id) if install else None
         with self.connect() as db:
             previous_installation = self._lock_installation(db, install, session.sessionId) if install else None
             current = previous_installation["worker_session"] if previous_installation else None
@@ -425,15 +456,25 @@ class Store:
                     session.sessionId,
                     previous=previous_installation, online=online, reported_at=result["lastContactAt"],
                 )
-        enabled = self.presence.bind(session, client_id, result["lastContactAt"], current)
+        enabled, restored = self.presence.bind(session, client_id, result["lastContactAt"], current)
         if pending:
             self.rollout.recover()
+        elif restored:
+            self._reschedule_return()
         result.update(heartbeatEnabled=enabled, upgradePending=False)
         return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
 
+    def _reschedule_return(self):
+        with self.connect() as db:
+            releases.request_schedule(db)
+        self.rollout.recover()
+
     def heartbeat(self, body, client_id):
-        if not self.presence.heartbeat(body, client_id):
+        accepted, restored = self.presence.heartbeat(body, client_id)
+        if not accepted:
             return None
+        if restored:
+            self._reschedule_return()
         return {**body.model_dump(), "upgradePending": False}
 
     def revoke_binding(self, session_id):
@@ -447,14 +488,14 @@ class Store:
                 raise Missing()
             current = db.scalar(select(DesktopInstallation.worker_session).where(
                 DesktopInstallation.machine_id == client).with_for_update())
-            if current != session_id:
-                return False
-            db.execute(select(DesktopSession.session_id).where(
-                DesktopSession.session_id == session_id).with_for_update())
-            stamp = db.scalar(update(DesktopInstallation).where(
-                DesktopInstallation.machine_id == client).values(worker_session=None).returning(func.clock_timestamp()))
-        self.presence.revoke(session_id, client, stamp)
-        return True
+            if current == session_id:
+                self._retire(db, session_id)
+                db.execute(update(DesktopInstallation).where(
+                    DesktopInstallation.machine_id == client).values(
+                        worker_session=None, binding_revoked=True, presence_due_at=None))
+        # A retry may find a previous, already committed revocation.
+        self.flush_invalidations()
+        return current == session_id
 
     def session(self, session_id):
         with self.connect() as db:

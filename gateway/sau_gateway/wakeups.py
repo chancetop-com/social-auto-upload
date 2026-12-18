@@ -168,7 +168,9 @@ class Wakeups:
                                 # assignments missed during the outage.
                                 self._spawn(asyncio.to_thread(rollout.recover))
                         elif notice["type"] == "message":
-                            self.registry.receive(notice["data"])
+                            commit = self.registry.receive(notice["data"])
+                            if commit and commit.batchId:
+                                self._spawn(asyncio.to_thread(rollout.watch_commit, commit.sequence))
             except (RedisError, OSError):
                 pass
             self._disconnected()
@@ -198,10 +200,10 @@ class Wakeups:
     async def lifespan(self, app, store):
         loop = asyncio.get_running_loop()
 
-        def committed(machine_id, session_id, batch_id, sequence):
+        def committed(state):
             # The scheduler runs on request threads and deadline timers.
-            notice = UpgradeNotice(id=uuid4(), sequence=sequence, machineId=machine_id,
-                                   sessionId=session_id, batchId=batch_id)
+            notice = UpgradeNotice(id=uuid4(), sequence=state.sequence, machineId=state.machine_id,
+                                   sessionId=state.session_id, batchId=state.batch_id)
             loop.call_soon_threadsafe(self._committed, notice)
 
         store.rollout.notify = committed

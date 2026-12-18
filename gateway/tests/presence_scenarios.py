@@ -3,19 +3,25 @@
 import asyncio
 import multiprocessing
 import time
+import ssl
+from contextlib import AsyncExitStack, asynccontextmanager
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+import httpx
 import psycopg
 from gateway_fixture import live_gateway
 from measure_presence import (
     CLAIM,
+    DISCOVER,
     HEARTBEAT,
+    LIMIT,
     REPORT,
     Observe,
     now,
     percentiles,
     process_info,
+    send,
 )
 
 
@@ -56,7 +62,15 @@ class Sample:
         m = self.m
         with m.lock:
             parked = m.waiters
+            # Reset interval counters, preserving the live gauges for any
+            # outstanding requests (including busy legacy pool checkouts).
+            held = m.checked_out
+            by_path = {key: row["held"] for key, row in m.paths.items() if row["held"]}
+            m.checked_out = 0
             m.reset()
+            m.peak = m.checked_out = held
+            for key, count in by_path.items():
+                m.paths[key].update(held=count, pool_peak=count)
             m.waiters = m.waiter_peak = parked
         self.sends.clear()
         self.replies.clear()
@@ -125,6 +139,99 @@ async def released(m):
             await asyncio.sleep(0.02)
 
 
+async def cancel_polls(polls, metrics):
+    for poll in polls:
+        poll.cancel()
+    await asyncio.gather(*polls, return_exceptions=True)
+    await released(metrics)
+
+
+@asynccontextmanager
+async def client_pools(workers, count, dispatch, sample):
+    """One event loop, same total socket budget, smaller independent HTTP/1.1 queues."""
+    async with AsyncExitStack() as cleanup:
+        if count > 1:
+            await dispatch.client.aclose()
+            context = ssl.create_default_context(cafile=dispatch.tls[0])
+            for i in range(count):
+                members = workers[i::count]
+                limit = len(members) + LIMIT // count + int(i < LIMIT % count)
+                limits = httpx.Limits(max_connections=limit, max_keepalive_connections=limit, keepalive_expiry=2)
+                client = await cleanup.enter_async_context(
+                    httpx.AsyncClient(verify=context, trust_env=False, limits=limits))
+                sample.attach_worker(client)
+                for worker in members:
+                    worker.client = client
+        yield
+
+
+async def sustained(sample, workers, args):
+    """One real signed poll per node. Only the old install monitor waits after each reply."""
+    m = sample.m
+    start = now()
+    tasks = []
+
+    async def stream(worker, path, offset):
+        due = start + offset
+        sequence = 3  # warm() uses 1 and 2
+        last_ack = None
+        while True:
+            await asyncio.sleep(max(0, due - now()))
+            sent = now()
+            try:
+                if path == CLAIM:
+                    assert await worker.claim() is None
+                else:
+                    await send(worker, path, sequence)
+            except httpx.HTTPError as error:
+                # Keep the original request deadline. Retain an interrupted
+                # interval and its counters, never silently drop a failed node.
+                failed = {"path": path, "error": type(error).__name__,
+                          "schedule_delay_s": round(sent - due, 3), "http_s": round(now() - sent, 3),
+                          "since_ack_s": round(now() - last_ack, 3) if last_ack is not None else None}
+                if isinstance(error, httpx.HTTPStatusError):
+                    failed["status"] = error.response.status_code
+                return failed
+            last_ack = now()
+            sequence += 1
+            if path == CLAIM:
+                due = last_ack
+            elif path == DISCOVER:
+                due = last_ack + 5
+            else:
+                due += 30
+
+    try:
+        for i, worker in enumerate(workers):
+            fraction = i / len(workers)
+            tasks.append(asyncio.create_task(stream(worker, CLAIM, 25 * fraction)))
+            path = HEARTBEAT if args.mode == "v3" else REPORT
+            tasks.append(asyncio.create_task(stream(worker, path, 30 * fraction)))
+            if args.mode == "installed":
+                tasks.append(asyncio.create_task(stream(worker, DISCOVER, 5 * fraction)))
+        # Exercise every path for every node before measuring. Busy samples
+        # include HTTP requests crossing the boundary, reported separately.
+        await asyncio.sleep(max(0, start + 31 - now()))
+        with m.lock:
+            parked, held = m.waiters, m.checked_out
+            sample.begin()
+        done, _ = await asyncio.wait(tasks, timeout=args.duration, return_when=asyncio.FIRST_COMPLETED)
+        failures = [task.result() for task in done]
+        with m.lock:
+            result = sample.finish()
+        if failures:
+            result["interrupted"] = failures
+        if m.trace_heartbeats:
+            result["server_max_heartbeat_gap_s"] = max(m.heartbeat_gaps, default=0)
+            result["server_heartbeat_failures"] = m.heartbeat_errors[:]
+            result["redis_failures"] = m.redis_failures[:]
+            result["gc_pauses_over_50ms"] = m.gc_pauses[:]
+    finally:
+        await cancel_polls(tasks, m)
+    return dict(result, initial_waiters=parked, initial_connections=held, warm_s=round(sample.start - start, 3),
+                after_cancel=process_info(), remaining_waiters=m.waiters, remaining_connections=m.checked_out)
+
+
 async def steady(sample, workers):
     m = sample.m
     polls = []
@@ -150,10 +257,7 @@ async def steady(sample, workers):
         assert all(w.ready for w in workers)
         assert not any(p.done() for p in polls)
     finally:
-        for p in polls:
-            p.cancel()
-        await asyncio.gather(*polls, return_exceptions=True)
-        await released(m)
+        await cancel_polls(polls, m)
     result.update(waiters_end=m.waiters, pool_held_end=m.checked_out, after_cancel=process_info())
     return result
 
@@ -169,7 +273,25 @@ async def replay(dispatch, workers, pg, cache, args, verify):
         with m.probes():
             monitor = asyncio.create_task(m.sample_resources(sampler, stop))
             try:
-                if args.mode == "fault":
+                if args.duration:
+                    async with client_pools(workers, args.client_pools, dispatch, sample):
+                        result = await sustained(sample, workers, args)
+                    # Keep failed samples. The offline count belongs in the
+                    # result even when another stream failed with HTTPError.
+                    try:
+                        status = verify(dispatch.api)
+                    except httpx.HTTPError as error:
+                        result.setdefault("interrupted", []).append(
+                            {"path": "/internal/releases", "error": type(error).__name__})
+                    else:
+                        nodes = status["nodes"]
+                        result.update(
+                            nodes_after_cancel=len(nodes),
+                            online_after_cancel=sum(bool(node["online"]) for node in nodes),
+                            ready_after_cancel=sum(bool(node["ready"]) for node in nodes),
+                            all_ready_after_cancel=status["onlineReady"],
+                        )
+                elif args.mode == "fault":
                     result = await fault(sample, workers, dispatch, verify)
                 elif args.mode == "load":
                     result = await load(sample, workers, dispatch)
@@ -213,10 +335,7 @@ async def parked(sample, workers):
         held = m.checked_out
         assert all(not p.done() for p in polls)
     finally:
-        for p in polls:
-            p.cancel()
-        await asyncio.gather(*polls, return_exceptions=True)
-        await released(m)
+        await cancel_polls(polls, m)
     await asyncio.sleep(0.5)
     return dict(sample.finish(), plateau=plateau, held=held)
 
@@ -316,10 +435,7 @@ async def dual(sample, workers, pg, tls):
                 # Exercise each process's summary TTL with simultaneous requests.
                 await asyncio.gather(*(pulse(w, seq) for w in workers[:10]))
             finally:
-                for poll in polls:
-                    poll.cancel()
-                await asyncio.gather(*polls, return_exceptions=True)
-                await released(sample.m)
+                await cancel_polls(polls, sample.m)
             after_cancel = process_info()
             remote_cancel, _ = await exchange("plateau")
             await asyncio.sleep(9)
@@ -450,11 +566,8 @@ async def load(sample, workers, dispatch):
 
 async def fault(sample, workers, dispatch, status):
     """Interrupt only this fixture's TLS sockets. No shared cache or pubsub mutation."""
-    import ssl
     import sys
-    from contextlib import AsyncExitStack, redirect_stdout
-
-    import httpx
+    from contextlib import redirect_stdout
 
     result = {}
     m = sample.m
@@ -505,13 +618,11 @@ async def fault(sample, workers, dispatch, status):
 
 
 async def rebuild(sample, workers, dispatch, status):
-    from contextlib import asynccontextmanager
     from os import environ
     from threading import Event
     from unittest.mock import patch
     from uuid import uuid4
 
-    import httpx
     from redis.asyncio import Redis
 
     # A cold namespace simulates cache loss in our private lab. Gate only
@@ -567,10 +678,7 @@ async def rebuild(sample, workers, dispatch, status):
             assert all(not p.done() for p in polls)
         finally:
             restored.set()
-            for p in polls:
-                p.cancel()
-            await asyncio.gather(*polls, return_exceptions=True)
-            await released(sample.m)
+            await cancel_polls(polls, sample.m)
         return dict(
             sample.finish(),
             reports=len(reports),
