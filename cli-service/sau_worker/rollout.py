@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from importlib.metadata import version
 from uuid import UUID, uuid4
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from . import __version__
+from .polling import STATUS_EXPIRY_SECONDS
 from .state import atomic_write, held, lock, read, write
 
 DEFAULT_REPO_URL = "git@github.com:chancetop-com/social-auto-upload.git"
@@ -601,6 +603,8 @@ class ReleaseAgent:
         self.state = root / "state"
         self.pending = self.state / "upgrade.json"
         self.versions = root / ".versions"
+        self.grant = None
+        self.transition = threading.Lock()
 
     def post(self, path, body):
         response = self.client.post("/session/release/" + path, auth=self.auth, follow_redirects=False, json=body)
@@ -622,21 +626,53 @@ class ReleaseAgent:
             shutil.rmtree(retired)
         (self.state / "release-check-result.json").unlink(missing_ok=True)
         self.pending.unlink(missing_ok=True)
+        self.grant = None
 
     def discover(self):
         observed = installation(self.root)
         if not observed:
             return
-        observed.pop("batchId", None)
+        batch = read(self.pending)
+        if batch.get("step") in ("draining", "staging", "validating"):
+            observed["batchId"] = batch["batchId"]
         worker = read(self.state / "worker.json")
-
-        if held(self.state / "worker.lock") and worker.get("sessionId"):
+        if (worker.get("sessionId") and held(self.state / "worker.lock") and
+                worker.get("pid") == read(self.state / "supervisor.json").get("workerPid")):
             observed["sessionId"] = worker["sessionId"]
         reply = self.post("discover", observed)
-        batch = read(self.pending)
+        assignment = reply["assignment"]
+        if assignment is not None:
+            pin = assignment_for(assignment, observed["target"])
+            if assignment.get("machineId", observed["machineId"]) != observed["machineId"]:
+                raise ValueError("Assignment belongs to a different desktop")
+            if "version" in assignment:
+                version = assignment["version"]
+                if (pin["revision"] == observed["revision"] and
+                        version != read(self.root / "program/release.json").get("version")):
+                    raise ValueError("Installed version differs from the Gateway release pin")
+                if not batch or "version" in batch:
+                    pin["version"] = version
+            assignment = pin
+        # During a long build continue renewing, but never tear down its files.
+        # The builder must get its own final grant just before publishing.
+        if not self.transition.acquire(blocking=False):
+            return False
+        try:
+            if batch != read(self.pending):
+                return False
+            self.reconcile(batch, assignment, observed, reply.get("approved"))
+            return True
+        finally:
+            self.transition.release()
+
+    def reconcile(self, batch, assignment, observed, approved):
+        previous, self.grant = self.grant, None
         if batch:
+            current = assignment and all(batch.get(key) == value for key, value in assignment.items())
             if (self.versions / "revoked").exists() and not (self.versions / "previous").exists():
                 self.clear()
+            elif batch.get("step") == "returning":
+                return
             elif (self.versions / "repair").exists():
                 write(self.pending, {**batch, "step": "draining"})
                 (self.state / "release-check-result.json").unlink(missing_ok=True)
@@ -647,36 +683,86 @@ class ReleaseAgent:
             elif batch.get("defect"):
                 self.progress(batch, "defect", reason=batch["defect"])
                 self.clear()
-            elif batch.get("step") in ("validating", "returning"):
-                receipt = read(self.state / "release-check-result.json")
-                if receipt.get("batchId") == batch["batchId"]:
-                    response = self.progress(
-                        batch,
-                        "ready",
-                        sessionId=receipt["sessionId"],
-                        checkWorkflowId=receipt["checkWorkflowId"],
-                    )
-                    if response["confirmed"] or not response["active"]:
-                        self.clear()
-                elif not reply.get("assignment") or reply["assignment"]["batchId"] != batch["batchId"]:
-                    # It may have expired while offline. Do not let an obsolete
-                    # local assignment prevent this desktop from converging later.
-                    response = self.progress(batch, "switched")
-                    if not response["active"]:
-                        self.clear()
-            return
-        if reply.get("assignment"):
-            batch = assignment_for(reply["assignment"], observed["target"])
-            write(self.pending, {**batch, "step": "draining"})
-            self.progress(batch, "draining")
+            elif batch.get("step") == "validating":
+                self.validate_switch(batch, assignment if current else None, previous, observed, approved)
+            elif current:
+                self.grant = assignment
+            else:
+                self.clear()
+            if self.pending.exists() or (assignment and assignment["batchId"] == batch["batchId"]):
+                return
+        if assignment:
+            write(self.pending, {**assignment, "step": "draining"})
+            if self.progress(assignment, "draining")["active"]:
+                self.grant = assignment
+            else:
+                self.clear()
+
+    def validate_switch(self, batch, assignment, previous, observed, approved):
+        result = self.state / "release-check-result.json"
+        if assignment:
+            if any(batch[k] != observed[k] for k in ("revision", "target")):
+                raise ValueError("Activated program does not match release assignment")
+            if previous != assignment:
+                # Even after a supervisor restart, validate with a new
+                # worker, never with a receipt left by the prior process.
+                if not self.progress(batch, "switched")["active"]:
+                    self.retire_validation(batch, approved)
+                    return
+                result.unlink(missing_ok=True)
+                write(self.pending, {**batch, "switched": True})
+            self.grant = assignment
+        receipt = read(result)
+        if receipt.get("batchId") == batch["batchId"]:
+            response = self.progress(
+                batch,
+                "ready",
+                sessionId=receipt["sessionId"],
+                checkWorkflowId=receipt["checkWorkflowId"],
+            )
+            if response["confirmed"]:
+                self.clear()
+            elif not response["active"]:
+                self.retire_validation(batch, approved)
+        elif not assignment:
+            self.retire_validation(batch, approved)
+
+    def retire_validation(self, batch, approved):
+        # A revoked switch is not a defect. The release host must wait for
+        # worker and CLI exit before restoring the last paired installation.
+        keep = approved and all(approved.get(k) == batch[k] for k in ("revision", "target"))
+        restore = not keep and (self.versions / "previous").is_dir()
+        if restore or held(self.state / "worker.lock"):
+            write(self.pending, {**batch, "step": "returning", "restore": restore})
+        else:
+            self.clear()
+
+    def waiting_for_switch(self):
+        return not self.grant and read(self.pending).get("step") == "validating"
 
     def needs_drain(self):
-        return read(self.pending).get("step") in ("draining", "staging")
+        return read(self.pending).get("step") in ("draining", "staging", "returning")
+
+    def can_advance(self):
+        return bool(self.grant) or read(self.pending).get("step") == "returning"
 
     def after_drain(self):
         """Called only after the old worker, its reports and every child have exited."""
-        batch = read(self.pending)
-        if batch.get("defect") or not batch or (self.versions / "repair").exists():
+        with self.transition:
+            batch = read(self.pending)
+            if batch.get("step") == "returning":
+                if batch.get("restore") and (self.versions / "previous").is_dir():
+                    (self.versions / "revoked").touch()
+                    (self.versions / "rollback").touch()
+                else:
+                    self.clear()
+                return True
+            if not self.grant or any(batch.get(key) != value for key, value in self.grant.items()):
+                return False
+            return self.advance(batch)
+
+    def advance(self, batch):
+        if batch.get("step") not in ("draining", "staging") or batch.get("defect") or (self.versions / "repair").exists():
             return False
         try:
             if batch["step"] == "draining":
@@ -694,6 +780,8 @@ class ReleaseAgent:
 
                 def check_grant(image, pinned):
                     probe(image, pinned)
+                    if "version" in pinned and read(image / "release.json").get("version") != pinned["version"]:
+                        raise ReleaseDefect("Staged version differs from the Gateway release pin")
                     if not self.progress(batch, "staging")["active"]:
                         raise BatchClosed("Release batch expired during staging")
 
@@ -710,6 +798,68 @@ class ReleaseAgent:
         return False
 
 
+class ReleaseMonitor:
+    """One signed discovery at startup. The supervisor loop signals local changes."""
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.hint = agent.state / "upgrade-hint.json"
+        self.last_hint = read(self.hint)
+        self.last_result = read(agent.state / "release-check-result.json")
+        self.wake = threading.Event()
+        self.closed = False
+        self.missing_due = None
+        self.missing_interval = 27 + UUID(agent.auth.device_id).int % 6000 / 1000
+
+    def observe(self, worker_pid, *, exited=False):
+        if self.agent.pending.is_file():
+            self.missing_due = None
+            result = read(self.agent.state / "release-check-result.json")
+            if result and result != self.last_result:
+                self.wake.set()
+            self.last_result = result
+        elif exited or self.missing_due is not None:
+            worker = read(self.agent.state / "worker.json")
+            if (worker_pid and worker.get("pid") == worker_pid and
+                    time.time() - worker.get("updatedAt", 0) < STATUS_EXPIRY_SECONDS):
+                self.missing_due = None
+            elif self.missing_due is None or time.monotonic() >= self.missing_due:
+                # Crash loops form a single outage. Keep the immediate check
+                # and distribute subsequent checks across a six-second window.
+                self.missing_due = time.monotonic() + self.missing_interval
+                self.wake.set()
+        hint = read(self.hint)
+        if hint and hint != self.last_hint:
+            self.wake.set()
+        self.last_hint = hint
+
+    def stop(self):
+        self.closed = True
+        self.wake.set()
+
+    def watch(self):
+        try:
+            while True:
+                self.wake.clear()
+                if self.closed:
+                    return
+                try:
+                    hint = read(self.hint)
+                    confirmed = self.agent.discover()
+                    if confirmed and hint:
+                        # A different notification may have arrived during HTTP.
+                        with lock(self.agent.state / "upgrade-hint.lock") as acquired:
+                            if acquired and read(self.hint) == hint:
+                                self.hint.unlink(missing_ok=True)
+                    retry = self.agent.pending.is_file() or self.hint.is_file()
+                except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError) as exc:
+                    print(f"Release discovery will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
+                    retry = True
+                self.wake.wait(5 if retry else None)
+        finally:
+            self.agent.client.close()
+
+
 def start_monitor(root):
     from .worker import Settings
 
@@ -717,6 +867,7 @@ def start_monitor(root):
         return None
 
     settings = Settings.from_env(os.environ)
+    settings.auth.device_id = ensure_machine_id(root / "state")
     ca = os.environ.get("SAU_GATEWAY_CA_FILE")
     client = httpx.Client(
         base_url=settings.gateway,
@@ -725,18 +876,6 @@ def start_monitor(root):
         verify=ssl.create_default_context(cafile=ca) if ca else True,
     )
     agent = ReleaseAgent(root, client, settings.auth)
-    stop = threading.Event()
-
-    def watch():
-        try:
-            while not stop.is_set():
-                try:
-                    agent.discover()
-                except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError) as exc:
-                    print(f"Release discovery will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
-                stop.wait(5)
-        finally:
-            agent.client.close()
-
-    threading.Thread(target=watch, daemon=True).start()
-    return agent, stop
+    monitor = ReleaseMonitor(agent)
+    threading.Thread(target=monitor.watch, daemon=True).start()
+    return monitor
