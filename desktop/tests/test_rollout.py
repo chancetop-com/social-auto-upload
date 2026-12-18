@@ -987,7 +987,8 @@ def test_validation_never_accepts_a_foreign_or_mispaired_activation(tmp_path, wr
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX login host")
 @pytest.mark.parametrize("interrupted", ["before-switch", "after-switch", "after-validating"])
-def test_stale_switch_interruption_restarts_only_the_prior_program(tmp_path, interrupted):
+@pytest.mark.parametrize("approved_elsewhere", [False, True])
+def test_stale_switch_interruption_restarts_only_the_prior_program(tmp_path, interrupted, approved_elsewhere):
     from uuid import uuid4
 
     from sau_worker.auth import GatewayAuth
@@ -1022,7 +1023,8 @@ def test_stale_switch_interruption_restarts_only_the_prior_program(tmp_path, int
         if request.url.path.endswith("/progress"):
             posted.append(json.loads(request.content)["phase"])
             return httpx.Response(200, json={"active": False, "confirmed": False})
-        return httpx.Response(200, json={"assignment": None, "approved": None})
+        approved = {k: pin[k] for k in ("releaseId", "revision", "target")} if approved_elsewhere else None
+        return httpx.Response(200, json={"assignment": None, "approved": approved})
 
     with httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send)) as client:
         def restart():

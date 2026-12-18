@@ -739,7 +739,7 @@ class ReleaseAgent:
                 # Even after a supervisor restart, validate with a new
                 # worker, never with a receipt left by the prior process.
                 if not self.progress(batch, "switched")["active"]:
-                    self.retire_validation(batch, approved)
+                    self.retire_validation(batch, None)
                     return
                 result.unlink(missing_ok=True)
                 write(self.pending, {**batch, "switched": True})
@@ -757,7 +757,9 @@ class ReleaseAgent:
             elif not response["active"]:
                 self.retire_validation(batch, approved)
         elif not assignment:
-            self.retire_validation(batch, approved)
+            # An approval earned by a different machine cannot stand in for
+            # this installation's missing validation receipt.
+            self.retire_validation(batch, None)
 
     def retire_validation(self, batch, approved):
         # A revoked switch is not a defect. The release host must wait for
