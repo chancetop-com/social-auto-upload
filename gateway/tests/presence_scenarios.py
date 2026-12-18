@@ -224,6 +224,8 @@ async def sustained(sample, workers, args):
         if m.trace_heartbeats:
             result["server_max_heartbeat_gap_s"] = max(m.heartbeat_gaps, default=0)
             result["server_heartbeat_failures"] = m.heartbeat_errors[:]
+            result["redis_failures"] = m.redis_failures[:]
+            result["gc_pauses_over_50ms"] = m.gc_pauses[:]
     finally:
         await cancel_polls(tasks, m)
     return dict(result, initial_waiters=parked, initial_connections=held, warm_s=round(sample.start - start, 3),

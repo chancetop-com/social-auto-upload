@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import ctypes
+import gc
 import json
 import os
 import platform
@@ -84,6 +85,8 @@ class Observe(Metrics):
         previous = {}
         self.heartbeat_gaps = []
         self.heartbeat_errors = []
+        self.redis_failures = []
+        self.gc_pauses = []
 
         async def interval(scope, receive, send):
             # Capture the initial report too, so a late first heartbeat has
@@ -160,6 +163,36 @@ class Observe(Metrics):
                     self.waiters -= 1
 
         with ExitStack() as s:
+            if getattr(self, "trace_heartbeats", False):
+                # Distinguish a genuinely late request from the Redis generation
+                # fence. Record exception names and pauses, never keys or bodies.
+                execute = redis.Redis.execute_command
+                origin = now()
+                gc_started = origin
+
+                def measured_command(client, name, *args, **kwargs):
+                    start = now()
+                    try:
+                        return execute(client, name, *args, **kwargs)
+                    except (OSError, redis.RedisError) as exc:
+                        self.redis_failures.append({
+                            "start_s": round(start - origin, 3), "elapsed_s": round(now() - start, 3),
+                            "error": type(exc).__name__, "command": str(name).split(" ")[0], "path": self.route.get(),
+                        })
+                        raise
+
+                def collection(phase, details):
+                    nonlocal gc_started
+                    if phase == "start":
+                        gc_started = now()
+                    elif now() - gc_started > .05:
+                        self.gc_pauses.append({
+                            "start_s": round(gc_started - origin, 3), "elapsed_s": round(now() - gc_started, 3),
+                        })
+
+                s.enter_context(patch.object(redis.Redis, "execute_command", measured_command))
+                gc.callbacks.append(collection)
+                s.callback(gc.callbacks.remove, collection)
             s.enter_context(patch.object(Registry, "register", measured_register))
             s.enter_context(patch.object(redis.connection.Connection, "send_packed_command", measured_sync))
             s.enter_context(patch.object(redis.asyncio.connection.Connection, "send_packed_command", measured_async))
