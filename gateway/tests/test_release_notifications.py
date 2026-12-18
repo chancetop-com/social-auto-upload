@@ -140,7 +140,7 @@ async def test_request_recovers_registration_interrupted_after_commit(dispatch, 
         with monkeypatch.context() as fault:
             fault.setattr(psycopg.Connection, "commit", interrupted)
             response = publisher.internal.post("/internal/releases", json=manifest())
-            assert response.status_code == 500
+            assert response.status_code == 503 and response.headers["Retry-After"] == "1"
     summary_clock(10)
     reply = (await worker.post("/session/heartbeat", pulse(worker)) if path == "heartbeat" else await claim(worker))
     assert reply.get("upgradePending")

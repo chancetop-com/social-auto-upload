@@ -1,12 +1,16 @@
 """Session eligibility across signed loopback HTTPS listeners sharing PostgreSQL and Redis."""
 import asyncio
+from contextlib import contextmanager
 from datetime import timedelta
 import json
+import os
+import time
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 import pytest
+import redis
 
 from dispatch_fixture import dispatch
 from gateway_fixture import live_gateway
@@ -16,13 +20,32 @@ from test_releases import manifest, poll, progress
 from test_targeted_dispatch import observe, targeted, waiting
 
 
+@contextmanager
+def peer(dispatch):
+    with live_gateway(tls=dispatch.tls) as reporter, redis.Redis.from_url(
+            os.environ["GATEWAY_TEST_REDIS_URL"]) as observer:
+        # A late Redis subscription acknowledgement can overlap startup
+        # recovery on the peer's own event loop. Keep the normal strict
+        # zero-checkout assertion at every subsequent measurement boundary.
+        deadline = time.monotonic() + 3
+        while observer.pubsub_numsub(os.environ["GATEWAY_REDIS_CHANNEL"])[0][1] != 2:
+            assert time.monotonic() < deadline
+            time.sleep(.005)
+        reporter.internal.get("/health-check").raise_for_status()
+        deadline = time.monotonic() + 1
+        while dispatch.metrics.checked_out:
+            assert time.monotonic() < deadline
+            time.sleep(.005)
+        yield reporter
+
+
 @pytest.mark.asyncio
 async def test_changed_report_wakes_only_the_matching_session_with_backlog(targeted, dispatch):
     worker = dispatch.worker("original")
     bystander = dispatch.worker("other")
     await asyncio.gather(worker.report(), bystander.report())
     dispatch.api.internal.post("/internal/occurrences", json=video("pending")).raise_for_status()
-    with live_gateway(tls=dispatch.tls) as reporter:
+    with peer(dispatch) as reporter:
         async with waiting(dispatch, worker.claim(15), bystander.claim(15)) as polls:
             with observe() as (_, _, messages):
                 await worker.report_session()
@@ -41,7 +64,7 @@ async def test_changed_report_wakes_only_the_matching_session_with_backlog(targe
 async def test_replaced_profile_is_removed_and_new_profile_can_receive_later_enqueues(targeted, dispatch):
     worker = dispatch.worker("original")
     await worker.report()
-    with live_gateway(tls=dispatch.tls) as reporter:
+    with peer(dispatch) as reporter:
         async with waiting(dispatch, worker.claim(15)) as polls:
             reporter.public.post("/session/report", auth=worker.settings.auth,
                                  json=dict(session_report(worker.session_id),
@@ -70,7 +93,7 @@ async def test_capacity_increase_frees_an_unrelated_slot_despite_unchanged_repor
     check = dict(workflowId="check", platform="instagram", requiredCapability="instagram.check",
                  action="check", provider="local-chrome", profileId="second")
     dispatch.api.internal.post("/internal/occurrences", json=check).raise_for_status()
-    with live_gateway(tls=dispatch.tls) as reporter:
+    with peer(dispatch) as reporter:
         async with waiting(dispatch, worker.claim(15)) as polls:
             reporter.public.post("/session/report", auth=worker.settings.auth,
                                  json=dict(report, capacity=2)).raise_for_status()
@@ -82,7 +105,7 @@ async def test_enqueue_while_refreshing_a_new_window_survives_an_expired_first_m
     worker = dispatch.worker("original")
     report = session_report(worker.session_id)
     await worker.post("/session/report", dict(report, providers=[]))
-    with live_gateway(tls=dispatch.tls) as reporter:
+    with peer(dispatch) as reporter:
         async with waiting(dispatch, worker.claim(15)) as polls:
             cutoff = db_now(gateway_env) + timedelta(seconds=1)
             assert enqueue(reporter, "expires", cutoff)["state"] == "pending"
@@ -158,7 +181,7 @@ async def test_only_a_fresh_restoration_can_deliver_backlog(targeted, dispatch, 
     worker = dispatch.worker("operator-approved")
     report = session_report(worker.session_id)
     await worker.post("/session/report", dict(report, reportSequence=1))
-    with live_gateway(tls=dispatch.tls) as reporter, observe() as (client, channel, messages):
+    with peer(dispatch) as reporter, observe() as (client, channel, messages):
         def update(seq, **changes):
             return reporter.public.post("/session/report", auth=worker.settings.auth,
                                         json=dict(report, reportSequence=seq, **changes))
@@ -208,7 +231,7 @@ async def test_restored_capacity_during_upgrade_does_not_bypass_drain(targeted, 
     report = dict(session_report(worker.session_id), installation=worker.installation)
     await worker.post("/session/report", dict(report, freeSlots=0))
     dispatch.api.internal.post("/internal/occurrences", json=video("pending")).raise_for_status()
-    with live_gateway(tls=dispatch.tls) as reporter:
+    with peer(dispatch) as reporter:
         async with waiting(dispatch, worker.claim(15)) as polls:
             reporter.internal.post("/internal/releases", json=manifest()).raise_for_status()
             machine = worker.installation["machineId"]

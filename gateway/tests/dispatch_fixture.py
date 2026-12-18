@@ -1,7 +1,7 @@
 """Local dispatch lab. Only the Postiz endpoint, browser aliases and CLI are simulated."""
 import asyncio
 from collections import Counter, defaultdict
-from contextlib import contextmanager, ExitStack
+from contextlib import asynccontextmanager, contextmanager, ExitStack
 from contextvars import ContextVar
 import logging
 import os
@@ -180,6 +180,12 @@ if test -n "$SAU_WINDOW_CLOSED_FILE"; then touch "$SAU_WINDOW_CLOSED_FILE"; fi
 
 @pytest_asyncio.fixture
 async def dispatch(gateway_env, monkeypatch, tmp_path):
+    async with dispatch_lab(monkeypatch, tmp_path) as lab:
+        yield lab
+
+
+@asynccontextmanager
+async def dispatch_lab(monkeypatch, tmp_path):
     url = os.getenv("GATEWAY_TEST_REDIS_URL")
     if not url:
         pytest.skip("set GATEWAY_TEST_REDIS_URL for dispatch tests")

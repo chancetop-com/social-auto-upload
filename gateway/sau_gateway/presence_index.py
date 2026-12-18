@@ -125,10 +125,13 @@ class Index:
             self._retry = monotonic() + self._delay
 
     def _advance(self):
+        # A downgrade drops the schedule but may leave Redis intact. Anchor
+        # each generation to this database transaction so recreating the row
+        # cannot reuse the previous generation within the same cluster.
         with self.store.connect() as db:
             epoch = db.scalar(text("""
                 UPDATE desktop_release_schedule
-                SET presence_epoch = presence_epoch + 1,
+                SET presence_epoch = greatest(presence_epoch + 1, txid_current()),
                     sequence = sequence + 1, pending = true
                 WHERE presence_epoch = :old RETURNING presence_epoch
             """), {"old": self.epoch})
@@ -185,9 +188,10 @@ class Index:
             if start is None:
                 # If the durable generation moved while Redis was down, a
                 # second CAS is harmless and fences a restored Redis backup.
+                creating = not self.epoch
                 self.epoch = self._advance()
                 fresh = False
-                if self.epoch == 1:
+                if creating:
                     with self.store.connect() as db:
                         fresh = not db.scalar(text("SELECT EXISTS (SELECT 1 FROM desktop_installation)"))
                 self._start(keys=self.keys, args=[self.epoch, int(fresh), self._server()])
