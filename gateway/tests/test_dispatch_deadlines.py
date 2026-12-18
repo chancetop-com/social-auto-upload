@@ -97,10 +97,7 @@ async def test_idle_rechecks_do_not_keep_a_session_online(periodic, dispatch):
 
 
 @pytest.fixture
-def lease_watch(monkeypatch):
-    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "1")
-    monkeypatch.setenv("GATEWAY_HEALTHY_RECHECKS", "0")
-    monkeypatch.setenv("GATEWAY_SHARED_RECHECKS", "1")
+def lease_watch(monkeypatch, dispatch_defaults):
     # No shared scan can run within this poll. Only a lease timer can help.
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "30")
     monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "1")

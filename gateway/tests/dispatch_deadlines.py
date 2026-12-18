@@ -58,11 +58,12 @@ def publisher(tls):
 
 
 @pytest.fixture(params=["periodic", "next", "guarded"])
-def mode(request, monkeypatch):
-    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "1")
-    monkeypatch.setenv("GATEWAY_HEALTHY_RECHECKS", "1" if request.param == "periodic" else "0")
-    monkeypatch.setenv("GATEWAY_SHARED_RECHECKS", "1" if request.param == "guarded" else "0")
-    monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "5")
+def mode(request, monkeypatch, dispatch_defaults):
+    # The guarded run measures a Gateway with no dispatch configuration.
+    if request.param == "periodic":
+        monkeypatch.setenv("GATEWAY_HEALTHY_RECHECKS", "1")
+    elif request.param == "next":
+        monkeypatch.setenv("GATEWAY_SHARED_RECHECKS", "0")
     monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "4")
     monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "2")
     return request.param

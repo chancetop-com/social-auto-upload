@@ -19,19 +19,17 @@ from test_targeted_dispatch import observe, waiting
 
 
 @pytest.fixture
-def protected(monkeypatch):
-    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "1")
-    monkeypatch.delenv("GATEWAY_HEALTHY_RECHECKS", raising=False)
+def fast_interval(monkeypatch, dispatch_defaults):
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", ".2")
 
 
 @pytest.fixture
-def event_only(monkeypatch, protected):
-    monkeypatch.setenv("GATEWAY_HEALTHY_RECHECKS", "0")
+def periodic_fallback(monkeypatch, fast_interval):
+    monkeypatch.setenv("GATEWAY_HEALTHY_RECHECKS", "1")
 
 
 @pytest.mark.asyncio
-async def test_undetected_publish_loss_waits_for_next_poll(event_only, dispatch, monkeypatch):
+async def test_nonurgent_silent_work_waits_for_next_poll_by_default(fast_interval, dispatch, monkeypatch):
     worker = dispatch.worker("operator-approved")
     await worker.report()
     # A local-only publisher commits with no Redis message. Subscription stays healthy.
@@ -45,7 +43,7 @@ async def test_undetected_publish_loss_waits_for_next_poll(event_only, dispatch,
 
 
 @pytest.mark.asyncio
-async def test_healthy_rechecks_protect_against_publish_loss_by_default(protected, dispatch, monkeypatch):
+async def test_explicit_per_request_fallback_finds_nonurgent_silent_work(periodic_fallback, dispatch, monkeypatch):
     worker = dispatch.worker("operator-approved")
     await worker.report()
     monkeypatch.delenv("GATEWAY_REDIS_URL")
@@ -57,7 +55,7 @@ async def test_healthy_rechecks_protect_against_publish_loss_by_default(protecte
 
 
 @pytest.mark.asyncio
-async def test_local_mode_wakes_locally_and_checks_backlog_without_connecting(event_only, dispatch, monkeypatch):
+async def test_local_mode_wakes_locally_and_checks_backlog_without_connecting(fast_interval, dispatch, monkeypatch):
     monkeypatch.delenv("GATEWAY_REDIS_URL")
     monkeypatch.delenv("GATEWAY_REDIS_CHANNEL")
     attempts = []
@@ -162,7 +160,7 @@ async def subscriber(dispatch, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_open_and_new_polls_find_work_during_outage_despite_stale_routes(event_only, dispatch, monkeypatch):
+async def test_open_and_new_polls_find_work_during_outage_despite_stale_routes(fast_interval, dispatch, monkeypatch):
     stale = dispatch.worker("operator-approved")
     report = session_report(stale.session_id)
     await stale.post("/session/report", dict(report, providers=[], freeSlots=0))
@@ -202,7 +200,7 @@ def check_times():
 
 @pytest.mark.asyncio
 async def test_resubscribe_batches_catch_up_then_stops_degraded_checks(
-        event_only, dispatch, monkeypatch, check_times, caplog):
+        fast_interval, dispatch, monkeypatch, check_times, caplog):
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "2.5")
     # Make sure recovery precedes the first degraded check.
     monkeypatch.setattr(random, "uniform", lambda lo, hi: hi)
@@ -248,8 +246,7 @@ async def test_resubscribe_batches_catch_up_then_stops_degraded_checks(
 
 @pytest.mark.asyncio
 async def test_degraded_polls_stagger_then_repeat_every_five_seconds_without_a_notice(
-        event_only, dispatch, monkeypatch, check_times):
-    monkeypatch.delenv("GATEWAY_RECHECK_SECONDS")
+        dispatch_defaults, dispatch, monkeypatch, check_times):
     workers = [dispatch.worker(f"idle-{i}") for i in range(12)]
     await asyncio.gather(*(w.report() for w in workers))
     async with subscriber(dispatch, monkeypatch) as (claim, disconnect, _):

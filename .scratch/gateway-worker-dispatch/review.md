@@ -1,6 +1,8 @@
 # 派发复审与本机复测
 
-在集成提交 `e8f751c` 上复现并修复。沿用[本机基线](baseline.md)和[容量测试环境](capacity.md)的专用回环服务、合成会话和测试 CLI。保留广播与逐请求 5 秒检查的默认值。没有部署、接触真实账号或发布内容。
+本文记录默认值切换前的评审与压测。[当前默认值与回退步骤](rollout.md)已更新为定向派发和共享补查。
+
+在集成提交 `e8f751c` 上复现并修复。沿用[本机基线](baseline.md)和[容量测试环境](capacity.md)的专用回环服务、合成会话和测试 CLI。评审时默认使用广播与逐请求 5 秒检查。没有部署、接触真实账号或发布内容。
 
 ## 逐项处理
 
@@ -81,4 +83,4 @@ python -m pytest -q gateway/tests/dispatch_rollout.py::test_rollback_gateway_lon
 
 - `7ae04f2` 的 Gateway 与 Worker 套件通过 385 项，跳过 8 项。未启用已安装的浏览器检查、Linux 镜像、源码拉取升级演练和需要额外配对 CLI 解释器的 5 项媒体测试。另显式排除专门读写 `.env` 的 `test_entrypoint.py` 两项，不计入前述跳过数。FastAPI 的 TestClient 依赖发出 1 条 Starlette 关于 httpx 的弃用警告。
 - 监控进程改动后单独运行桌面生命周期、监督、排空和租约接手套件，共 29 项通过。后续加入包装进程的变体，由最终 Gateway 回归覆盖。单独针对 `c7eb9a2` 的旧版短租约兼容回归也已通过。
-- 结论仅限本机。仍保留 `GATEWAY_TARGETED_WAKEUPS=0` 和 `GATEWAY_HEALTHY_RECHECKS=1`，没有调整池上限、部署或切换线上配置。
+- 结论仅限本机。复测时默认值为 `GATEWAY_TARGETED_WAKEUPS=0` 和 `GATEWAY_HEALTHY_RECHECKS=1`，没有调整池上限、部署或切换线上配置。

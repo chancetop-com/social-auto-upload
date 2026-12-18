@@ -11,6 +11,13 @@ from sau_gateway.database import migrate
 
 
 @pytest.fixture
+def dispatch_defaults(monkeypatch):
+    """Exercise the shipping defaults even when a developer has local overrides."""
+    for option in ("TARGETED_WAKEUPS", "HEALTHY_RECHECKS", "SHARED_RECHECKS", "RECHECK_SECONDS"):
+        monkeypatch.delenv("GATEWAY_" + option, raising=False)
+
+
+@pytest.fixture
 def gateway_env(monkeypatch):
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:

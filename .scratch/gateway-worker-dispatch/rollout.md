@@ -1,5 +1,22 @@
 # 12 本机混合版本、排空与回退
 
+## 当前默认行为
+
+不设置派发开关时，Gateway 发送定向通知，接收定向消息和旧版 `ready`。健康时关闭逐请求复查。有等待请求的实例每 5 秒共享检查一次临近期限的工作，并按已知租约到期时间定向唤醒。Redis 订阅断开时临时恢复错峰逐请求复查。显式配置优先于默认值，重启实例后生效。
+
+| 配置 | 当前默认值 | 旧实例混跑时的临时覆盖 |
+| --- | --- | --- |
+| `GATEWAY_TARGETED_WAKEUPS` | `1` | `0` |
+| `GATEWAY_HEALTHY_RECHECKS` | `0` | `1` |
+| `GATEWAY_SHARED_RECHECKS` | `1` | 无需覆盖，逐请求复查优先 |
+| `GATEWAY_RECHECK_SECONDS` | `5` | 无需覆盖 |
+
+[评审修复及复测](review.md)覆盖第 129 条紧急工作被前面的任务挡住的场景。每类任务一次共享检查最多选 128 个路由，仍要留意积压和排队。
+
+清除上表四项配置后，本机执行 `python -m pytest -q -s gateway/tests/dispatch_deadlines.py -k guarded`。六个期限场景均通过，静默漏发的短期限发布和预下载分别在 4.98 和 4.97 秒内被发现。10 台设备空闲等待 27 秒共做 10 次领取检查，另有 5 条实例共享只读查询，结束时连接全部归还。
+
+同一默认配置下，`gateway/tests/dispatch_load.py::test_dispatch_load[100]` 的 100 个等待节点只在入口各查一次。单目标入队唤醒 1 台，领取侧执行 12 条 SQL，入队至领取响应为 29.77 毫秒。单次本机样本仅用于核对默认派发行为。
+
 ## 复跑条件
 
 沿用 [01 基线](baseline.md) 的依赖、专用本机 PostgreSQL 和 Redis。只设置隔离测试库的 `GATEWAY_TEST_DATABASE_URL`、`GATEWAY_TEST_REDIS_URL`。在包含 `0a20a77` 和 `c7eb9a2` 的完整仓库根目录运行。使用合成设备、签名回环 HTTPS、每例独立 schema 和频道、模拟 Postiz、BitBrowser 与记录调用的 CLI。没有部署或真实发布。
@@ -15,9 +32,9 @@ PYTHONPATH=gateway:cli-service python -m pytest -q -s gateway/tests/dispatch_rol
 
 开关在实例启动时读取。每次替换一个实例，另一个保持服务。新实例确认订阅测试频道后再继续。每步核对报告序号、即时空领取、当前请求内的领取、续租、开始授权、回执、跨实例结果查询和测试 CLI 次数。
 
-1. 两实例都保留 `GATEWAY_HEALTHY_RECHECKS=1` 和 `GATEWAY_RECHECK_SECONDS=5`，发送 `GATEWAY_TARGETED_WAKEUPS=0`。先让旧版和兼容版双向发送 `ready`，再完成所有接收端的兼容升级。
-2. 全部 Gateway 都能接收两种格式后，逐实例设 `GATEWAY_TARGETED_WAKEUPS=1`。旧 Worker 仍能领取。再分批换 Worker，逐台停止领取、撤回容量，等最后一个领取响应和命令结束。
-3. 保留逐请求保护作为默认值。[11 的期限对照](deadlines.md) 发现单独关闭会漏掉限时发布和预下载。只在该对照的两种期限都通过后，先设 `GATEWAY_SHARED_RECHECKS=1`，再逐实例设 `GATEWAY_HEALTHY_RECHECKS=0` 测试候选。不要把下一轮入口当成短期限保障。
+1. 如果集群中还有只认识 `ready` 的旧实例，先在新版实例显式设置 `GATEWAY_HEALTHY_RECHECKS=1` 和 `GATEWAY_TARGETED_WAKEUPS=0`。先让旧版和兼容版双向发送 `ready`，再完成所有接收端的兼容升级。
+2. 全部 Gateway 都能接收两种格式后，逐实例移除广播覆盖，恢复默认定向通知。旧 Worker 仍能领取。再分批换 Worker，逐台停止领取、撤回容量，等最后一个领取响应和命令结束。
+3. [期限对照](deadlines.md)显示两种保护都关闭时会漏掉限时发布和预下载。两种期限均通过后，确认没有显式关闭共享补查，再逐实例移除 `GATEWAY_HEALTHY_RECHECKS=1`，恢复默认模式。
 4. 单独恢复广播时设 `GATEWAY_TARGETED_WAKEUPS=0`，保留共享保护。独立测试恢复逐请求复查时先回到定向加共享，再将接收实例改为 `GATEWAY_HEALTHY_RECHECKS=1`。最后两台均恢复广播和逐请求复查，验证后才逐实例回退应用，保留 0004。
 5. 重复发布、过期授权、漏掉查询期间的通知或新增超时时停止切换并恢复原有保护。路由命中率下降先恢复广播，连接池等待恶化或期限受影响先恢复逐请求复查，核对原期记录后再定位。
 

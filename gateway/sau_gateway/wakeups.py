@@ -23,9 +23,9 @@ log = logging.getLogger(__name__)
 class Wakeups:
     def __init__(self, stopping):
         self.stopping = stopping
-        self.targeted = os.environ.get("GATEWAY_TARGETED_WAKEUPS", "0") == "1"
-        self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "1") != "0"
-        self.shared = not self.healthy_rechecks and os.environ.get("GATEWAY_SHARED_RECHECKS") == "1"
+        self.targeted = os.environ.get("GATEWAY_TARGETED_WAKEUPS", "1") == "1"
+        self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "0") != "0"
+        self.shared = not self.healthy_rechecks and os.environ.get("GATEWAY_SHARED_RECHECKS", "1") == "1"
         url = os.environ.get("GATEWAY_REDIS_URL")
         self.channel = os.environ.get("GATEWAY_REDIS_CHANNEL")
         if url and not self.channel:

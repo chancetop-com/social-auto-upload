@@ -30,9 +30,12 @@ async def test_draining_gateway_rejects_new_claims_instead_of_signalling_immedia
 
 
 @pytest.mark.asyncio
-async def test_one_instance_retires_waiters_in_waves_even_if_a_broadcast_arrives(dispatch):
+async def test_one_instance_retires_waiters_in_waves_even_if_a_broadcast_arrives(
+        dispatch_defaults, dispatch, monkeypatch):
     workers = [dispatch.worker(f"idle-{i}") for i in range(12)]
     await asyncio.gather(*(w.report() for w in workers))
+    # Only the peer sends legacy notifications. The draining instance uses the defaults.
+    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "0")
     with live_gateway(tls=dispatch.tls, middleware=dispatch.metrics.middleware) as replacement:
         async with aclosing(dispatch.client), waiting(dispatch, *(w.claim(15) for w in workers)) as polls:
             dispatch.api.stopping.set()

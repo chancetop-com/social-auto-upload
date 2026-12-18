@@ -16,8 +16,7 @@ from test_publish_api import session_report, video
 
 
 @pytest.fixture
-def targeted(monkeypatch):
-    monkeypatch.setenv("GATEWAY_TARGETED_WAKEUPS", "1")
+def targeted(monkeypatch, dispatch_defaults):
     monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "30")
 
 
@@ -31,7 +30,7 @@ def observe():
 
 
 @pytest.mark.asyncio
-async def test_publish_notice_contains_only_routing_fields(targeted, dispatch):
+async def test_default_publish_notice_contains_only_routing_fields(dispatch_defaults, dispatch):
     task = video("never-send-this")
     with observe() as (_, _, messages):
         dispatch.api.internal.post("/internal/occurrences", json=task).raise_for_status()
