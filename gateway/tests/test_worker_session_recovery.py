@@ -35,23 +35,27 @@ async def test_outstanding_claim_survives_session_recovery_once(postiz, dispatch
     async def interrupt(response):
         path = response.request.url.path
         await response.aread()
-        if path == "/session/report":
+        if path in ("/session/report", "/session/heartbeat"):
+            response.raise_for_status()
             reports.append(json.loads(response.request.content)["sessionId"])
             if committed:
                 if not failed.is_set():
+                    assert path == "/session/heartbeat"
                     failed.set()
                     if delivery == "lost":
                         release.set()
-                    raise httpx.ReadError("report reply lost", request=response.request)
-                response.raise_for_status()
-                if delivery == "during":
-                    release.set()
-                    # The original command and receipt must not need this acknowledgement.
-                    await receipt.wait()
-                if delivery == "after" and recovered.is_set():
+                    raise httpx.ReadError("heartbeat reply lost", request=response.request)
+                if not recovered.is_set():
+                    assert path == "/session/report"
+                    if delivery == "during":
+                        release.set()
+                        # The original command and receipt must not need this acknowledgement.
+                        await receipt.wait()
+                    recovered.set()
+                elif delivery == "after" and not release.is_set():
                     # The next regular heartbeat proves the recovery report already returned.
+                    assert path == "/session/heartbeat"
                     release.set()
-                recovered.set()
         if path == "/publish-task/claim" and not committed:
             committed.append(response.json()["task"])
             await release.wait()
