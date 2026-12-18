@@ -8,6 +8,8 @@ import httpx
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
+
 from .authentication import SignedRoute, session_signed_route, signing_key
 
 from . import leases, releases
@@ -57,6 +59,18 @@ def create_apps(stopping: asyncio.Event):
     @internal.exception_handler(Conflict)
     async def conflict(request, exc):
         return JSONResponse({"detail": "Session does not hold this claim"}, status_code=409)
+
+    @public.exception_handler(OperationalError)
+    @internal.exception_handler(OperationalError)
+    @public.exception_handler(PoolTimeout)
+    @internal.exception_handler(PoolTimeout)
+    async def database_unavailable(request, exc):
+        # A refused or severed socket usually has no SQLSTATE. Keep ordinary
+        # statement errors visible, and never retry a transaction here.
+        state = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        if state and not state.startswith("08") and state not in {"53300", "57P01", "57P02", "57P03"}:
+            raise exc
+        return JSONResponse({"detail": "Database unavailable"}, status_code=503, headers={"Retry-After": "1"})
 
     @public.get("/health-check")
     @internal.get("/health-check")
