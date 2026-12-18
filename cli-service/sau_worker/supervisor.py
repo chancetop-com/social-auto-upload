@@ -141,7 +141,7 @@ def supervise(root):
         retry = Backoff()
         start_browsers(Settings.from_env(os.environ))
         monitor = start_monitor(root)
-        release = monitor[0] if monitor else None
+        release = monitor.agent if monitor else None
         retry_release = 0
         process = None
         due = time.monotonic()
@@ -151,6 +151,7 @@ def supervise(root):
                 if quitting and not action:
                     write(state / "request.json", {"generation": generation, "action": "stop"})
                     action = "stop"
+                exited = False
                 changing = release and release.needs_drain()
                 stopping = action or (state / "disabled").exists() or changing
                 if process is not None and process.poll() is not None:
@@ -162,6 +163,9 @@ def supervise(root):
                     write(status_file, status)
                     process = None
                     due = time.monotonic() + delay
+                    exited = reason == "unexpected"
+                if monitor and not action:
+                    monitor.observe(status["workerPid"], exited=exited)
                 if stopping:
                     if action == "force":
                         # Popen refers to this child; the CLI registry uses per-process nonces.
@@ -173,16 +177,19 @@ def supervise(root):
                         status.update(workerPid=None, nextAttempt=None)
                         write(status_file, status)
                         if changing and not action and not (state / "disabled").exists():
-                            if time.monotonic() >= retry_release:
+                            if release.can_advance() and time.monotonic() >= retry_release:
                                 if release.after_drain():
-                                    monitor[1].set()
+                                    monitor.stop()
                                     return 0 if requested(state, generation) else 75
+                                if read(release.pending).get("defect"):
+                                    monitor.wake.set()
                                 retry_release = time.monotonic() + 5
                         else:
                             if monitor:
-                                monitor[1].set()
+                                monitor.stop()
                             return 0
-                elif process is None and time.monotonic() >= due and not held(state / "worker.lock"):
+                elif (process is None and time.monotonic() >= due and not held(state / "worker.lock")
+                      and not (release and release.waiting_for_switch())):
                     started = time.monotonic()
                     process = subprocess.Popen([interpreter(root), "-IB", "-m", "sau_worker.desktop", "_worker",
                                                 generation], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log)

@@ -79,6 +79,16 @@ def installation(tmp_path, request):
                 return
             elif self.path == "/session":
                 reply = {"token": CREDENTIALS["SAU_SESSION_TOKEN"]}
+            elif self.path == "/session/release/discover":
+                local.discoveries.append(data)
+                local.allow_discovery.wait(6)
+                reply = {"approved": None, "assignment": local.assignment}
+            elif self.path == "/session/release/progress":
+                local.progress.append(data)
+                confirmed = data["phase"] == "ready"
+                if confirmed:
+                    local.assignment = None
+                reply = {"active": not confirmed, "confirmed": confirmed}
             elif self.path == "/session/report":
                 local.reports.append(data)
                 reply = {"sessionId": data["sessionId"]}
@@ -133,6 +143,11 @@ def installation(tmp_path, request):
                             results=[], leased=False, leases=[], poll_sessions=set(), mutex=threading.Lock(), ack=threading.Event(),
                             poll_entered=threading.Event(), allow_poll=threading.Event())
     local.waits = []
+    local.discoveries = []
+    local.progress = []
+    local.assignment = None
+    local.allow_discovery = threading.Event()
+    local.allow_discovery.set()
     local.allow_poll.set()
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as http:
         thread = threading.Thread(target=http.serve_forever, daemon=True)
@@ -161,6 +176,7 @@ def installation(tmp_path, request):
             yield root, local, control
         finally:
             release.touch()
+            local.allow_discovery.set()
             local.ack.set()
             local.allow_poll.set()
             with contextlib.suppress(Exception):
@@ -397,3 +413,140 @@ def test_draining_worker_keeps_original_lease_until_its_cli_finishes(installatio
         (root / "finish").touch()
         api.ack.set()
         stop.wait(timeout=8)
+
+
+def test_healthy_installed_supervisor_checks_once_then_waits_for_a_hint(installation):
+    root, api, cli = installation
+    (root / "program/release.revision").write_text("b" * 40)
+    api.ready = True
+    cli("start")
+    wait_for(lambda: api.discoveries and api.waits)
+    assert api.discoveries == [{
+        "machineId": "d2035b11-8239-414a-af0e-5ed02878bb90",
+        "target": "macos-arm64",
+        "revision": "b" * 40,
+    }]
+    time.sleep(5.5)
+    assert len(api.discoveries) == 1
+
+
+def test_superseded_hint_acknowledgement_preserves_newer_notification(installation):
+    from uuid import uuid4
+    from sau_worker.state import write
+
+    root, api, cli = installation
+    (root / "program/release.revision").write_text("b" * 40)
+    api.ready = True
+    cli("start")
+    wait_for(lambda: api.discoveries and api.waits)
+    session = api.reports[0]["sessionId"]
+    hint = root / "state/upgrade-hint.json"
+    api.allow_discovery.clear()
+    write(hint, {"batchId": str(uuid4()), "sessionId": str(uuid4())})
+    wait_for(lambda: len(api.discoveries) == 2, timeout=2)
+    assert hint.exists() and api.discoveries[-1]["sessionId"] == session
+    assert "batchId" not in api.discoveries[-1]
+    write(hint, {"batchId": str(uuid4()), "sessionId": session})
+    api.allow_discovery.set()
+    wait_for(lambda: len(api.discoveries) == 3 and not hint.exists(), timeout=2)
+    status = cli("status")
+    assert status["upgrade"] is None and status["claimReady"]
+    assert status["sessionId"] == session
+
+
+def test_restarted_supervisor_rechecks_interrupted_drain_before_staging(installation):
+    from uuid import uuid4
+    from sau_worker.state import write
+
+    root, api, cli = installation
+    (root / "program/release.revision").write_text("b" * 40)
+    batch = {"batchId": str(uuid4()), "releaseId": str(uuid4()), "target": "macos-arm64",
+             "revision": "b" * 40, "step": "draining"}
+    write(root / "state/upgrade.json", batch)
+    api.ready = True
+    api.allow_discovery.clear()
+    cli("start")
+    wait_for(lambda: api.discoveries)
+    assert api.discoveries[0].get("batchId") == batch["batchId"]
+    assert "sessionId" not in api.discoveries[0] and not api.progress
+    api.allow_discovery.set()  # The signed reply has no active assignment.
+    wait_for(lambda: api.waits)
+    assert not api.progress
+    assert not (root / ".versions/switch").exists()
+    assert cli("status")["upgrade"] is None
+
+
+def test_crash_discovery_is_immediate_then_staggered_until_worker_health_returns(installation):
+    root, api, cli = installation
+    (root / "program/release.revision").write_text("b" * 40)
+    clock = root / "advance"
+    clock.write_text("0")
+    # Advance just the disposable supervisor's monotonic clock, leaving HTTP
+    # signing, external assertions and the worker's report timestamps intact.
+    site = next((root / "program/runtime/lib").glob("python*/site-packages"))
+    (site / "clock.pth").write_text("import fixture_clock\n")
+    (site / "fixture_clock.py").write_text(
+        "import os, sys, time, pathlib\n"
+        f"if '_worker' in sys.argv and pathlib.Path({str(root / 'fail')!r}).exists(): os._exit(1)\n"
+        "if '_supervise' in sys.argv:\n"
+        "    original = time.monotonic\n"
+        f"    jump = pathlib.Path({str(clock)!r})\n"
+        "    time.monotonic = lambda: original() + float(jump.read_text())\n"
+    )
+    from sau_worker.state import atomic_write
+    api.ready = True
+    cli("start")
+    wait_for(lambda: api.discoveries and api.waits)
+    # Keep every replacement from reaching its first successful report.
+    worker_pid = cli("status")["workerPid"]
+    (root / "fail").touch()
+    try:
+        os.kill(worker_pid, signal.SIGKILL)
+        wait_for(lambda: len(api.discoveries) >= 2, timeout=2)
+        atomic_write(clock, "15")
+        time.sleep(.5)
+        assert len(api.discoveries) == 2
+        atomic_write(clock, "36")
+        time.sleep(.4)
+        wait_for(lambda: len(api.discoveries) == 3, timeout=2)
+        assert all("batchId" not in body for body in api.discoveries)
+    finally:
+        (root / "fail").unlink()
+    atomic_write(clock, "400")
+    wait_for(lambda: len(api.poll_sessions) == 2)
+    wait_for(lambda: cli("status")["claimReady"])
+    before = len(api.discoveries)
+    atomic_write(clock, "800")
+    time.sleep(.5)
+    assert len(api.discoveries) == before
+
+
+def test_busy_drain_renews_until_result_and_new_session_immediately_confirms(installation):
+    from uuid import uuid4
+    from sau_worker.state import write
+
+    root, api, cli = installation
+    (root / "program/release.revision").write_text("b" * 40)
+    api.ready = api.pending = True
+    cli("start")
+    wait_for(lambda: api.discoveries and (root / "calls").exists())
+    old = api.claims[0]
+    batch = {"batchId": str(uuid4()), "releaseId": str(uuid4()), "target": "macos-arm64",
+             "revision": "b" * 40, "version": "0.1.0"}
+    api.assignment = batch
+    write(root / "state/upgrade-hint.json", {"sessionId": old, "batchId": batch["batchId"]})
+    wait_for(lambda: api.progress, timeout=2)
+    (root / "finish").touch()
+    wait_for(lambda: api.results)
+    wait_for(lambda: any(d.get("batchId") == batch["batchId"] for d in api.discoveries), timeout=7)
+    assert [p["phase"] for p in api.progress] == ["draining"]
+    assert api.results[0]["sessionId"] == old
+    api.ack.set()
+    wait_for(lambda: (root / "state/release-check-result.json").exists() or
+             any(p["phase"] == "ready" for p in api.progress))
+    wait_for(lambda: api.progress[-1]["phase"] == "ready", timeout=2)
+    assert list(dict.fromkeys(p["phase"] for p in api.progress)) == ["draining", "staging", "switched", "ready"]
+    assert all(p["batchId"] == batch["batchId"] for p in api.progress)
+    assert api.progress[-1]["sessionId"] != old
+    assert api.progress[-1]["checkWorkflowId"] is None
+    assert cli("status")["upgrade"] is None
