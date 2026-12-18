@@ -752,3 +752,30 @@ def test_global_batch_slot_preserves_active_and_historical_batches_across_rollba
         assert conn.execute(
             "SELECT batch_id, phase, deadline FROM desktop_release_batch ORDER BY phase"
         ).fetchall() == expected
+
+
+@pytest.mark.asyncio
+async def test_reupgrade_requires_fresh_reports_even_if_the_previous_redis_index_survived(
+        gateway_env, monkeypatch, tmp_path):
+    from dispatch_fixture import dispatch_lab
+    from gateway_fixture import live_gateway
+    from test_presence import pulse
+    from test_release_schedule import register
+    from test_releases import manifest
+
+    async with dispatch_lab(monkeypatch, tmp_path) as first:
+        worker = first.worker("old")
+        await worker.report()
+        first.api.public.post("/session/heartbeat", auth=worker.settings.auth,
+                              json=pulse(worker)).raise_for_status()
+
+    downgrade(gateway_env, "0004_live_session_commands")
+    migrate(gateway_env)
+    # Old Redis data may still be within its TTL. A brand new schedule
+    # cannot regard those scores as confirmed inventory for this attempt.
+    with live_gateway(tls=first.tls) as retry:
+        release = register(retry, manifest())
+        assert release["presenceStatus"] == "rebuilding"
+        assert not release["batches"] and not release["onlineReady"]
+        stale = retry.public.post("/session/heartbeat", auth=worker.settings.auth, json=pulse(worker, 2))
+        assert stale.status_code == 409
