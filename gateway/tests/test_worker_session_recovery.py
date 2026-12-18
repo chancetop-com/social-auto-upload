@@ -199,3 +199,55 @@ async def test_reconnect_after_predownload_still_requires_a_fresh_start(postiz, 
     else:
         assert prepared == ([] if remove else [task["media"]])
         assert not dispatch.uploads()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["expired-binding", "redis-timeout"])
+async def test_worker_rebuilds_after_rejected_heartbeat(dispatch, monkeypatch, fault):
+    """The duration driver stops on a 409. Check the actual poller's next two requests."""
+    import os
+
+    import redis
+
+    worker = dispatch.worker("operator-approved", WORKER_HEARTBEAT_INTERVAL_SECONDS="1")
+    completed, trace = asyncio.Event(), []
+    execute = redis.Redis.execute_command
+
+    def interrupt(client, command, *args, **kwargs):
+        if fault == "redis-timeout" and dispatch.metrics.route.get() == "/session/heartbeat" and command == "EVALSHA":
+            monkeypatch.setattr(redis.Redis, "execute_command", execute)
+            raise redis.TimeoutError("one failed confirmation")
+        return execute(client, command, *args, **kwargs)
+
+    async def observe(response):
+        path = response.request.url.path
+        if path not in ("/session/heartbeat", "/session/report"):
+            return
+        await response.aread()
+        body = json.loads(response.request.content)
+        assert body["sessionId"] == worker.session_id
+        version = body.get("reportSequence", body.get("snapshotVersion"))
+        trace.append((path, response.status_code, version))
+        if len(trace) == 1 and fault == "expired-binding":
+            with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as cache:
+                binding, = cache.scan_iter(match="*" + worker.session_id)
+                cache.delete(binding)
+        if len(trace) >= 4 and response.is_success and path == "/session/heartbeat":
+            completed.set()
+
+    monkeypatch.setattr(redis.Redis, "execute_command", interrupt)
+    dispatch.client.event_hooks["response"].append(observe)
+    polling = asyncio.create_task(worker.poll())
+    try:
+        async with asyncio.timeout(8):
+            await completed.wait()
+    finally:
+        polling.cancel()
+        with suppress(asyncio.CancelledError):
+            await polling
+    assert trace[:4] == [
+        ("/session/report", 200, 1),
+        ("/session/heartbeat", 409, 1),
+        ("/session/report", 200, 2),
+        ("/session/heartbeat", 200, 2),
+    ]

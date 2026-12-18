@@ -48,6 +48,7 @@ def validate_duration(run):
     if mode == "installed":
         assert paths["/session/release/discover"]["finished"] >= n
     if mode == "v3":
+        assert not run.get("server_heartbeat_failures") and not run.get("redis_failures")
         assert not any(path["writes"] or path["lock_calls"] for path in paths.values())
         assert abs(paths["background"]["transactions"] - elapsed / 5) <= 1
         assert run["parked_without_db"] > 0
