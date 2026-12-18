@@ -90,7 +90,7 @@ async def test_idle_rechecks_do_not_keep_a_session_online(periodic, dispatch):
     assert await request is None
     assert len(metrics.checks) >= 3
     assert last_contact() == first
-    assert metrics.cost("/publish-task/claim")["writes"] == 1
+    assert metrics.cost("/publish-task/claim")["writes"] == 0
     assert metrics.checked_out == 0
     assert await worker.claim(0) is None
     assert last_contact() > first

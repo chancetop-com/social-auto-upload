@@ -14,7 +14,8 @@ from sqlalchemy.types import BigInteger, DateTime
 from . import deadlines, leases, releases
 from .models import CheckReceipt, PublishReceipt, PublishTask
 from .routing import Scope
-from .schema import AuthSession, Base, DesktopSession, Occurrence, build_engine
+from .presence import Presence
+from .schema import AuthSession, Base, DesktopInstallation, DesktopSession, Occurrence, build_engine
 from .session_cache import SessionCache
 
 
@@ -202,6 +203,7 @@ class Store:
         self.dsn = dsn
         self.engine = build_engine(dsn)
         self.session_cache = SessionCache()
+        self.presence = Presence(self.session_cache.redis, releases.online_seconds)
         self.lease_policy = leases.LeasePolicy.from_env()
         self.claim_seconds = int(os.environ.get("GATEWAY_CLAIM_TIMEOUT_SECONDS", 1800))
         self.result_seconds = int(os.environ.get("GATEWAY_RESULT_TIMEOUT_SECONDS", 1800))
@@ -283,27 +285,61 @@ class Store:
         self.session_cache.put(session)
         return session
 
-    def require_owner(self, session_id, client_id, *, with_report=False, contact=False):
+    def require_owner(self, session_id, client_id, *, with_report=False, contact=False, returning_slot=False):
         # The owner is immutable for the lifetime of the session.
         with self.connect() as db:
             # Only a new poll is a contact. Internal rechecks should neither
             # rewrite the row nor extend the lifetime of a lost connection.
-            column = DesktopSession.report if with_report else 1
-            query = (update(DesktopSession).values(last_contact_at=func.clock_timestamp()).returning(column)
-                     if contact else select(column))
-            found = db.scalar(query.where(
+            if contact or returning_slot:
+                query = select(DesktopSession.report, DesktopInstallation.worker_session).outerjoin(
+                    DesktopInstallation, DesktopInstallation.machine_id == DesktopSession.client_id)
+            else:
+                query = select(DesktopSession.report if with_report else 1)
+            found = db.execute(query.where(
                 DesktopSession.session_id == session_id,
                 DesktopSession.client_id == client_id,
-            ))
+            )).first()
             if found is None:
                 raise Missing()
-            if with_report:
-                return found
+            if returning_slot:
+                return found[0] if self._current(found[0], session_id, found[1]) else None
+            if contact and not self._current(found[0], session_id, found[1]):
+                raise Conflict()
+            if contact and self.presence.redis is None:
+                # Explicit local mode has no Redis reader or writer.
+                db.execute(update(DesktopSession).where(
+                    DesktopSession.session_id == session_id).values(last_contact_at=func.clock_timestamp()))
+        if contact:
+            self.presence.touch_session(session_id, client_id, found[0])
+        if with_report:
+            return found[0]
+
+    @staticmethod
+    def _current(report, session_id, current):
+        return report["mode"] != "worker" or not report.get("installation") or session_id == current
+
+    @staticmethod
+    def _lock_installation(db, installation, session_id):
+        # Serialize the first registration as well as later handoffs. A
+        # claimant holds its own session lock until task or preparation commit.
+        query = select(DesktopInstallation.worker_session).where(
+            DesktopInstallation.machine_id == installation.machineId).with_for_update()
+        row = db.execute(query).first()
+        if row is None:
+            db.execute(pg_insert(DesktopInstallation).values(
+                machine_id=installation.machineId, target=installation.target,
+                revision=installation.revision).on_conflict_do_nothing())
+            row = db.execute(query).one()
+        current = row[0]
+        if current and current != session_id:
+            db.execute(select(DesktopSession.session_id).where(
+                DesktopSession.session_id == current).with_for_update())
+        return current
 
     def report(self, session, client_id):
         with self.connect() as db:
-            if session.installation:
-                releases.current_lock(db)
+            install = session.installation if session.mode == "worker" else None
+            current = self._lock_installation(db, install, session.sessionId) if install else None
             payload = session.model_dump(mode="json")
             if not session.installation:
                 payload.pop("installation")
@@ -334,7 +370,7 @@ class Store:
                 set_={
                     "report": stmt.excluded.report,
                     "reported_at": func.clock_timestamp(),
-                    "last_contact_at": func.clock_timestamp(),
+                    **({"last_contact_at": func.clock_timestamp()} if self.presence.redis is None else {}),
                 },
                 where=and_(
                     DesktopSession.client_id == stmt.excluded.client_id,
@@ -350,7 +386,8 @@ class Store:
                 ),
             ).returning(
                 DesktopSession.session_id.label("sessionId"),
-                DesktopSession.last_contact_at.label("lastContactAt"),
+                (DesktopSession.reported_at if self.presence.redis is not None else
+                 DesktopSession.last_contact_at).label("lastContactAt"),
                 select(previous.c.report).scalar_subquery().label("previous"),
             )
             result = one(db.execute(stmt))
@@ -364,7 +401,11 @@ class Store:
             prior = result.pop("previous")
             if session.reportSequence is not None:
                 result["reportSequence"] = session.reportSequence
-            if (install := session.installation) and session.mode == "worker":
+            if install:
+                # Only a new process UUID may take over. Existing session rows
+                # survive replacement or revocation for authorized late receipts.
+                if prior is not None and current != session.sessionId:
+                    raise Conflict()
                 releases.observe(
                     db,
                     install.machineId,
@@ -372,7 +413,34 @@ class Store:
                     install.revision,
                     session.sessionId,
                 )
-            return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
+        enabled = self.presence.bind(session, client_id, result["lastContactAt"], current)
+        result.update(heartbeatEnabled=enabled, upgradePending=False)
+        return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
+
+    def heartbeat(self, body, client_id):
+        if not self.presence.heartbeat(body, client_id):
+            return None
+        return {**body.model_dump(), "upgradePending": False}
+
+    def revoke_binding(self, session_id):
+        """Retire one installation binding, retaining the session and its grants."""
+        with self.connect() as db:
+            client = db.scalar(select(DesktopSession.client_id).where(
+                DesktopSession.session_id == session_id,
+                DesktopSession.report["mode"].astext == "worker",
+                DesktopSession.report["installation"].is_not(None)))
+            if client is None:
+                raise Missing()
+            current = db.scalar(select(DesktopInstallation.worker_session).where(
+                DesktopInstallation.machine_id == client).with_for_update())
+            if current != session_id:
+                return False
+            db.execute(select(DesktopSession.session_id).where(
+                DesktopSession.session_id == session_id).with_for_update())
+            stamp = db.scalar(update(DesktopInstallation).where(
+                DesktopInstallation.machine_id == client).values(worker_session=None).returning(func.clock_timestamp()))
+        self.presence.revoke(session_id, client, stamp)
+        return True
 
     def session(self, session_id):
         with self.connect() as db:
@@ -380,42 +448,65 @@ class Store:
                 db.execute(
                     select(
                         DesktopSession.report,
-                        DesktopSession.last_contact_at.label("lastContactAt"),
-                    ).where(DesktopSession.session_id == session_id)
+                        DesktopSession.reported_at.label("reportedAt"),
+                        DesktopSession.last_contact_at,
+                        DesktopInstallation.worker_session,
+                        func.clock_timestamp().label("now"),
+                    ).outerjoin(DesktopInstallation, DesktopInstallation.machine_id == DesktopSession.client_id)
+                    .where(DesktopSession.session_id == session_id)
                 )
             )
             if row is None:
                 raise Missing()
-            return {**row["report"], "lastContactAt": row["lastContactAt"]}
+        if self.presence.redis is None:
+            contact = row["last_contact_at"]
+            online = (row["now"] - row["last_contact_at"]).total_seconds() < releases.online_seconds()
+        else:
+            contact, online = self.presence.contact(self.presence.sessions, session_id)
+        if not self._current(row["report"], session_id, row["worker_session"]):
+            online = False
+        return {**row["report"], "lastContactAt": contact or row["reportedAt"],
+                "reportedAt": row["reportedAt"], "online": online}
 
     def browser_windows(self):
         """Every window reported by an online worker, freshest name per key."""
+        if self.presence.redis is None:
+            # Explicit database-only development mode.
+            live = """
+                SELECT session_id, reported_at AS confirmed
+                FROM desktop_session WHERE last_contact_at >
+                    clock_timestamp() - make_interval(secs => :online_seconds)
+            """
+            args = {"online_seconds": releases.online_seconds()}
+        else:
+            evidence = self.presence.snapshot()
+            live = """
+                SELECT * FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS timestamptz[]))
+                    AS online(session_id, confirmed)
+            """
+            args = {"ids": list(evidence.sessions),
+                    "times": [evidence.confirmed.get(sid) for sid in evidence.sessions]}
         with self.connect() as db:
-            rows = all_rows(
-                db.execute(
-                    text(
-                        """
-                        SELECT provider, "profileId", name FROM (
-                            SELECT DISTINCT ON (p->>'provider', profile->>'profileId')
-                                p->>'provider' AS provider,
-                                profile->>'profileId' AS "profileId",
-                                coalesce(profile->>'name', '') AS name
-                            FROM desktop_session s
-                            CROSS JOIN LATERAL jsonb_array_elements(s.report->'providers') AS p
-                            CROSS JOIN LATERAL jsonb_array_elements(p->'profiles') AS profile
-                            WHERE s.report->>'mode' = 'worker'
-                             AND (p->>'available')::boolean
-                             AND s.last_contact_at > clock_timestamp()
-                                 - make_interval(secs => :online_seconds)
-                            ORDER BY p->>'provider', profile->>'profileId',
-                                s.reported_at DESC, s.last_contact_at DESC, s.session_id
-                        ) visible
-                        ORDER BY provider, name, "profileId"
-                        """
-                    ),
-                    {"online_seconds": releases.online_seconds()},
-                )
-            )
+            rows = all_rows(db.execute(text(f"""
+                WITH online AS ({live})
+                SELECT provider, "profileId", name FROM (
+                    SELECT DISTINCT ON (p->>'provider', profile->>'profileId')
+                        p->>'provider' AS provider,
+                        profile->>'profileId' AS "profileId",
+                        coalesce(profile->>'name', '') AS name
+                    FROM desktop_session s JOIN online USING (session_id)
+                    CROSS JOIN LATERAL jsonb_array_elements(s.report->'providers') AS p
+                    CROSS JOIN LATERAL jsonb_array_elements(p->'profiles') AS profile
+                    WHERE s.report->>'mode' = 'worker'
+                      AND (s.report->'installation' IS NULL OR EXISTS (
+                          SELECT 1 FROM desktop_installation m
+                          WHERE m.machine_id = s.client_id AND m.worker_session = s.session_id))
+                      AND (p->>'available')::boolean
+                    ORDER BY p->>'provider', profile->>'profileId',
+                        coalesce(online.confirmed, s.reported_at) DESC, s.session_id
+                ) visible
+                ORDER BY provider, name, "profileId"
+            """), args))
         return {"count": len(rows), "windows": rows}
 
     def enqueue(self, task, target_session=None):

@@ -49,6 +49,12 @@ class CreateAuthSession(WireModel):
     token: UUID | None = None
 
 
+class Heartbeat(WireModel):
+    sessionId: UUID
+    snapshotVersion: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+    heartbeatSeq: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+
 class Session(WireModel):
     model_config = ConfigDict(extra="ignore")  # tolerate workers that still report retired fields
     installation: Installation | None = None
