@@ -6,6 +6,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from .leases import ELIGIBLE_PROFILE, OCCUPIED_SLOTS
+from .releases import ACTIVE, CLAIM_STATUS
 from .routing import ProfileNotice
 
 
@@ -101,6 +102,10 @@ def urgent_candidates(store, sessions, preparers):
     # A positive index hit may be full while a missed report made another
     # session eligible. Consult live inventory in one batch. Prefer claimable
     # work before limiting routes, but keep spare room for expiry hints.
+    status = CLAIM_STATUS.format(
+        machine="s.client_id", session="s.session_id", revision="s.report->'installation'->>'revision'",
+        batch="(s.report->'installation'->>'batchId')::uuid",
+    )
     with store.connect() as db:
         return db.execute(text(f"""
             WITH available AS MATERIALIZED (
@@ -109,6 +114,12 @@ def urgent_candidates(store, sessions, preparers):
                 JOIN desktop_session s ON s.session_id = w.id
                 WHERE s.report->>'mode' = 'worker' AND (s.report->>'freeSlots')::int > 0
                   AND s.report->'preparedStarts' = 'true'::jsonb
+                  AND NOT coalesce((s.report->>'draining')::boolean, false)
+                  -- Filter before DISTINCT ON. One stale waiter would otherwise
+                  -- consume a route's only wakeup for this entire scan.
+                  AND (s.report->'installation' IS NULL OR EXISTS (
+                      SELECT 1 FROM ({status}) admission WHERE NOT admission.blocked
+                  ))
                   AND ({OCCUPIED_SLOTS.format(session="s.session_id")}) < (s.report->>'capacity')::int
             ), routes AS MATERIALIZED (
                 SELECT s.session_id, s.priority, s.report->'capabilities' AS capabilities,
@@ -136,4 +147,4 @@ def urgent_candidates(store, sessions, preparers):
             UNION ALL
             (SELECT session_id, 'preparation' FROM preparations
              ORDER BY expires_at, workflow_id LIMIT 128)
-        """), {"sessions": sessions, "preparers": preparers}).all()
+        """), {"sessions": sessions, "preparers": preparers, "active": list(ACTIVE)}).all()

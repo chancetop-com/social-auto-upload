@@ -4,7 +4,7 @@ import asyncio
 import pytest
 
 from dispatch_fixture import dispatch
-from test_presence import fast_expiry, pulse, report
+from test_presence import details, fast_expiry, pulse, report
 from test_release_schedule import register
 from test_releases import manifest, poll, progress, session
 
@@ -124,6 +124,9 @@ async def test_repeated_partial_index_loss_restarts_observation_on_both_gateways
         cache.delete(installation_index)
         release = register(peer, manifest())
         assert not release["batches"] and release["presenceStatus"] == "rebuilding"
+        assert release["nodes"][0]["workerOnline"] is None
+        assert details(peer, worker)["online"] is None
+        assert details(api, worker)["online"] is None
         assert api.public.post("/session/heartbeat", auth=auth, json=pulse(worker)).status_code == 409
         refresh(2)
         await asyncio.sleep(.65)
@@ -317,3 +320,28 @@ async def test_report_restores_installation_after_a_claim_only_restored_the_sess
     assigned, = status(api, release)["batches"]
     assert assigned["machineId"] == node["machineId"]
     assert reply["upgradePending"] and reply["batchId"] == assigned["batchId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["missing", "stale"])
+async def test_first_session_lookup_after_index_damage_is_unknown(dispatch, fault):
+    import os
+
+    import redis
+
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    await worker.post("/session/report", report(worker))
+    assert details(api, worker)["online"] is True
+    with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as cache:
+        sessions = next(key for key in cache.scan_iter(match="*:sessions")
+                        if cache.zscore(key, worker.session_id) is not None)
+        if fault == "missing":
+            cache.delete(sessions)
+        else:
+            cache.zadd(sessions, {worker.session_id: 1})
+    # No intervening audit, release registration or heartbeat to detect the damage.
+    assert details(api, worker)["online"] is None
+    release = register(api, manifest())
+    assert release["presenceStatus"] == "rebuilding"
+    assert release["nodes"][0]["workerOnline"] is None

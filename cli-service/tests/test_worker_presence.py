@@ -409,3 +409,131 @@ async def test_light_failure_uses_report_recovery_and_preserves_claim_backoff(mo
         assert [t for t, _ in desk.reports] == [0, 12]
         assert [t for t, _ in desk.heartbeats] == [5, 15, 20]
         assert [t for t, _ in desk.claims] == [0, 2, 12, 20]
+
+
+@pytest.mark.asyncio
+async def test_transient_reauthentication_failure_retries_exchange_before_report(monkeypatch):
+    monkeypatch.setattr("random.uniform", lambda low, high: high)
+    desk = PresenceDesktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
+    normal = desk.respond
+    exchanges, rejected = [], []
+
+    async def gateway(request):
+        path = request.url.path
+        if path == "/session":
+            exchanges.append(desk.now)
+            if len(exchanges) == 2:
+                return httpx.Response(503, headers={"Retry-After": "6"})
+        elif path in ("/session/heartbeat", "/session/report") and desk.now >= 5 and len(exchanges) < 3:
+            rejected.append(desk.now)
+            return httpx.Response(401)
+        return await normal(request)
+
+    desk.respond = gateway
+    await desk.run_for(monkeypatch, 20)
+    assert exchanges == [0, 5, 12]
+    assert rejected == [5]
+    assert [t for t, _ in desk.reports] == [0, 12]
+    assert desk.heartbeats[-1][0] == 20
+
+
+def validation_desktop(monkeypatch, tmp_path):
+    monkeypatch.setattr("random.uniform", lambda low, high: high)
+    desk = PresenceDesktop()
+    state = desk.installed(monkeypatch, tmp_path)
+    upgrade = state / "upgrade.json"
+    upgrade.write_text(json.dumps({"batchId": str(uuid4()), "releaseId": str(uuid4()), "step": "validating",
+                                   "switched": True, "revision": "a" * 40, "target": "macos-arm64"}))
+    (state / "release-check-target.json").write_text(json.dumps(
+        {"provider": "bitbrowser", "profile": "one", "platform": "tiktok"}))
+    return desk, state, upgrade
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["self-check", "claim"])
+@pytest.mark.parametrize("status", [429, 503, 401, 403, 422])
+async def test_validation_respects_gateway_retry_and_ends_with_batch(monkeypatch, tmp_path, endpoint, status):
+    desk, state, upgrade = validation_desktop(monkeypatch, tmp_path)
+    normal = desk.respond
+    attempts = []
+
+    async def gateway(request):
+        if request.url.path == "/session/report" and not desk.reports:
+            asyncio.get_running_loop().call_later(15, upgrade.unlink)
+        if upgrade.exists():
+            if request.url.path.endswith("/" + endpoint):
+                attempts.append(desk.now)
+                return httpx.Response(status, headers={"Retry-After": "90"})
+            if request.url.path.endswith("/self-check"):
+                return httpx.Response(200, json={"workflowId": "self-check"})
+        return await normal(request)
+
+    async def paired(args, *unused, **kwargs):
+        assert args == ["--version"]
+        return subprocess.CompletedProcess(args, 0, f"sau {__version__}", "")
+
+    simulate_cli(monkeypatch, paired)
+    desk.respond = gateway
+    with lock(state / "supervisor.lock"):
+        await desk.run_for(monkeypatch, 20)
+    assert attempts == ([0, 0] if status == 401 else [0])
+    assert len(desk.devices) == (2 if status == 401 else 1)
+    assert 15 <= desk.claims[0][0] <= 17
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["queue", "claim", "result", "unauthorized"])
+async def test_validation_retries_only_the_failed_stage(monkeypatch, tmp_path, fault):
+    desk, state, _ = validation_desktop(monkeypatch, tmp_path)
+    normal = desk.respond
+    sessions, queues, claims, checks, results = [], [], [], [], []
+    task = {"workflowId": "probe", "provider": "bitbrowser", "profileId": "one", "platform": "tiktok",
+            "action": "check", "requiredCapability": "tiktok.check"}
+
+    async def gateway(request):
+        path = request.url.path
+        if path == "/session/report" and json.loads(request.content)["mode"] == "self-check":
+            sessions.append(json.loads(request.content)["sessionId"])
+        if path.endswith("/self-check"):
+            queues.append((path, json.loads(request.content)))
+            if fault == "queue" and len(queues) == 1:
+                raise httpx.ReadError("enqueue acknowledgement lost", request=request)
+            return httpx.Response(200, json={"workflowId": "probe"})
+        if path == "/publish-task/claim":
+            claims.append(desk.now)
+            if fault == "claim" and len(claims) == 1:
+                return httpx.Response(429, headers={"Retry-After": "90"})
+            return httpx.Response(200, json={"task": {"workflowId": "probe", "task": task}})
+        if path == "/publish-task/result":
+            results.append(json.loads(request.content))
+            if fault == "unauthorized":
+                return httpx.Response(401)
+            if fault == "result" and len(results) == 1:
+                raise httpx.ReadError("receipt acknowledgement lost", request=request)
+            return httpx.Response(200, json={"state": "succeeded", "workflowId": "probe"})
+        return await normal(request)
+
+    async def command(args, *unused, **kwargs):
+        if args != ["--version"]:
+            checks.append(args[:2])
+        output = f"sau {__version__}" if args == ["--version"] else "valid"
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    simulate_cli(monkeypatch, command)
+    desk.respond = gateway
+    with lock(state / "supervisor.lock"):
+        await desk.run_for(monkeypatch, 100)
+    assert len(sessions) == 1
+    assert len(queues) == (2 if fault == "queue" else 1)
+    assert queues[0] == queues[-1]
+    assert claims == {"claim": [0, 91], "queue": [2]}.get(fault, [0])
+    assert checks == [["tiktok", "check"]]
+    assert len(results) == (2 if fault in ("result", "unauthorized") else 1)
+    assert results[0] == results[-1]
+    assert results[0]["sessionId"] == sessions[0]
+    assert results[0]["receipt"]["platformLogin"] == "valid"
+    receipt = state / "release-check-result.json"
+    if fault == "unauthorized":
+        assert len(desk.devices) == 2 and not receipt.exists()
+    else:
+        assert json.loads(receipt.read_text())["checkWorkflowId"] == "probe"

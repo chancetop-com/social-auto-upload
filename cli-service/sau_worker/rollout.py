@@ -660,7 +660,9 @@ class ReleaseAgent:
         if batch.get("step") in ("draining", "staging", "validating"):
             observed["batchId"] = batch["batchId"]
         worker = read(self.state / "worker.json")
-        if (worker.get("sessionId") and held(self.state / "worker.lock") and
+        # A new process writes local status even when its first report failed.
+        # Until the Gateway confirms it, renew by installation and batch only.
+        if (worker.get("sessionId") and worker.get("updatedAt") and held(self.state / "worker.lock") and
                 worker.get("pid") == read(self.state / "supervisor.json").get("workerPid")):
             observed["sessionId"] = worker["sessionId"]
         reply = self.post("discover", observed)

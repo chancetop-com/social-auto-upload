@@ -372,3 +372,28 @@ def test_assignment_then_post_during_inflight_lookup_only_runs_on_new_worker(pos
     assert fresh != original and fleet.receipt("during-lookup")["sessionId"] == fresh
     assert node.installs() == ["v1", "v2"] and node.calls("upload-video") == ["v2"]
     assert len(postiz[0]) == 1
+
+
+def test_first_report_throttled_during_switch_keeps_the_active_batch(fleet, monkeypatch):
+    from fastapi import HTTPException
+    from sau_gateway.database import Store
+
+    node = fleet.install()
+    node.await_ready("v1")
+    report = Store.report
+    throttled = False
+
+    def throttle_once(store, session, client):
+        nonlocal throttled
+        if (not throttled and session.mode == "worker" and session.installation
+                and session.installation.revision == fleet.pins["v2"]):
+            throttled = True
+            # The Supervisor will discover again before the Worker can retry.
+            raise HTTPException(503, "Presence recovering", headers={"Retry-After": "7"})
+        return report(store, session, client)
+
+    monkeypatch.setattr(Store, "report", throttle_once)
+    fleet.release("v2")
+    node.await_ready("v2")
+    assert throttled
+    assert node.installs() == ["v1", "v2"]

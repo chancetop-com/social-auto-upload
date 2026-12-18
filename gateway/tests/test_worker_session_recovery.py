@@ -251,3 +251,53 @@ async def test_worker_rebuilds_after_rejected_heartbeat(dispatch, monkeypatch, f
         ("/session/report", 200, 2),
         ("/session/heartbeat", 200, 2),
     ]
+
+
+@pytest.fixture
+def short_claim_lease(monkeypatch):
+    monkeypatch.setenv("GATEWAY_PROFILE_RENEW_SECONDS", "1")
+    monkeypatch.setenv("GATEWAY_PROFILE_LEASE_SECONDS", "2")
+    monkeypatch.setenv("GATEWAY_RECHECK_SECONDS", "30")
+
+
+@pytest.mark.asyncio
+async def test_lost_claim_restores_slot_without_replaying_original(short_claim_lease, dispatch):
+    api = dispatch.api.internal
+    worker = dispatch.worker("operator-approved", WORKER_HEARTBEAT_INTERVAL_SECONDS="1",
+                             WORKER_CLAIM_WAIT_SECONDS="25", WORKER_RETRY_INITIAL_SECONDS="1")
+    lost, finished = asyncio.Event(), asyncio.Event()
+    claims = []
+
+    async def interrupt(response):
+        if response.request.url.path == "/publish-task/result":
+            response.raise_for_status()
+            finished.set()
+        if response.request.url.path != "/publish-task/claim":
+            return
+        await response.aread()
+        record = response.raise_for_status().json()["task"]
+        if not record:
+            return
+        claims.append(record["workflowId"])
+        if not lost.is_set():
+            lost.set()
+            raise httpx.ReadError("claim committed, reply lost", request=response.request)
+
+    def enqueue(workflow):
+        body = dict(workflowId=workflow, provider="local-chrome", profileId="operator-approved",
+                    action="check", platform="tiktok", requiredCapability="tiktok.check")
+        return api.post("/internal/occurrences", json=body).raise_for_status().json()
+
+    dispatch.client.event_hooks["response"].append(interrupt)
+    enqueue("original")
+    polling = asyncio.create_task(worker.poll())
+    try:
+        await asyncio.wait_for(lost.wait(), 5)
+        enqueue("next")
+        await asyncio.wait_for(finished.wait(), 7)
+        assert claims == ["original", "next"]
+        assert enqueue("original")["state"] == "claimed"
+    finally:
+        polling.cancel()
+        with suppress(asyncio.CancelledError):
+            await polling

@@ -49,12 +49,22 @@ def holder(db, task):
     )
 
 
-OCCUPIED_SLOTS = """
-    SELECT count(*) FROM occurrence o LEFT JOIN profile_lease l ON l.grant_id = o.lease_grant_id
+_LIVE_COMMANDS = """
+    FROM occurrence o LEFT JOIN profile_lease l ON l.grant_id = o.lease_grant_id
     WHERE o.session_id = {session} AND o.command_ended_at IS NULL AND (
          l.expires_at > clock_timestamp() OR (o.lease_grant_id IS NULL
          AND o.lease_expires_at > clock_timestamp() AND o.state IN ('claimed', 'started')))
 """
+OCCUPIED_SLOTS = "SELECT count(*) " + _LIVE_COMMANDS
+
+
+def slot_availability(db, session_id):
+    # Same indexed scan as the occupancy count. A lost delivery can leave
+    # the Worker advertising a slot still covered by an unexpired grant.
+    return db.execute(text("""
+        SELECT count(*), extract(epoch FROM
+            min(coalesce(l.expires_at, o.lease_expires_at)) - clock_timestamp())
+    """ + _LIVE_COMMANDS.format(session=":session_id")), {"session_id": session_id}).one()
 
 
 def occupied_slots(db, session_id):

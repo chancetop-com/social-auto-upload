@@ -103,7 +103,7 @@ def installation(tmp_path, request):
                         reply = {"task": {"workflowId": "occ", "task": task}}
                         if local.leased:
                             expires = datetime.now(timezone.utc) + timedelta(seconds=900)
-                            reply["task"].update(leaseGrantId="10000000-0000-4000-8000-000000000001", renewAfterSeconds=.2,
+                            reply["task"].update(leaseGrantId="10000000-0000-4000-8000-000000000001", renewAfterSeconds=1,
                                                  claimedAt=datetime.now(timezone.utc).isoformat(),
                                                  leaseExpiresAt=expires.isoformat())
                 if not reply["task"]:

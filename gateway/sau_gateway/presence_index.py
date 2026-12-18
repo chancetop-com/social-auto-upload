@@ -42,6 +42,14 @@ end
 return {result, 0}
 """
 
+_LOOKUP = _FENCE + """
+if not valid() then return false end
+local score = redis.call('ZSCORE', KEYS[tonumber(ARGV[1])], ARGV[2])
+local stamp = redis.call('HGET', KEYS[4], ARGV[3] .. ARGV[2])
+if score ~= stamp then return 0 end
+return {score, redis.call('TIME'), redis.call('HGET', KEYS[4], 'start')}
+"""
+
 _CHECK = _FENCE + """
 if not valid() or redis.call('HGET', KEYS[4], 'server') ~= ARGV[1] then return false end
 return redis.call('HGET', KEYS[4], 'start')
@@ -79,6 +87,7 @@ class Index:
         self._lock = Lock()
         self._start = redis.register_script(_START)
         self._check = redis.register_script(_CHECK)
+        self._lookup = redis.register_script(_LOOKUP)
         self._complete = redis.register_script(_COMPLETE)
 
     @property
@@ -101,6 +110,14 @@ class Index:
                 raise HTTPException(503, "Presence recovering", headers={"Retry-After": "1"})
             self._inflight.add(device)
         try:
+            # Reserve the early recovery probe for a subsequent full report.
+            # An outage discovered by this report's lookup must not also
+            # consume the probe during its post-commit binding.
+            if self.needs_check:
+                try:
+                    self.ensure(report=True)
+                except (RedisError, OSError):
+                    self.failed()
             yield
         finally:
             with self._reports:
@@ -137,12 +154,12 @@ class Index:
             """), {"old": self.epoch})
             return epoch or db.scalar(text("SELECT presence_epoch FROM desktop_release_schedule"))
 
-    def script(self, body, *, report=False, wake_scheduler=True):
+    def script(self, body, *, wake_scheduler=True):
         command = self.redis.register_script(_BEGIN + body + _END)
 
         def execute(*, keys, args):
             if self.needs_check:
-                self.ensure(report=report)
+                self.ensure()
             try:
                 result, probe = command(keys=[*keys, self.keys[-1]], args=[*args, self.window(), self.epoch])
             except ResponseError as exc:
@@ -168,6 +185,20 @@ class Index:
         # sorted sets. Check the server identity and eviction watermark only
         # on audits, never on every heartbeat or new long poll.
         return self.redis.info("server")["run_id"] + ":" + str(self.redis.info("stats")["evicted_keys"])
+
+    def lookup(self, key, identifier):
+        """Check the generation, counts and this member's evidence in one read."""
+        if self.needs_check:
+            self.ensure()
+        epoch = self.epoch
+        position, tag = (1, "s") if key == self.keys[0] else (3, "m")
+        result = self._lookup(keys=self.keys, args=[position, str(identifier), tag, epoch])
+        if result is None:
+            self.ensure()
+        elif result == 0:
+            self.invalidate(epoch)
+        elif epoch == self.epoch and not self.needs_check:
+            return result
 
     def inspected(self):
         return self._check(keys=self.keys, args=[self._server(), self.epoch])

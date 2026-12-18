@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import httpx
 
@@ -131,8 +131,10 @@ def create_apps(stopping: asyncio.Event):
         session = await asyncio.to_thread(store.require_owner, session_id, request.state.client_id, with_report=True)
         if session["mode"] != "self-check":
             raise HTTPException(409, "Use a dedicated self-check session")
-        task = CheckTask(**target.model_dump(), action="check", workflowId=f"check-{uuid4()}",
-                    requiredCapability=f"{target.platform}.check")
+        # A dedicated check can lose its enqueue response and retry on another Gateway.
+        check_id = uuid5(session_id, target.model_dump_json())
+        task = CheckTask(**target.model_dump(), action="check", workflowId=f"check-{check_id}",
+                         requiredCapability=f"{target.platform}.check")
         record, inserted, _ = await asyncio.to_thread(store.enqueue, task, target_session=session_id)
         if inserted:
             await wakeups.publish(TaskNotice.for_task(task, session_id=session_id))
@@ -206,7 +208,9 @@ def create_apps(stopping: asyncio.Event):
                     # locked recheck, even if the poll has just timed out.
                     if not task and waiter.upgrade:
                         continue
-                    if task or waiter.scope.draining or not await wakeups.wait(waiter, deadline, disconnect):
+                    if task or waiter.scope.draining or not await wakeups.wait(
+                        waiter, deadline, disconnect, slot_delay=decision.slot_delay
+                    ):
                         return {"task": task}
             return {"task": None}
         finally:

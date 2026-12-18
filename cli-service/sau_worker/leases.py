@@ -45,7 +45,8 @@ class LeasedClaim(dict):
         self.sent = sent
         self.claimed_at = expiry(record.get("claimedAt"))
         expires = expiry(record.get("leaseExpiresAt"))
-        if expires <= self.claimed_at:
+        # The advertised first renewal must fit within the issued grant.
+        if expires - self.claimed_at <= record["renewAfterSeconds"]:
             raise httpx.RemoteProtocolError("Gateway returned an invalid Profile lease lifetime")
         self.deadline = self.until(expires)
 
@@ -61,7 +62,7 @@ def validate_lease(record, sent):
     except (ValueError, TypeError, AttributeError):
         raise httpx.RemoteProtocolError("Gateway returned an invalid Profile grant") from None
     interval = record.get("renewAfterSeconds")
-    if type(interval) not in (float, int) or not 0 < interval < float("inf"):
+    if type(interval) is not int or interval <= 0:
         raise httpx.RemoteProtocolError("Gateway returned an invalid Profile renewal interval")
     return LeasedClaim(record, sent)
 
@@ -108,6 +109,13 @@ class Grant:
 
 async def heartbeat(worker, body, record, grant):
     interval = record["renewAfterSeconds"]
+
+    async def wait_for_auth(delay):
+        if grant.remaining <= delay + GATEWAY_TIMEOUT:
+            return False
+        await asyncio.sleep(delay)
+        return not grant.finished and grant.remaining > GATEWAY_TIMEOUT
+
     retry = GatewayRetry(worker.settings.polling)
     delay = interval
     retrying = False
@@ -128,7 +136,8 @@ async def heartbeat(worker, body, record, grant):
                 return
             if grant.finished or grant.remaining <= GATEWAY_TIMEOUT:
                 return  # Even an immediate retry after authentication cannot fit.
-            delay = await retry.failed(exc, auth=worker.settings.auth, client=worker.client)
+            delay = await retry.failed(exc, auth=worker.settings.auth, client=worker.client,
+                                       wait_for_auth=wait_for_auth)
             if delay is None:
                 print(f"Gateway lease renewal paused (HTTP {retry.status}). Check configuration or request.",
                       file=sys.stderr, flush=True)

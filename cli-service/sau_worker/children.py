@@ -1,5 +1,5 @@
 """Occupancy follows the paired CLI process, even if its worker disappears."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import runpy
@@ -140,6 +140,30 @@ def remaining(marker, leased=True):
         return 0
 
 
+def _wait_for_group_leader(marker, pid):
+    # Observe exit without reaping. The leader's PID must remain reserved
+    # until we have stopped any descendants left by a short-lived wrapper.
+    if hasattr(os, "waitid"):
+        while (delay := remaining(marker)) > 0:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return
+            time.sleep(min(.05, delay))
+        return
+
+    # Python on macOS exposes kqueue, but not waitid.
+    import select
+    with closing(select.kqueue()) as events:
+        changes = [select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)]
+        while (delay := remaining(marker)) > 0:
+            try:
+                if events.control(changes, 1, min(.05, delay)):
+                    return
+            except ProcessLookupError:
+                return  # The wrapper exited before registration.
+            changes = []
+
+
 def run_external(marker):
     # Own the process handle until exit, including after the Worker crashes.
     # Inherit the original pipes so streaming and late receipts stay intact.
@@ -149,6 +173,21 @@ def run_external(marker):
     if remaining(marker) <= 0:
         sys.exit(125)
     with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=os.name == "posix") as child:
+        if os.name == "posix":
+            try:
+                _wait_for_group_leader(marker, child.pid)
+            finally:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Darwin returns EPERM for a group containing only its
+                    # unreaped zombie. Never ignore a failure on a live leader.
+                    if sys.platform != "darwin" or child.poll() is None:
+                        raise
+            code = child.wait()
+            sys.exit(125 if code == -signal.SIGKILL else code)
         while (delay := remaining(marker)) > 0:
             try:
                 sys.exit(child.wait(timeout=min(.05, delay)))
@@ -156,15 +195,7 @@ def run_external(marker):
                 pass
         if child.poll() is not None:
             sys.exit(child.returncode)  # Preserve evidence that raced the deadline.
-        if os.name == "posix":
-            # This watcher is the sole reaper. The group leader cannot
-            # have its PID reused until wait, even if a shell wraps the CLI.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            child.kill()
+        child.kill()
         sys.exit(125)
 
 

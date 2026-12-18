@@ -34,6 +34,7 @@ class ClaimDecision:
     may_prepare: bool = False
     scope: Scope | None = None
     expiry: deadlines.LeaseExpiry | None = None
+    slot_delay: float | None = None
 
 
 @dataclass(frozen=True)
@@ -588,6 +589,10 @@ class Store:
                 .on_conflict_do_nothing(index_elements=[Occurrence.workflow_id])
                 .returning(Occurrence.workflow_id)
             )
+            if inserted is None and target_session is not None:
+                owner = db.scalar(select(Occurrence.target_session).where(Occurrence.workflow_id == task.workflowId))
+                if owner != target_session:
+                    raise Conflict()
             holder = leases.holder(db, task) if inserted is not None and not target_session else None
             return self._get(db, task.workflowId), inserted is not None, holder
 
@@ -670,10 +675,14 @@ class Store:
     def _admission_block(db, session_id, report):
         # Both queues must check this under their own session row lock. A
         # delayed report can advertise a free slot after another poll took it.
-        blocked, batch = releases.blocked_claim(db, report)
-        if (blocked or report.get("draining") or not report["freeSlots"]
-                or leases.occupied_slots(db, session_id) >= report["capacity"]):
-            return ClaimDecision(scope=Scope.from_report(report), batch_id=batch)
+        status = releases.claim_status(db, report)
+        if status is None:
+            raise Conflict()
+        if status.blocked or report.get("draining") or not report["freeSlots"]:
+            return ClaimDecision(scope=Scope.from_report(report), batch_id=status.batch_id)
+        occupied, delay = leases.slot_availability(db, session_id)
+        if occupied >= report["capacity"]:
+            return ClaimDecision(scope=Scope.from_report(report), slot_delay=max(0, float(delay)))
 
     @staticmethod
     def _locked_report(db, session_id):

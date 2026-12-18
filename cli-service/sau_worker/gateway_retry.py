@@ -48,16 +48,20 @@ class GatewayRetry:
         self.auth_attempted = True
         return True
 
-    async def failed(self, error, *, auth, client) -> float | None:
+    async def failed(self, error, *, auth, client, wait_for_auth) -> float | None:
         """Seconds until the next attempt, or None to await a corrected request."""
-        if isinstance(error, httpx.HTTPStatusError) and self.needs_auth(error.response.status_code):
-            self.status = 401
+        if not isinstance(error, httpx.HTTPStatusError) or not self.needs_auth(error.response.status_code):
+            return self.backoff(error)
+        # A transient exchange failure is still the same authentication attempt.
+        # Never replay the business request with the rejected token in between.
+        while True:
             try:
                 await auth.reauthenticate(client, error.request)
+                return 0
             except httpx.HTTPError as exchange_error:
-                return await self.failed(exchange_error, auth=auth, client=client)
-            return 0
-        return self.backoff(error)
+                delay = self.backoff(exchange_error)
+                if delay is None or not await wait_for_auth(delay):
+                    return delay
 
     def backoff(self, error) -> float | None:
         """Shared transient delays and permanent errors after any auth exchange."""

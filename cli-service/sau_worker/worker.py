@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 import os
 import re
 from pathlib import Path
@@ -32,6 +33,16 @@ from .providers import DEFAULT_BASES, ProviderProbe
 PLATFORMS = ("rednote", "xiaohongshu", "tiktok", "instagram")
 CAPABILITIES = [{"platform": platform, "action": "check"} for platform in PLATFORMS]
 DEFAULT_GATEWAY = "https://publish-task-gateway-web-api.connexup-dev.net"
+
+
+async def _once(operation, *args):
+    return await operation(*args)
+
+
+def claim_may_have_committed(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.is_server_error
+    return not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
 def pending_batch(reply):
@@ -185,6 +196,7 @@ class Worker:
         until = time.monotonic() + seconds
         while not self.draining and time.monotonic() < until:
             await asyncio.sleep(min(.25, max(0, until - time.monotonic())))
+        return not self.draining
 
     @property
     def paired(self):
@@ -602,6 +614,10 @@ class Worker:
             task = current
 
     async def _capacity_changed(self):
+        if self.self_check:
+            # Dedicated checks have no next poll. Claim and completion already
+            # account for their slot; a second report could bypass throttling.
+            return
         # A claim may have consumed a Gateway slot even if a whole job finished
         # during one heartbeat and its lease completion never reached the server.
         self.capacity_dirty = True
@@ -615,7 +631,7 @@ class Worker:
             except httpx.HTTPError:
                 pass
 
-    async def finish(self, record):
+    async def finish(self, record, *, request=_once):
         workflow_id = record["workflowId"]
         if record.get("operation") == "prepare":
             task = record["task"]
@@ -643,24 +659,25 @@ class Worker:
                     if task is None:
                         return  # Never authorized. Leave the original claim for reconciliation.
                     receipt = await self.publish(task)
-            return await self.post("/publish-task/result", {"sessionId": self.session_id,
-                                   "workflowId": workflow_id, "receipt": receipt})
+            # Keep the receipt across retries. Never re-enter the lease or run the CLI again.
+            result = {"sessionId": self.session_id, "workflowId": workflow_id, "receipt": receipt}
+            return await request(self.post, "/publish-task/result", result)
         finally:
             self.active.remove(workflow_id)
             await self._capacity_changed()
 
-    async def check(self, provider, profile_id, platform):
+    async def check(self, provider, profile_id, platform, *, request=_once):
         if not self.paired:
             await self._check_cli()
         if provider in self.probes:
             await self.probes[provider].refresh()
-        await self.report_session()
-        queued = await self.post(f"/session/{self.session_id}/self-check", {
+        await request(self.report_session)
+        queued = await request(self.post, f"/session/{self.session_id}/self-check", {
             "provider": provider, "profileId": profile_id, "platform": platform})
-        record = await self.claim(5)
+        record = await request(self.claim, 5)
         if not record or record["workflowId"] != queued["workflowId"]:
             raise RuntimeError("Self-check was not claimed")
-        return await self.finish(record)
+        return await self.finish(record, request=request)
 
     async def validate_release(self):
         batch = self.upgrade
@@ -675,14 +692,17 @@ class Worker:
         if (receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id
                 and (receipt.get("checkWorkflowId") or target is None)):
             return True
-        await self.report_session()
+        try:
+            await self.report_session()
+        except httpx.HTTPError:
+            return True  # The main heartbeat owns this report's recovery.
         if self.upgrade != batch or self.draining:
             return True
         workflow_id = None
         if target:
             checker = Worker(self.settings, self.client, self_check=True)
             try:
-                result = await checker.check(*target)
+                result = await checker.check(*target, request=partial(self._validation_request, batch, target))
             except RuntimeError:
                 return True
             if result["state"] != "succeeded":
@@ -694,6 +714,38 @@ class Worker:
             "batchId": batch["batchId"], "sessionId": self.session_id, "checkWorkflowId": workflow_id,
         })
         return True
+
+    async def _validation_request(self, batch, target, operation, *args):
+        """Retry one HTTP stage of this self-check while its assignment is current."""
+        retry = GatewayRetry(self.settings.polling)
+
+        def current():
+            return not self.draining and self.upgrade == batch and self.release_check_target() == target
+
+        async def wait(delay):
+            until = time.monotonic() + delay if delay is not None else float("inf")
+            while current():
+                if delay is None and self._gateway_identity() != identity:
+                    retry.corrected()
+                    return True
+                left = until - time.monotonic()
+                if left <= 0:
+                    return True
+                await self.pause(min(left, 1))
+            return False
+
+        while current():
+            identity = self._gateway_identity()
+            try:
+                return await operation(*args)
+            except httpx.HTTPError as error:
+                delay = await retry.failed(error, auth=self.settings.auth, client=self.client, wait_for_auth=wait)
+                if delay is None:
+                    print(f"Gateway release check paused (HTTP {retry.status}). Check configuration or request.",
+                          file=sys.stderr, flush=True)
+                if not await wait(delay):
+                    break
+        raise RuntimeError("Release check superseded")
 
     async def run(self):
         maintenance = asyncio.create_task(daily_cleanup(self))
@@ -713,7 +765,8 @@ class Worker:
         while True:
             error, rejected, identity = self.report_failure
             self.report_failure = None
-            delay = await retry.failed(error, auth=self.settings.auth, client=self.client)
+            delay = await retry.failed(error, auth=self.settings.auth, client=self.client,
+                                       wait_for_auth=self.pause)
             # A mandatory preflight may fail during backoff. Observe its Retry-After
             # immediately and wait until both deadlines, without stacking delays.
             deadline = max(deadline, time.monotonic() + (delay or 0))
@@ -778,7 +831,6 @@ class Worker:
     async def _claim_loop(self, running):
         policy = self.settings.polling
         pairing = Retry(policy.retry_initial, policy.provider_retry_max)
-        release = Retry(policy.retry_initial, policy.retry_max)
         retry = GatewayRetry(policy)
         rejected = None
         while not self.draining:
@@ -790,31 +842,24 @@ class Worker:
                         job.result()
                     except httpx.HTTPError:
                         print("Gateway result acknowledgement unavailable", file=sys.stderr, flush=True)
-            try:
-                if not self.paired:
-                    pairing.failed()
-                    await self.pause(pairing.due - time.monotonic())
-                    if not self.draining:
-                        await self._check_cli()
-                        self.changed.set()
-                    continue
-                if self.connected and await self.validate_release():
-                    for _ in range(5 if self.upgrade.get("switched") else 1):
-                        if not self.upgrade or self.draining:
-                            break
-                        await self.pause(1)
-                    continue
-                if self.connected and "releaseCheckConfigured" in self.last_report:
-                    # Supervisor cleared validation. Restore capacity in a full report first.
+            if not self.paired:
+                pairing.failed()
+                await self.pause(pairing.due - time.monotonic())
+                if not self.draining:
+                    await self._check_cli()
                     self.changed.set()
-                    await wait_for_change(self.claim_wakeup, 1)
-                    continue
-            except httpx.HTTPError:
-                # Release validation has its own requests, including self-checks.
-                release.failed()
-                await self.pause(release.due - time.monotonic())
                 continue
-            release.succeeded()
+            if self.connected and await self.validate_release():
+                for _ in range(5 if self.upgrade.get("switched") else 1):
+                    if not self.upgrade or self.draining:
+                        break
+                    await self.pause(1)
+                continue
+            if self.connected and "releaseCheckConfigured" in self.last_report:
+                # Supervisor cleared validation. Restore capacity in a full report first.
+                self.changed.set()
+                await wait_for_change(self.claim_wakeup, 1)
+                continue
             identity = self._claim_identity()
             if rejected is not None and rejected != identity:
                 retry.corrected()
@@ -834,7 +879,12 @@ class Worker:
             except httpx.HTTPError as error:
                 self.claim_blocked = True
                 self.save_status()
-                delay = await retry.failed(error, auth=self.settings.auth, client=self.client)
+                # A committed claim consumes a database slot even if its response
+                # never arrived. Reconcile inventory, never replay the original job.
+                if self.ordered_reports and claim_may_have_committed(error):
+                    await self._capacity_changed()
+                delay = await retry.failed(error, auth=self.settings.auth, client=self.client,
+                                           wait_for_auth=self.pause)
                 if delay is None:
                     rejected = identity
                     print(f"Gateway claim paused (HTTP {retry.status}). Check configuration or request.",

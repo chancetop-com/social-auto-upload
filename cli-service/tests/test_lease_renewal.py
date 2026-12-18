@@ -317,3 +317,60 @@ async def test_poll_wait_hint_cannot_hide_a_reply_delayed_past_expiry(monkeypatc
     desk.respond = gateway
     await desk.run(monkeypatch)
     assert desk.calls == desk.renewals == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script", [
+    "exit 7",
+    '(sleep 1.4; echo late > "$1") </dev/null >/dev/null 2>&1 & exit 7',
+])
+async def test_external_wrapper_cannot_leave_a_command_behind(tmp_path, script):
+    import os
+    import sys
+    from uuid import uuid4
+
+    from sau_worker.children import Children, Deadline
+    from sau_worker.leases import Grant
+
+    if os.name != "posix":
+        pytest.skip("POSIX shell wrapper")
+    children = Children(tmp_path)
+    output = tmp_path / "after-expiry"
+    grant = Grant(Deadline.now().after(1), tmp_path)
+
+    def launch():
+        args = ["/bin/sh", "-c", script, "wrapper", str(output)]
+        with children.launch(str(uuid4()), (sys.executable,), args, dict(os.environ),
+                             grant=grant, external=True) as proc:
+            proc.communicate(timeout=5)
+            return proc.returncode
+
+    assert await asyncio.to_thread(launch) == 7
+    await asyncio.sleep(1.6)
+    assert grant.remaining <= 0
+    assert not output.exists()
+    assert children.count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after,exchanges,renewals", [
+    ("5", [0, 10, 16], [10, 16, 26]),
+    ("45", [0, 10], [10]),
+])
+async def test_renewal_reauthentication_respects_remaining_grant(monkeypatch, retry_after, exchanges, renewals):
+    desk = LeaseDesktop(httpx.Response(401))
+    normal = desk.respond
+    times = []
+
+    async def gateway(request):
+        if request.url.path == "/session":
+            times.append(desk.now)
+            if len(times) == 2:
+                return httpx.Response(503, headers={"Retry-After": retry_after})
+        return await normal(request)
+
+    desk.respond = gateway
+    await desk.run(monkeypatch)
+    assert times == exchanges
+    assert desk.renewals == renewals
+    assert [t for t, _ in desk.receipts] == [35]

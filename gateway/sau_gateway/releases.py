@@ -13,6 +13,7 @@ from sqlalchemy import bindparam, case, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 
 from . import leases
+from .presence import online_status
 from .presence_index import Index
 from .models import DesktopTarget as Target, Identifier, ReleaseSha as Sha, WireModel
 from .schema import (
@@ -343,40 +344,43 @@ def evidence(db, batch, release, body, contact):
     ).first()
 
 
-def blocked_claim(db, session) -> tuple[bool, UUID | None]:
-    """Fence new work under the session row lock. A block alone is never a hint."""
+# Used by both the shared deadline scan and the locked claim. Only the latter
+# authorizes work. Interpolate fixed column names or placeholders, never values.
+CLAIM_STATUS = """
+    SELECT active.batch_id IS NOT NULL OR installed.pause_reason IS NOT NULL OR (
+               {batch} IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM desktop_release_batch verified
+                   WHERE verified.batch_id = {batch} AND verified.machine_id = m.machine_id
+                     AND verified.release_id = installed.release_id AND verified.phase = 'ready'
+               )
+           ) AS blocked,
+           CASE WHEN active.deadline > clock_timestamp() THEN active.batch_id END AS batch_id
+    FROM desktop_installation m
+    LEFT JOIN desktop_release installed ON installed.revision = {revision}
+    LEFT JOIN desktop_release_batch active
+      ON active.machine_id = m.machine_id AND active.phase = ANY(:active)
+    WHERE m.machine_id = {machine} AND m.worker_session = {session} AND NOT m.binding_revoked
+"""
+
+
+@dataclass(frozen=True)
+class ClaimStatus:
+    blocked: bool = False
+    batch_id: UUID | None = None
+
+
+def claim_status(db, session) -> ClaimStatus | None:
+    """No row means this installed Worker was replaced or revoked during the poll."""
     installation = session.get("installation")
     if not installation or session["mode"] == "self-check":
-        return False, None
-    machine = installation["machineId"]
-    current = select(1).where(
-        DesktopInstallation.machine_id == machine,
-        DesktopInstallation.worker_session == session["sessionId"],
-    ).exists()
-    denied = select(1).where(
-        DesktopRelease.revision == installation["revision"],
-        DesktopRelease.pause_reason.is_not(None),
-    ).exists()
-    if installation.get("batchId"):
-        denied |= ~select(1).where(
-            DesktopReleaseBatch.batch_id == installation["batchId"],
-            DesktopReleaseBatch.machine_id == machine,
-            DesktopReleaseBatch.phase == "ready",
-            DesktopRelease.release_id == DesktopReleaseBatch.release_id,
-            DesktopRelease.revision == installation["revision"],
-        ).exists()
-    # Keep the fence until expiry is committed, but never advertise a lapsed grant.
-    active = select(
-        DesktopReleaseBatch.batch_id,
-        (DesktopReleaseBatch.deadline > func.clock_timestamp()).label("live"),
-    ).where(
-        DesktopReleaseBatch.machine_id == machine,
-        DesktopReleaseBatch.phase.in_(ACTIVE),
-    ).cte()
-    bound, denied, batch, live = db.execute(select(
-        current, denied, select(active.c.batch_id).scalar_subquery(), select(active.c.live).scalar_subquery(),
-    )).one()
-    return not bound or denied or batch is not None, batch if bound and live else None
+        return ClaimStatus()
+    row = db.execute(text(CLAIM_STATUS.format(
+        machine=":machine", session=":session", revision=":revision", batch="CAST(:batch AS uuid)",
+    )), {
+        "machine": installation["machineId"], "session": session["sessionId"],
+        "revision": installation["revision"], "batch": installation.get("batchId"), "active": list(ACTIVE),
+    }).mappings().one_or_none()
+    return ClaimStatus(**row) if row else None
 
 
 def details(store, release_id):
@@ -456,9 +460,9 @@ def release_details(db, release_id, snapshot):
             installation = snapshot.installations.get(node["machineId"])
             worker = snapshot.sessions.get(node["workerSessionId"])
             node.update(lastContactAt=installation or node["lastContactAt"],
-                        online=True if installation else (False if trusted else None),
+                        online=online_status(installation, trusted),
                         workerLastContactAt=worker or node["workerLastContactAt"],
-                        workerOnline=True if worker else (False if trusted else None))
+                        workerOnline=online_status(worker, trusted))
     for node in release["nodes"]:
         if node.pop("binding_revoked"):
             node.update(online=False, workerOnline=False)

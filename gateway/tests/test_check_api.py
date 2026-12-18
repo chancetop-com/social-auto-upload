@@ -86,3 +86,28 @@ def test_one_reported_free_slot_bounds_concurrent_claims(gateway):
         records = [request.result().json()["task"] for request in requests]
     assert [record["workflowId"] for record in records if record] == ["first"]
     assert records.count(None) == 1
+
+
+def test_self_check_enqueue_retry_recovers_one_original_task_after_restart(gateway):
+    session = str(uuid4())
+    report = {"sessionId": session, "mode": "self-check", "release": "0.1.0",
+              "capacity": 1, "freeSlots": 1, "providers": [],
+              "capabilities": [{"platform": "tiktok", "action": "check"}]}
+    gateway.public.post("/session/report", json=report).raise_for_status()
+    target = {"provider": "bitbrowser", "profileId": "one", "platform": "tiktok"}
+    path = f"/session/{session}/self-check"
+    original = gateway.public.post(path, json=target).raise_for_status().json()
+    with live_gateway() as peer:
+        retried = peer.public.post(path, json=target).raise_for_status().json()
+        assert retried["workflowId"] == original["workflowId"]
+        claim = {"sessionId": session, "waitSeconds": 0}
+        record = peer.public.post("/publish-task/claim", json=claim).raise_for_status().json()["task"]
+        assert record["workflowId"] == retried["workflowId"]
+        repeated = peer.public.post(path, json=target).raise_for_status().json()
+        assert repeated["workflowId"] == original["workflowId"] and repeated["state"] == "claimed"
+        other = peer.public.post(path, json={**target, "profileId": "two"}).raise_for_status().json()
+        assert other["workflowId"] != original["workflowId"]
+        fresh = str(uuid4())
+        peer.public.post("/session/report", json={**report, "sessionId": fresh}).raise_for_status()
+        again = peer.public.post(f"/session/{fresh}/self-check", json=target).raise_for_status().json()
+        assert again["workflowId"] != original["workflowId"]

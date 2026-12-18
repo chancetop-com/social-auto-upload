@@ -91,7 +91,7 @@ class Wakeups:
             for waiter in pending[offset:offset + batch]:
                 waiter.retired.set_result(None)
 
-    async def wait(self, waiter, deadline, disconnect):
+    async def wait(self, waiter, deadline, disconnect, *, slot_delay=None):
         """Return whether there is time to recheck within the original request."""
         loop = asyncio.get_running_loop()
         remaining = deadline - loop.time()
@@ -104,6 +104,10 @@ class Wakeups:
                 self._schedule(waiter, random.uniform(0, self.recheck))
             elif self.healthy_rechecks:
                 self._schedule(waiter, self.recheck)
+        # Reuse this poll's timeout. A renewal, release or takeover will
+        # be decided by the next locked claim, never by this timer.
+        if slot_delay is not None:
+            remaining = min(remaining, slot_delay)
         notice = asyncio.create_task(waiter.signal.wait())
         try:
             await asyncio.wait((notice, waiter.tick, disconnect, waiter.retired), timeout=remaining,

@@ -280,3 +280,49 @@ async def test_first_scan_prioritizes_unleased_work_over_128_distinct_held_profi
             publisher.internal.post("/internal/occurrences", json=dict(video("z-free"), claimDeadlineAt=cutoff)
                                     ).raise_for_status()
             assert (await asyncio.wait_for(poll, timeout=3.5))["workflowId"] == "z-free"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["publish", "prepare"])
+async def test_retired_waiters_cannot_mask_a_live_route(one_scan, dispatch, gateway_env, monkeypatch, kind):
+    workers = [dispatch.worker("operator-approved") for _ in range(3)]
+    for worker in workers:
+        await worker.report()
+    # Suppress both retirement and enqueue notifications on the second Gateway.
+    monkeypatch.delenv("GATEWAY_REDIS_URL")
+    with live_gateway(tls=dispatch.tls) as peer:
+        async with waiting(dispatch, *(w.claim(25) for w in workers)) as polls:
+            for worker in workers[:-1]:
+                peer.internal.post(f"/internal/sessions/{worker.session_id}/revoke").raise_for_status()
+            deadline = (db_now(gateway_env) + timedelta(seconds=4)).isoformat()
+            if kind == "publish":
+                peer.internal.post("/internal/occurrences", json=dict(
+                    video("urgent"), claimDeadlineAt=deadline)).raise_for_status()
+            else:
+                peer.internal.post("/internal/preparations", json=dict(
+                    task=video("urgent"), expiresAt=deadline)).raise_for_status()
+            assert (await asyncio.wait_for(polls[-1], 3.5))["workflowId"] == "urgent"
+            assert dispatch.metrics.woken == {workers[-1].session_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["publish", "prepare"])
+async def test_only_slot_reopens_at_lease_expiry_inside_a_poll(lease_watch, dispatch, gateway_env, kind):
+    worker = dispatch.worker("operator-approved")
+    await worker.report()
+    api = dispatch.api.internal
+    api.post("/internal/occurrences", json=video("held")).raise_for_status()
+    held = await worker.claim(0)
+    # A full inventory after a lost claim advertises capacity. The database
+    # still holds the original command until its authoritative lease expires.
+    await worker.report_session()
+    async with waiting(dispatch, worker.claim(25)) as (poll,):
+        deadline = (db_now(gateway_env) + timedelta(seconds=6)).isoformat()
+        if kind == "publish":
+            api.post("/internal/occurrences", json=dict(video("next"), claimDeadlineAt=deadline)).raise_for_status()
+        else:
+            api.post("/internal/preparations", json=dict(task=video("next"), expiresAt=deadline)).raise_for_status()
+        record = await asyncio.wait_for(poll, 5)
+        assert record["workflowId"] == "next"
+        assert db_now(gateway_env) >= datetime.fromisoformat(held["leaseExpiresAt"].replace("Z", "+00:00"))
+        assert lookup(dispatch.api, "held")["state"] == "claimed"

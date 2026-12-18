@@ -23,6 +23,11 @@ class Snapshot:
     epoch: int = 0
 
 
+def online_status(contact, trusted):
+    """Missing live contact is evidence of absence only in a complete index."""
+    return True if contact is not None else (False if trusted else None)
+
+
 def _instant(score):
     return datetime.fromtimestamp(float(score) / 1e6, timezone.utc)
 
@@ -184,7 +189,7 @@ class Presence:
                 self.index.ensure()
             except (RedisError, OSError):
                 self.index.failed()
-            self._bind = self.index.script(_BIND, report=True)
+            self._bind = self.index.script(_BIND)
             self._heartbeat = self.index.script(_HEARTBEAT)
             # Revocation is also replayed by the scheduler itself. It cannot
             # restore online evidence or recursively start another recovery.
@@ -283,18 +288,15 @@ class Presence:
         """Return last evidence and tri-state online status using the same clock as writes."""
         if self.redis is not None:
             try:
-                if self.index.needs_check:
-                    self.index.ensure()
-                with self.redis.pipeline() as pipe:
-                    score, (seconds, micros), current = (
-                        pipe.zscore(index, str(identifier)).time().hget(self.index.keys[-1], "epoch").execute())
-                if current != str(self.index.epoch).encode():
-                    self.index.ensure()
+                result = self.index.lookup(index, identifier)
+                if result is None:
                     return None, None
-                if score is not None:
-                    cutoff = (seconds - self.online_seconds()) * 1_000_000 + micros
-                    return _instant(score), score > cutoff
-                return None, False
+                score, (seconds, micros), start = result
+                if score is None:
+                    return None, online_status(None, start == b"0")
+                cutoff = (int(seconds) - self.online_seconds()) * 1_000_000 + int(micros)
+                contact = _instant(score)
+                return contact, online_status(contact if int(score) > cutoff else None, start == b"0")
             except (OSError, RedisError, ValueError):
                 self.index.failed()
         return None, None
