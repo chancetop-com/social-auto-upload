@@ -22,7 +22,8 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from . import __version__
-from .polling import STATUS_EXPIRY_SECONDS
+from .gateway_retry import GatewayRetry
+from .polling import Polling, STATUS_EXPIRY_SECONDS
 from .state import atomic_write, held, lock, read, write
 
 DEFAULT_REPO_URL = "git@github.com:chancetop-com/social-auto-upload.git"
@@ -596,7 +597,7 @@ def progress_body(root, batch, phase, **extra):
 
 
 class ReleaseAgent:
-    def __init__(self, root, client, auth):
+    def __init__(self, root, client, auth, polling=Polling()):
         self.root = root
         self.client = client
         self.auth = auth
@@ -605,11 +606,34 @@ class ReleaseAgent:
         self.versions = root / ".versions"
         self.grant = None
         self.transition = threading.Lock()
+        self.requests = threading.Lock()
+        self.retry = GatewayRetry(polling)
+        self.retry_at = 0
 
     def post(self, path, body):
-        response = self.client.post("/session/release/" + path, auth=self.auth, follow_redirects=False, json=body)
-        response.raise_for_status()
-        return response.json()
+        # Staging and the monitor share one signed client. A concurrent
+        # progress request must also respect a discovery Retry-After.
+        with self.requests:
+            if time.monotonic() < self.retry_at:
+                raise httpx.RequestError("Release requests paused")
+
+            def send():
+                return self.client.post("/session/release/" + path, auth=self.auth,
+                                        follow_redirects=False, json=body)
+
+            try:
+                response = send()
+                if self.retry.needs_auth(response.status_code):
+                    self.auth.refresh_on_next_request()
+                    response = send()
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                delay = self.retry.backoff(exc)
+                self.retry_at = time.monotonic() + delay if delay is not None else float("inf")
+                raise
+            self.retry.succeeded()
+            self.retry_at = 0
+            return response.json()
 
     def progress(self, batch, phase, **extra):
         if phase == "defect" and isinstance(extra.get("reason"), str):
@@ -683,7 +707,15 @@ class ReleaseAgent:
             elif batch.get("defect"):
                 self.progress(batch, "defect", reason=batch["defect"])
                 self.clear()
-            elif batch.get("step") == "validating":
+            elif batch.get("step") == "validating" or (
+                batch.get("step") == "staging" and (self.versions / "switch").is_file()
+                and (self.versions / "previous").is_dir()
+            ):
+                # The host can finish renaming before the supervisor persists
+                # validating. No Worker could have validated in that gap.
+                if batch["step"] == "staging":
+                    (self.state / "release-check-result.json").unlink(missing_ok=True)
+                    batch = {**batch, "step": "validating"}
                 self.validate_switch(batch, assignment if current else None, previous, observed, approved)
             elif current:
                 self.grant = assignment
@@ -744,7 +776,8 @@ class ReleaseAgent:
         return read(self.pending).get("step") in ("draining", "staging", "returning")
 
     def can_advance(self):
-        return bool(self.grant) or read(self.pending).get("step") == "returning"
+        return (bool(self.grant) and self.retry_at <= time.monotonic()
+                or read(self.pending).get("step") == "returning")
 
     def after_drain(self):
         """Called only after the old worker, its reports and every child have exited."""
@@ -833,6 +866,12 @@ class ReleaseMonitor:
             self.wake.set()
         self.last_hint = hint
 
+    def after_drain(self):
+        ready = self.agent.after_drain()
+        if not ready and read(self.agent.pending).get("defect"):
+            self.wake.set()
+        return ready
+
     def stop(self):
         self.closed = True
         self.wake.set()
@@ -843,6 +882,10 @@ class ReleaseMonitor:
                 self.wake.clear()
                 if self.closed:
                     return
+                remaining = self.agent.retry_at - time.monotonic()
+                if remaining > 0:
+                    self.wake.wait(min(remaining, threading.TIMEOUT_MAX))
+                    continue
                 try:
                     hint = read(self.hint)
                     confirmed = self.agent.discover()
@@ -852,7 +895,14 @@ class ReleaseMonitor:
                             if acquired and read(self.hint) == hint:
                                 self.hint.unlink(missing_ok=True)
                     retry = self.agent.pending.is_file() or self.hint.is_file()
-                except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError) as exc:
+                except httpx.HTTPError as exc:
+                    if self.agent.retry_at == float("inf"):
+                        print(f"Release requests paused (HTTP {self.agent.retry.status}). Check configuration.",
+                              file=sys.stderr, flush=True)
+                    else:
+                        print(f"Release discovery will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
+                    continue
+                except (ValueError, TypeError, KeyError, OSError) as exc:
                     print(f"Release discovery will retry ({type(exc).__name__})", file=sys.stderr, flush=True)
                     retry = True
                 self.wake.wait(5 if retry else None)
@@ -875,7 +925,7 @@ def start_monitor(root):
         timeout=20,
         verify=ssl.create_default_context(cafile=ca) if ca else True,
     )
-    agent = ReleaseAgent(root, client, settings.auth)
+    agent = ReleaseAgent(root, client, settings.auth, settings.polling)
     monitor = ReleaseMonitor(agent)
     threading.Thread(target=monitor.watch, daemon=True).start()
     return monitor

@@ -74,6 +74,7 @@ def build_source(repo, legacy=None):
             for file in (ROOT / "cli-service/sau_worker").iterdir():
                 if file.suffix in (".py", ".sh", ".ps1", ".js"):
                     shutil.copy(file, worker)
+        shutil.copy(STUBS / "switch_fault.py", repo / "cli")
         (repo / "label").write_text(label)
         (repo / "cli/sau_cli.py").write_text((STUBS / "cli.py").read_text().replace("__REVISION__", label))
         git("add", ".")

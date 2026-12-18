@@ -93,11 +93,16 @@ Use `restart` to change a running supervisor.
 | Setting | Default (s) | Purpose |
 | --- | ---: | --- |
 | `WORKER_CLAIM_WAIT_SECONDS` | 25–30 | Each normal claim picks a random whole-second wait in this range. Set 1–30 to use a fixed wait. Self-checks always use 5 seconds. |
-| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | 30 | Send a full session report using cached profiles when nothing changes (1–59). Keep below the Gateway online window (default 90 seconds). |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | 30 | Confirm the current snapshot every 1–59 seconds. Keep below the Gateway online window (default 90 seconds). |
 | `WORKER_PROFILE_SYNC_INTERVAL_SECONDS` | 60 | Refresh each healthy provider's window list. New or removed profiles may take one interval to appear. |
 | `WORKER_RETRY_INITIAL_SECONDS` | 2 | Initial retry ceiling after a failed poll or probe. |
 | `WORKER_RETRY_MAX_SECONDS` | 60 | Maximum local retry ceiling for Gateway reporting and claiming. |
 | `WORKER_PROVIDER_RETRY_MAX_SECONDS` | 30 | Maximum delay for each unavailable browser provider and the paired CLI version check. |
+
+The Worker starts with a full report. After the Gateway acknowledges its sequence
+and enables heartbeats, an unchanged, fresh snapshot with no pending capacity
+changes uses `/session/heartbeat`. HTTP 409 triggers a full report of the latest
+state. Changes, reconnection and preflight checks also send full reports.
 
 Both retry limits must be at least the initial ceiling. Consecutive failures double the
 ceiling up to the limit. Browser probes and CLI pairing wait a random 80–100% of their
@@ -115,6 +120,11 @@ After a claim returns HTTP 401 the worker tries to authenticate once. Another 40
 HTTP 400, 403 or 422, pauses identical claims and writes the status to `state/worker.log`.
 Check the Gateway URL, credentials and claim settings. Restart after correcting the
 installed configuration. Pending commands can still renew leases and return receipts.
+
+The Supervisor uses the same retry ceilings for release discovery and progress.
+An HTTP 429 or 503 with `Retry-After` delays both requests even if a new upgrade
+hint arrives. On HTTP 401 the Supervisor exchanges its token once. A second 401,
+or a 400, 403 or 422, pauses release requests until corrective restart.
 
 The worker keeps one claim open while it has capacity. An empty response starts
 the next claim immediately. During stop or upgrade, the worker withdraws capacity

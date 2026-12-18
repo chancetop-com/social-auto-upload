@@ -33,6 +33,10 @@ elif args[:2] == ["pip", "install"]:
         source = Path(args[-2])
         shutil.copytree(source / "cli-service/sau_worker", site / "sau_worker")
         shutil.copy(source / "cli/sau_cli.py", site)
+        if (source / "label").read_text() == "v1":
+            # Interrupt only this synthetic Supervisor at filesystem boundaries.
+            (site / "switch_fault.pth").write_text("import switch_fault\n")
+            shutil.copy(source / "cli/switch_fault.py", site)
         for name in ("social-auto-upload", "social-media-worker"):
             info = site / (name.replace("-", "_") + "-0.1.0.dist-info")
             info.mkdir()
