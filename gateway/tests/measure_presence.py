@@ -387,7 +387,7 @@ async def main(args):
             while not cache.pubsub_numsub(channel)[0][1]:
                 assert now() < deadline, "Redis startup timeout"
                 await asyncio.sleep(0.01)
-            batch = args.mode in ("installed", "event", "v3")
+            batch = not args.duration and args.mode in ("installed", "event", "v3")
             limit = LIMIT if batch else args.nodes + LIMIT
             limits = httpx.Limits(
                 max_connections=limit, max_keepalive_connections=limit, keepalive_expiry=60 if batch else 2
@@ -424,4 +424,8 @@ if __name__ == "__main__":
         default="v3",
     )
     parser.add_argument("--version", required=True)
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--duration", type=int, help="seconds after long-poll warmup (installed/event/v3)")
+    args = parser.parse_args()
+    if args.duration is not None and (args.duration <= 0 or args.mode not in ("installed", "event", "v3")):
+        parser.error("supply positive --duration only for installed/event/v3")
+    asyncio.run(main(args))

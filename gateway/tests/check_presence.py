@@ -28,6 +28,34 @@ def validate_batch(run):
         assert run["transactions"] == 3 * c + h + d
 
 
+def validate_duration(run):
+    n, mode, elapsed = run["nodes"], run["mode"], run["elapsed_s"]
+    assert elapsed >= run["duration"] >= 180 and run["warm_s"] >= 30
+    assert run["remaining_waiters"] == run["remaining_connections"] == run["evictions"] == 0
+    assert run["pool_peak"] <= 15 and 0 < run["waiter_peak"] <= n
+    paths = run["paths"]
+    claim = paths["/publish-task/claim"]
+    update = paths["/session/heartbeat" if mode == "v3" else "/session/report"]
+    assert not any(path["errors"] for path in paths.values())
+    assert claim["finished"] >= 5 * n and update["finished"] >= 5 * n
+    assert ("/session/release/discover" in paths) == (mode == "installed")
+    assert ("/session/heartbeat" in paths) == (mode == "v3")
+    assert ("/session/report" in paths) == (mode != "v3")
+    if mode == "installed":
+        assert paths["/session/release/discover"]["finished"] >= n
+    if mode == "v3":
+        assert not any(path["writes"] or path["lock_calls"] for path in paths.values())
+        assert abs(paths["background"]["transactions"] - elapsed / 5) <= 1
+        assert run["parked_without_db"] > 0
+        # Requests on either edge may have arrived before their SQL, or may
+        # still be completing. Already parked requests need no more SQL.
+        claims = claim["started"] + n - run["initial_waiters"]
+        refresh = 1 + int(elapsed / 10)
+        assert update["sql"] == update["transactions"] <= refresh
+        assert claim["transactions"] + update["transactions"] <= 3 * claims + refresh
+        assert claim["sql"] + update["sql"] <= 6 * claims + refresh
+
+
 def validate_steady(run):
     n = run["nodes"]
     s = run["elapsed_s"]
@@ -128,5 +156,8 @@ if __name__ == "__main__":
         raise SystemExit("Supply at least one recorded JSON file and enable assertions")
     for name in sys.argv[1:]:
         run = json.loads(Path(name).read_text())
-        validators.get(run["mode"], validate_batch)(run)
+        if run.get("duration"):
+            validate_duration(run)
+        else:
+            validators.get(run["mode"], validate_batch)(run)
         print("PASS", name)

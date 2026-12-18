@@ -10,12 +10,14 @@ import psycopg
 from gateway_fixture import live_gateway
 from measure_presence import (
     CLAIM,
+    DISCOVER,
     HEARTBEAT,
     REPORT,
     Observe,
     now,
     percentiles,
     process_info,
+    send,
 )
 
 
@@ -56,7 +58,15 @@ class Sample:
         m = self.m
         with m.lock:
             parked = m.waiters
+            # Reset interval counters, preserving the live gauges for any
+            # outstanding requests (including busy legacy pool checkouts).
+            held = m.checked_out
+            by_path = {key: row["held"] for key, row in m.paths.items() if row["held"]}
+            m.checked_out = 0
             m.reset()
+            m.peak = m.checked_out = held
+            for key, count in by_path.items():
+                m.paths[key].update(held=count, pool_peak=count)
             m.waiters = m.waiter_peak = parked
         self.sends.clear()
         self.replies.clear()
@@ -125,6 +135,60 @@ async def released(m):
             await asyncio.sleep(0.02)
 
 
+async def cancel_polls(polls, metrics):
+    for poll in polls:
+        poll.cancel()
+    await asyncio.gather(*polls, return_exceptions=True)
+    await released(metrics)
+
+
+async def sustained(sample, workers, args):
+    """One real signed poll per node. Only the old install monitor waits after each reply."""
+    m = sample.m
+    start = now()
+    tasks = []
+
+    async def stream(worker, path, offset):
+        due = start + offset
+        sequence = 3  # warm() uses 1 and 2
+        while True:
+            await asyncio.sleep(max(0, due - now()))
+            if path == CLAIM:
+                assert await worker.claim() is None
+                due = now()
+            elif path == DISCOVER:
+                await send(worker, path, sequence)
+                due = now() + 5
+            else:
+                await send(worker, path, sequence)
+                sequence += 1
+                due += 30
+
+    try:
+        for i, worker in enumerate(workers):
+            fraction = i / len(workers)
+            tasks.append(asyncio.create_task(stream(worker, CLAIM, 25 * fraction)))
+            path = HEARTBEAT if args.mode == "v3" else REPORT
+            tasks.append(asyncio.create_task(stream(worker, path, 30 * fraction)))
+            if args.mode == "installed":
+                tasks.append(asyncio.create_task(stream(worker, DISCOVER, 5 * fraction)))
+        # Exercise every path for every node before measuring. Busy samples
+        # include HTTP requests crossing the boundary, reported separately.
+        await asyncio.sleep(max(0, start + 31 - now()))
+        with m.lock:
+            parked, held = m.waiters, m.checked_out
+            sample.begin()
+        done, _ = await asyncio.wait(tasks, timeout=args.duration, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        with m.lock:
+            result = sample.finish()
+    finally:
+        await cancel_polls(tasks, m)
+    return dict(result, initial_waiters=parked, initial_connections=held, warm_s=round(sample.start - start, 3),
+                after_cancel=process_info(), remaining_waiters=m.waiters, remaining_connections=m.checked_out)
+
+
 async def steady(sample, workers):
     m = sample.m
     polls = []
@@ -150,10 +214,7 @@ async def steady(sample, workers):
         assert all(w.ready for w in workers)
         assert not any(p.done() for p in polls)
     finally:
-        for p in polls:
-            p.cancel()
-        await asyncio.gather(*polls, return_exceptions=True)
-        await released(m)
+        await cancel_polls(polls, m)
     result.update(waiters_end=m.waiters, pool_held_end=m.checked_out, after_cancel=process_info())
     return result
 
@@ -169,7 +230,10 @@ async def replay(dispatch, workers, pg, cache, args, verify):
         with m.probes():
             monitor = asyncio.create_task(m.sample_resources(sampler, stop))
             try:
-                if args.mode == "fault":
+                if args.duration:
+                    result = await sustained(sample, workers, args)
+                    verify()
+                elif args.mode == "fault":
                     result = await fault(sample, workers, dispatch, verify)
                 elif args.mode == "load":
                     result = await load(sample, workers, dispatch)
@@ -213,10 +277,7 @@ async def parked(sample, workers):
         held = m.checked_out
         assert all(not p.done() for p in polls)
     finally:
-        for p in polls:
-            p.cancel()
-        await asyncio.gather(*polls, return_exceptions=True)
-        await released(m)
+        await cancel_polls(polls, m)
     await asyncio.sleep(0.5)
     return dict(sample.finish(), plateau=plateau, held=held)
 
@@ -316,10 +377,7 @@ async def dual(sample, workers, pg, tls):
                 # Exercise each process's summary TTL with simultaneous requests.
                 await asyncio.gather(*(pulse(w, seq) for w in workers[:10]))
             finally:
-                for poll in polls:
-                    poll.cancel()
-                await asyncio.gather(*polls, return_exceptions=True)
-                await released(sample.m)
+                await cancel_polls(polls, sample.m)
             after_cancel = process_info()
             remote_cancel, _ = await exchange("plateau")
             await asyncio.sleep(9)
@@ -567,10 +625,7 @@ async def rebuild(sample, workers, dispatch, status):
             assert all(not p.done() for p in polls)
         finally:
             restored.set()
-            for p in polls:
-                p.cancel()
-            await asyncio.gather(*polls, return_exceptions=True)
-            await released(sample.m)
+            await cancel_polls(polls, sample.m)
         return dict(
             sample.finish(),
             reports=len(reports),
