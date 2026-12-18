@@ -1,6 +1,7 @@
 # Gateway 与 Worker 的事件驱动桌面升级和 Redis 在线状态（V3）
 
 Status: ready-for-agent
+Resolution: completed
 
 ## Problem Statement
 
@@ -209,3 +210,21 @@ C、H、D 分别为每秒空领取、周期上报和原有版本检查次数。G
 这是空闲需求模型，首次注册、任务执行、容量变化、升级中、缓存重建及认证未命中另计。零周期性业务写行不代表数据库无行锁、WAL 或磁盘活动。
 
 两个 Redis 在线集合的本机样本约占 0.23 MiB（1,000 台）和 2.47 MiB（10,000 台）。完整校验记录、过期成员、内存碎片、连接、复制及故障恢复的成本须另测。默认每进程数据库连接池保持 5 个常规连接和 10 个额外连接。
+
+## Comments
+
+- 2026-12-18，01～09 共九项在本地完成。集成提交 `dfd2551` 的 Gateway、CLI 服务和桌面端与测试提交 `ad75607` 一致。初评见[评审原文](review.md)，修复和复核见[评审修复](review-fixes.md)。
+- [升级演练](rollout.md)覆盖临时安装、进程中断与回滚。最终默认套件包含 19 项安装升级测试。[恢复演练](recovery.md)记录原批次、租约、结果期限和离线桌面返回的核对方法。
+- [容量对照](capacity.md)与[持续观测](duration.md)分列签名回放、真实 Worker 和原生桌面试验。1,000 台每组持续采样一轮，覆盖两个完整在线窗口。早期中断记录单列，旧版连接池饱和后未扩大到 3,000 或 10,000 台。该结果仅适用于本机实验。
+- 最终默认套件共 608 项通过，11 项跳过，0 项失败，用时 736.11 秒。Gateway 264 项、CLI 服务 239 项、桌面端 105 项通过。跳过 7 项 PowerShell 测试，以及原生图形登录、Linux 构建镜像、已安装浏览器检查和外部源码拉取演练各 1 项。pytest 汇总有 1 条 Starlette 测试客户端弃用警告。
+- 另行执行的 4 项均通过，未计入默认套件。带期限保护的 2 项覆盖 5 组 12 秒任务、1 组宽期限任务和空闲成本。数据库切换回退、离线旧版升级各 1 项。仅在本机隔离环境验证，未部署或实际发帖。
+
+按[恢复演练](recovery.md)配置独立的临时 HOME、回环数据库、Redis 和 Python 路径。为 `SAU_MEDIA_TEST_PYTHON` 指定已安装配对 CLI 依赖的本地 Python 解释器。以下每次运行分别使用新的临时环境，保持外部安装与浏览器选项关闭。
+
+```sh
+python -m pytest -v -rs --tb=short --durations=10 --show-capture=no gateway/tests cli-service/tests desktop/tests
+python -m pytest -q -rs -s --tb=short gateway/tests/dispatch_deadlines.py -k guarded
+python -m pytest -q -rs --tb=short --show-capture=no gateway/tests/dispatch_cutover.py
+python -m pytest -q -rs --tb=short --show-capture=no gateway/tests/dispatch_return.py
+python -B gateway/tests/check_presence.py .scratch/gateway-release-presence/capacity/*.json .scratch/gateway-release-presence/capacity/duration/*.json
+```
