@@ -10,15 +10,19 @@ import subprocess
 import sys
 import tarfile
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+from psycopg.conninfo import conninfo_to_dict
 import pytest
 import redis
 
 from desktop.tests.native_login_fixture import stub_commands
 from gateway_fixture import MACHINES, credentials, live_gateway, loopback_tls
+from interrupted_gateway import crash_gateway
 from sau_worker import volume_login
 from sau_worker.supervisor import local_status
+from test_publish_api import video
 from test_release_command import ROOT
 from test_release_schedule import register
 from test_releases import manifest
@@ -125,17 +129,43 @@ class Desktop:
                 env={**self.env, volume_login.GENERATION: generation},
             )
 
+    def status(self):
+        return local_status(self.root)
+
+    def hold(self, command):
+        (self.home / ("hold-" + command)).touch()
+
+    def release(self, command):
+        (self.home / ("hold-" + command)).unlink()
+
+    def signal(self, process, sig):
+        pid = self.status()[process]
+        assert pid and self.host.poll() is None and os.getpgid(pid) == self.host.pid
+        os.kill(pid, sig)
+
+    def crash(self):
+        assert self.host.poll() is None
+        os.killpg(self.host.pid, signal.SIGKILL)
+        self.host.wait(5)
+        wait_for(lambda: not self.status()["running"] and not self.status()["workerPid"])
+
     def stop(self):
+        for path in self.home.glob("hold-*"):
+            path.unlink()
         if self.host and self.host.poll() is None:
             try:
                 pid = local_status(self.root)["pid"]
                 if pid and os.getpgid(pid) == self.host.pid:
+                    os.kill(pid, signal.SIGCONT)
                     os.kill(pid, signal.SIGTERM)
                     self.host.wait(8)
             finally:
                 if self.host.poll() is None:
                     os.killpg(self.host.pid, signal.SIGKILL)
                     self.host.wait(5)
+
+        if self.host:
+            wait_for(lambda: not self.status()["running"] and not self.status()["activeCount"])
 
     def calls(self, action):
         path = self.home / "calls"
@@ -164,7 +194,9 @@ class Desktop:
 
 
 class Fleet:
-    def __init__(self, tmp, cleanup, legacy):
+    def __init__(self, tmp, cleanup, scenario):
+        self.point = scenario if scenario in ("registered", "assigned", "notified", "ready") else None
+        legacy = scenario if not self.point else None
         self.tmp, self.cleanup = tmp, cleanup
         self.repo, self.uv = tmp / "source", tmp / "uv"
         self.pins = build_source(self.repo, legacy)
@@ -173,8 +205,19 @@ class Fleet:
         self.trace = []
         self.nodes = []
         self.tls = loopback_tls(tmp)
-        self.a = cleanup.enter_context(live_gateway(tls=self.tls, middleware=self.observe))
+        self.a = cleanup.enter_context(crash_gateway(self.tls, self.point) if self.point else
+                                       live_gateway(tls=self.tls, middleware=self.observe))
         self.b = cleanup.enter_context(live_gateway(tls=self.tls, middleware=self.observe))
+
+    def verify_crash(self):
+        assert self.a.control.poll(15) and self.a.control.recv() == self.point
+        self.a.process.join(5)
+        assert self.a.process.exitcode == -signal.SIGKILL
+
+    def lose_binding(self, session):
+        with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as cache:
+            key, = cache.scan_iter(match="*:" + session)
+            assert cache.delete(key)
 
     def observe(self, app):
         async def inspect(scope, receive, send):
@@ -189,7 +232,7 @@ class Fleet:
                     data.extend(message["body"])
                     if not message.get("more_body"):
                         body = json.loads(data)
-                        for key in ("machineId", "sessionId", "revision", "batchId", "phase", "workflowId"):
+                        for key in ("machineId", "sessionId", "revision", "batchId", "phase", "workflowId", "releaseId"):
                             if key in body:
                                 entry[key] = body[key]
                         self.trace.append(entry)
@@ -200,6 +243,12 @@ class Fleet:
                     reply = json.loads(message["body"])
                     if pin := reply.get("assignment"):
                         entry["assigned"] = pin["revision"]
+                    if "task" in reply:
+                        entry["hasTask"] = reply["task"] is not None
+                    if reply.get("upgradePending"):
+                        entry["hint"] = reply["batchId"]
+                    if "confirmed" in reply:
+                        entry["confirmed"] = reply["confirmed"]
                     entry["end"] = time.monotonic()
                 await send(message)
 
@@ -209,13 +258,26 @@ class Fleet:
     def events(self, endpoint):
         return [row for row in self.trace if row["path"].endswith("/" + endpoint)]
 
-    def install(self, *, approved=False):
+    def install(self, *, approved=False, heartbeat=None, gateway=None, check=True):
         index = len(self.nodes)
-        node = Desktop(self, MACHINES[index], f"desktop-{index}", self.b.public.base_url)
+        node = Desktop(self, MACHINES[index], f"desktop-{index}", (gateway or self.b).public.base_url)
+        if not check:
+            for key in ("PROVIDER", "PROFILE", "PLATFORM"):
+                del node.env["SAU_RELEASE_CHECK_" + key]
+        if heartbeat:
+            node.env["WORKER_HEARTBEAT_INTERVAL_SECONDS"] = str(heartbeat)
         self.nodes.append(node)
         self.cleanup.callback(node.stop)
         node.install(approved)
         return node
+
+    def publish(self, node, postiz, workflow):
+        task = {**video(workflow), "profileId": node.home.name}
+        postiz[1]["task"] = task
+        self.a.internal.post("/internal/occurrences", json=task).raise_for_status()
+
+    def receipt(self, workflow):
+        return self.a.internal.get("/internal/occurrences/" + workflow).raise_for_status().json()
 
     def release(self, label):
         return register(self.a, manifest(self.pins[label]))
@@ -226,11 +288,22 @@ class Fleet:
         return response.json()
 
 
-@pytest.fixture
-def fleet(gateway_env, tmp_path, monkeypatch, request):
+def local_services():
     redis_url = os.getenv("GATEWAY_TEST_REDIS_URL")
-    if sys.platform != "darwin" or not redis_url:
-        pytest.skip("requires macOS and disposable Redis")
+    db = os.getenv("GATEWAY_TEST_DATABASE_URL")
+    if sys.platform != "darwin" or not db or not redis_url:
+        pytest.skip("requires macOS and disposable PostgreSQL and Redis")
+    local = ("127.0.0.1", "::1", "localhost")
+    params = conninfo_to_dict(db)
+    if (params.get("hostaddr", params.get("host")) not in local or urlsplit(redis_url).hostname not in local):
+        pytest.skip("the native rollout fixture only uses loopback services")
+    return redis_url
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch, request):
+    redis_url = local_services()
+    request.getfixturevalue("gateway_env")  # Only create the schema after checking both endpoints.
     channel = "test:rollout:" + uuid4().hex
     monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
