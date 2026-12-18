@@ -248,7 +248,7 @@ def test_confirmed_defect_fences_restarted_workers_by_revision(gateway):
         "installation": {"machineId": node, "target": TARGET, "revision": original["revision"]},
     }
     post(gateway, "/session/report", report, node)
-    assert post(gateway, "/publish-task/claim", {"sessionId": sid, "waitSeconds": 0}, node)["task"] is None
+    assert post(gateway, "/publish-task/claim", {"sessionId": sid, "waitSeconds": 0}, node) == {"task": None}
 
 
 def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(gateway):

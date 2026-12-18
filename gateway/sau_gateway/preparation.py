@@ -3,6 +3,7 @@ from sqlalchemy import bindparam, delete, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from . import leases
+from .database import ClaimDecision
 from .schema import MediaPreparation
 
 
@@ -49,8 +50,15 @@ def take_preparation(store, session_id):
             ),
             {"session_id": session_id},
         ).mappings().first()
-        if row is None or not store._can_run(db, session_id, row["task"], preparing=True):
-            return None
+        if row is None:
+            return ClaimDecision()
+        # The formal query committed separately. Recheck both the release
+        # fence and actual slots while holding the session lock.
+        report = store._locked_report(db, session_id)
+        if denied := store._admission_block(db, session_id, report):
+            return denied
+        if not store._can_run(report, row["task"]):
+            return ClaimDecision()
         # The session lock and release check may have taken us past the
         # deadline. Fence the write and its timestamp at one DB instant.
         offered = db.scalar(text("""
@@ -62,5 +70,5 @@ def take_preparation(store, session_id):
             RETURNING p.workflow_id
         """), {"workflow": row["workflow_id"]})
         if offered is None:
-            return None
-        return {"operation": "prepare", "workflowId": offered, "task": row["task"]}
+            return ClaimDecision()
+        return ClaimDecision(task={"operation": "prepare", "workflowId": offered, "task": row["task"]})

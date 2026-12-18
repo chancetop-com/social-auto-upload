@@ -2,7 +2,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config
@@ -30,6 +30,7 @@ class Conflict(Exception):
 @dataclass(frozen=True)
 class ClaimDecision:
     task: dict | None = None
+    batch_id: UUID | None = None
     may_prepare: bool = False
     scope: Scope | None = None
     expiry: deadlines.LeaseExpiry | None = None
@@ -617,28 +618,29 @@ class Store:
             return self._get(db, ref.workflowId)
 
     @staticmethod
-    def _can_accept(db, session_id, report):
+    def _admission_block(db, session_id, report):
         # Both queues must check this under their own session row lock. A
         # delayed report can advertise a free slot after another poll took it.
-        return (not report.get("draining") and report["freeSlots"] > 0
-                and not releases.blocked_claim(db, report)
-                and leases.occupied_slots(db, session_id) < report["capacity"])
+        blocked, batch = releases.blocked_claim(db, report)
+        if (blocked or report.get("draining") or not report["freeSlots"]
+                or leases.occupied_slots(db, session_id) >= report["capacity"]):
+            return ClaimDecision(scope=Scope.from_report(report), batch_id=batch)
+
+    @staticmethod
+    def _locked_report(db, session_id):
+        report = db.scalar(select(DesktopSession.report).where(
+            DesktopSession.session_id == session_id,
+        ).with_for_update())
+        if report is None:
+            raise Missing()
+        return report
 
     def claim(self, session_id) -> ClaimDecision:
         with self.connect() as db:
-            row = one(
-                db.execute(
-                    select(DesktopSession.report)
-                    .where(DesktopSession.session_id == session_id)
-                    .with_for_update()
-                )
-            )
-            if row is None:
-                raise Missing()
-            report = row["report"]
+            report = self._locked_report(db, session_id)
+            if denied := self._admission_block(db, session_id, report):
+                return denied
             scope = Scope.from_report(report)
-            if not self._can_accept(db, session_id, report):
-                return ClaimDecision(scope=scope)
             visible = [
                 {"provider": p["provider"], "profileId": profile["profileId"]}
                 for p in report["providers"]
@@ -733,16 +735,8 @@ class Store:
             )
             return ClaimDecision(task={**claimed, "renewAfterSeconds": self.lease_policy.renew_seconds})
 
-    def _can_run(self, db, session_id, task, *, check_action=True, reserved=False, preparing=False):
-        report = db.execute(
-            select(DesktopSession.report)
-            .where(DesktopSession.session_id == session_id)
-            .with_for_update()
-        ).scalar_one()
-        # A preparation reserves nothing. Its earlier formal check committed
-        # independently, so recheck admission and real slots under this lock.
-        if preparing and not self._can_accept(db, session_id, report):
-            return False
+    @staticmethod
+    def _can_run(report, task, *, check_action=True, reserved=False):
         capability = {"platform": task["platform"], "action": task["action"]}
         # reserve_start already verified this workflow's window. A reconnect can
         # omit its provider while Postiz answers. An explicit negative always wins.
@@ -783,7 +777,8 @@ class Store:
             )
             if row is None:
                 raise Conflict()
-            if self._can_run(db, body.sessionId, row["task"], check_action=False) and leases.holds(db, body):
+            report = self._locked_report(db, body.sessionId)
+            if self._can_run(report, row["task"], check_action=False) and leases.holds(db, body):
                 ref = {key: row["task"][key] for key in ("workflowId", "postId", "organizationId")}
                 return {**ref, "resultDeadlineAt": row["result_deadline"].isoformat()}
             self._decline(db, body)
@@ -828,7 +823,7 @@ class Store:
             )
             if (
                 any(task[key] != previous[key] for key in identity)
-                or not self._can_run(db, body.sessionId, task, reserved=True)
+                or not self._can_run(self._locked_report(db, body.sessionId), task, reserved=True)
                 or not leases.holds(db, body)
             ):
                 self._decline(db, body)

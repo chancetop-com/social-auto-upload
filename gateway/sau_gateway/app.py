@@ -12,6 +12,7 @@ from .authentication import SignedRoute, session_signed_route, signing_key
 
 from . import leases, releases
 from .preparation import enqueue_preparation, take_preparation
+from .release_hints import ReleaseHints
 from .routing import ProfileNotice, Scope, SessionNotice, TaskNotice
 from .wakeups import Wakeups
 from .presence import WrongDevice
@@ -25,6 +26,7 @@ claim_log = logging.getLogger("sau_gateway.claim")
 def create_apps(stopping: asyncio.Event):
     wakeups = Wakeups(stopping)
     store = Store(os.environ["GATEWAY_DATABASE_URL"], watch_expiry=wakeups.shared)
+    hints = ReleaseHints(store.rollout, wakeups.registry)
     options = dict(title="publish-task-gateway-web-api", docs_url=None, redoc_url=None, openapi_url=None,
                    redirect_slashes=False)
 
@@ -33,7 +35,6 @@ def create_apps(stopping: asyncio.Event):
         cleanup = asyncio.create_task(store.presence.cleanup()) if store.presence.redis is not None else None
         try:
             async with wakeups.lifespan(app, store):
-                await asyncio.to_thread(store.rollout.recover)
                 yield
         finally:
             if cleanup is not None:
@@ -79,16 +80,19 @@ def create_apps(stopping: asyncio.Event):
         result, changed = await asyncio.to_thread(store.report, session, client_id)
         if changed:
             await wakeups.publish(SessionNotice(id=uuid4(), kind="session", sessionId=session.sessionId))
+        if session.installation and session.mode == "worker":
+            await hints.attach(result, client_id, session.sessionId)
         return result
 
     @desktop.post("/session/heartbeat")
-    def heartbeat(body: Heartbeat, request: Request):
+    async def heartbeat(body: Heartbeat, request: Request):
         try:
-            reply = store.heartbeat(body, request.state.client_id)
+            reply = await asyncio.to_thread(store.heartbeat, body, request.state.client_id)
         except WrongDevice:
             raise HTTPException(403, "Session belongs to another device")
         if reply is None:
             raise HTTPException(409, "Full session report required")
+        await hints.attach(reply, request.state.client_id, body.sessionId)
         return reply
 
     @internal.get("/internal/sessions/{session_id}")
@@ -145,6 +149,10 @@ def create_apps(stopping: asyncio.Event):
             raise HTTPException(503, "Gateway is draining")
         scope = Scope.from_report(await asyncio.to_thread(
             store.require_owner, body.sessionId, request.state.client_id, with_report=True, contact=True))
+        if scope.machine_id:
+            # Recover a committed scheduling request. Only the locked claim
+            # check below can decide whether this session may receive work.
+            await hints.read()
         if stopping.is_set():
             raise HTTPException(503, "Gateway is draining")
         loop = asyncio.get_running_loop()
@@ -169,11 +177,18 @@ def create_apps(stopping: asyncio.Event):
                     if decision.scope is not None:
                         wakeups.registry.reindex(waiter, decision.scope, generation)
                     if decision.may_prepare and body.acceptPreparation and not stopping.is_set():
-                        task = await asyncio.to_thread(take_preparation, store, body.sessionId)
+                        decision = await asyncio.to_thread(take_preparation, store, body.sessionId)
+                        task = decision.task
                     wakeups.registry.outcome(waiter, task)
                     claim_log.debug("Claim check complete", extra={
                         "claim_session": body.sessionId, "waiter_id": id(request), "notified": notified,
                     })
+                    if decision.batch_id:
+                        return {"task": None, "upgradePending": True, "batchId": decision.batch_id}
+                    # An assignment arriving during either query must get a
+                    # locked recheck, even if the poll has just timed out.
+                    if not task and waiter.upgrade:
+                        continue
                     if task or waiter.scope.draining or not await wakeups.wait(waiter, deadline, disconnect):
                         return {"task": task}
             return {"task": None}
