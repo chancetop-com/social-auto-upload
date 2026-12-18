@@ -1,0 +1,296 @@
+"""Short-lived contact evidence. Only a committed report can install a binding."""
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import os
+from threading import Lock
+from time import monotonic
+from uuid import UUID
+
+from redis.exceptions import RedisError
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    trusted: bool
+    sessions: dict[UUID, datetime]
+    installations: dict[UUID, datetime]
+    confirmed: dict[UUID, datetime]
+
+
+def _instant(score):
+    return datetime.fromtimestamp(float(score) / 1e6, timezone.utc)
+
+
+class WrongDevice(Exception):
+    pass
+
+
+# Redis TIME is authoritative for contact. Unix microseconds are exactly
+# representable as sorted-set scores. Sequences, in contrast, can be int64.
+_CONTACT = """
+local clock = redis.call('TIME')
+local now = clock[1] .. string.format('%06d', clock[2])
+local sid, device, version, ttl = unpack(ARGV)
+local function confirm(paired)
+    redis.call('ZADD', KEYS[1], 'GT', now, sid)
+    local confirmed = redis.call('HGET', KEYS[2], sid)
+    if not confirmed or confirmed < now then
+        confirmed = now
+        redis.call('HSET', KEYS[2], sid, confirmed)
+    end
+    redis.call('HSET', KEYS[4], 'confirmed', confirmed)
+    if paired == '1' then
+        redis.call('ZADD', KEYS[3], 'GT', now, device)
+        redis.call('EXPIRE', KEYS[5], ttl)
+    end
+    redis.call('EXPIRE', KEYS[4], ttl)
+end
+"""
+
+_BIND = _CONTACT + """
+local paired, stamp, previous = ARGV[5], ARGV[6], ARGV[7]
+-- A delayed post-commit callback must never rewind the snapshot or
+-- supersede a newer installation generation.
+local committed = redis.call('HGET', KEYS[4], 'stamp')
+if committed and stamp <= committed then return 0 end
+if paired == '1' then
+    local generation = redis.call('HGET', KEYS[5], 'stamp')
+    if generation and stamp <= generation then return 0 end
+    if previous ~= '' and previous ~= sid then
+        redis.call('ZREM', KEYS[1], previous)
+        redis.call('HDEL', KEYS[2], previous)
+        redis.call('DEL', KEYS[6])
+    end
+    redis.call('HSET', KEYS[5], 'session', sid, 'stamp', stamp)
+end
+redis.call('HSET', KEYS[4], 'device', device, 'version', version, 'paired', paired, 'stamp', stamp)
+confirm(paired)
+return 1
+"""
+
+_HEARTBEAT = _CONTACT + """
+local owner, snapshot, paired, stamp, confirmed, last, lastVersion = unpack(
+    redis.call('HMGET', KEYS[4], 'device', 'version', 'paired', 'stamp', 'confirmed', 'seq', 'seqVersion'))
+if not owner then return 0 end
+if owner ~= device then return -1 end
+if version ~= snapshot or not stamp or stamp <= ARGV[6] then return 0 end
+if not confirmed or confirmed ~= redis.call('HGET', KEYS[2], sid) then return 0 end
+if paired == '1' then
+    local current, generation = unpack(redis.call('HMGET', KEYS[5], 'session', 'stamp'))
+    if current ~= sid or generation ~= stamp then return 0 end
+end
+local seq = ARGV[5]
+if last and seq < last then return 0 end
+if last == seq then
+    if lastVersion == version then return 1 end
+    return 0
+end
+redis.call('HSET', KEYS[4], 'seq', seq, 'seqVersion', version)
+confirm(paired)
+return 1
+"""
+
+
+_TOUCH_SESSION = _CONTACT + """
+-- A DB-verified poll or slot return can outlive a cached binding.
+-- Neither reinstalls heartbeat eligibility or renews an installation.
+if ARGV[3] == '1' then
+    local current = redis.call('HGET', KEYS[5], 'session')
+    if current and current ~= sid then return 0 end
+end
+redis.call('ZADD', KEYS[1], 'GT', now, sid)
+return 1
+"""
+
+_TOUCH_INSTALLATION = """
+local clock = redis.call('TIME')
+local now = clock[1] .. string.format('%06d', clock[2])
+redis.call('ZADD', KEYS[1], 'GT', now, ARGV[1])
+return now
+"""
+
+_REVOKE = """
+local current = redis.call('HGET', KEYS[5], 'stamp')
+if current and ARGV[2] <= current then return 0 end
+redis.call('HSET', KEYS[5], 'session', '', 'stamp', ARGV[2])
+redis.call('EXPIRE', KEYS[5], ARGV[3])
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[4])
+return 1
+"""
+
+
+_PRUNE = """
+local clock = redis.call('TIME')
+local cutoff = (clock[1] - ARGV[1]) * 1000000 + clock[2]
+local function prune(key, confirmed)
+    local expired = redis.call('ZRANGEBYSCORE', key, '-inf', cutoff, 'LIMIT', 0, 256)
+    if #expired > 0 then
+        redis.call('ZREM', key, unpack(expired))
+        if confirmed then redis.call('HDEL', confirmed, unpack(expired)) end
+    end
+    return #expired
+end
+return math.max(prune(KEYS[1], KEYS[2]), prune(KEYS[3]))
+"""
+
+
+class Presence:
+    def __init__(self, redis, online_seconds):
+        self.redis = redis
+        # A failed post-commit write can leave the previous snapshot in Redis.
+        # Retain the commit watermark locally until it expires or is replaced.
+        self._failed = OrderedDict()
+        self._lock = Lock()
+        self.online_seconds = online_seconds
+        # All keys touched by an atomic operation share a Redis cluster hash tag.
+        channel = os.environ.get("GATEWAY_REDIS_CHANNEL", "")
+        self.prefix = "gateway:{" + sha256(channel.encode()).hexdigest() + "}:presence:"
+        self.sessions = self.prefix + "sessions"
+        self.confirmed = self.prefix + "confirmed"
+        self.installations = self.prefix + "installations"
+        if redis is not None:
+            self._bind = redis.register_script(_BIND)
+            self._heartbeat = redis.register_script(_HEARTBEAT)
+            self._revoke = redis.register_script(_REVOKE)
+            self._touch_session = redis.register_script(_TOUCH_SESSION)
+            self._touch_installation = redis.register_script(_TOUCH_INSTALLATION)
+            self._prune = redis.register_script(_PRUNE)
+
+    async def cleanup(self):
+        delay = min(30, self.online_seconds())
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                count = await asyncio.to_thread(
+                    self._prune, keys=[self.sessions, self.confirmed, self.installations],
+                    args=[self.online_seconds()])
+                delay = .1 if count == 256 else min(30, self.online_seconds())
+            except (OSError, RedisError):
+                delay = min(30, self.online_seconds())
+
+    def _invalidate(self, session_id, stamp):
+        with self._lock:
+            previous = self._failed.pop(session_id, ("", 0))
+            self._failed[session_id] = (max(previous[0], stamp), monotonic() + self.online_seconds())
+
+    def _watermark(self, session_id):
+        with self._lock:
+            now = monotonic()
+            while self._failed and next(iter(self._failed.values()))[1] <= now:
+                self._failed.popitem(last=False)
+            return self._failed.get(session_id, ("", 0))[0]
+
+    def _keys(self, session_id, client_id):
+        return [self.sessions, self.confirmed, self.installations, self.prefix + str(session_id),
+                self.prefix + 'worker:' + str(client_id)]
+
+    def bind(self, session, client_id, committed, previous):
+        if self.redis is None:
+            return False
+        paired = session.mode == "worker" and session.installation is not None
+        try:
+            keys = self._keys(session.sessionId, client_id)
+            keys.append(self.prefix + str(previous or session.sessionId))
+            accepted = self._bind(keys=keys, args=[
+                str(session.sessionId), str(client_id), session.reportSequence or 0,
+                self.online_seconds(), int(paired), committed.isoformat(), str(previous or "")])
+            return bool(accepted and session.reportSequence)
+        except (OSError, RedisError):
+            self._invalidate(session.sessionId, committed.isoformat())
+            if previous and previous != session.sessionId:
+                self._invalidate(previous, committed.isoformat())
+            return False
+
+    def touch_installation(self, machine_id):
+        """Record an accepted, committed Supervisor contact independently of the Worker."""
+        if self.redis is not None:
+            try:
+                return _instant(self._touch_installation(keys=[self.installations], args=[str(machine_id)]))
+            except (OSError, RedisError, ValueError):
+                pass
+        return None
+
+    def touch_session(self, session_id, client_id, verified):
+        if self.redis is not None:
+            try:
+                paired = verified["mode"] == "worker" and verified.get("installation") is not None
+                self._touch_session(keys=self._keys(session_id, client_id),
+                                    args=[str(session_id), str(client_id), int(paired)])
+            except (OSError, RedisError):
+                pass
+
+    def revoke(self, session_id, client_id, stamp):
+        if self.redis is not None:
+            try:
+                self._revoke(keys=self._keys(session_id, client_id),
+                             args=[str(session_id), stamp.isoformat(), self.online_seconds()])
+            except (OSError, RedisError):
+                self._invalidate(session_id, stamp.isoformat())
+
+    def heartbeat(self, body, client_id):
+        if self.redis is None:
+            return False
+        try:
+            result = self._heartbeat(keys=self._keys(body.sessionId, client_id), args=[
+                str(body.sessionId), str(client_id), body.snapshotVersion,
+                self.online_seconds(), f"{body.heartbeatSeq:019d}", self._watermark(body.sessionId)])
+        except (OSError, RedisError):
+            return False
+        if result == -1:
+            raise WrongDevice()
+        return bool(result)
+
+    def contact(self, index, identifier):
+        """Return last evidence and tri-state online status using the same clock as writes."""
+        if self.redis is not None:
+            try:
+                with self.redis.pipeline() as pipe:
+                    score, (seconds, micros) = pipe.zscore(index, str(identifier)).time().execute()
+                if score is not None:
+                    cutoff = (seconds - self.online_seconds()) * 1_000_000 + micros
+                    return _instant(score), score > cutoff
+                return None, False
+            except (OSError, RedisError, ValueError):
+                pass
+        return None, None
+
+    def session(self, session_id):
+        contact, online = self.contact(self.sessions, session_id)
+        return contact if online else None
+
+    def installation(self, machine_id):
+        contact, online = self.contact(self.installations, machine_id)
+        return contact if online else None
+
+    def _online(self, key, cutoff):
+        # Concurrent scores can move while paging; SCAN guarantees coverage of
+        # members present for the whole walk. Collapse duplicates by maximum.
+        rows = {}
+        for member, score in self.redis.zscan_iter(key, count=256):
+            if score > cutoff:
+                identifier = UUID(member.decode())
+                rows[identifier] = max(rows.get(identifier, 0), score)
+        return {identifier: _instant(score) for identifier, score in rows.items()}
+
+    def snapshot(self):
+        if self.redis is not None:
+            try:
+                seconds, micros = self.redis.time()
+                cutoff = (seconds - self.online_seconds()) * 1_000_000 + micros
+                sessions = self._online(self.sessions, cutoff)
+                installations = self._online(self.installations, cutoff)
+                confirmed = {}
+                ids = list(sessions)
+                for offset in range(0, len(ids), 256):
+                    page = ids[offset:offset + 256]
+                    scores = self.redis.hmget(self.confirmed, [str(sid) for sid in page])
+                    confirmed.update({sid: _instant(score) for sid, score in zip(page, scores) if score})
+                return Snapshot(True, sessions, installations, confirmed)
+            except (OSError, RedisError, ValueError):
+                pass
+        return Snapshot(False, {}, {}, {})
