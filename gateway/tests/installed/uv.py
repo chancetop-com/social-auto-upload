@@ -4,12 +4,17 @@ from pathlib import Path
 import shutil
 import sys
 import sysconfig
+import time
 import venv
 
 
 args = sys.argv[1:]
 if args[0] == "venv":
     runtime = Path(args[-1])
+    if (Path.home() / "hold-staging").exists():
+        (Path.home() / "blocked").write_text("staging")
+        time.sleep(45)  # The test kills the host during this build.
+        sys.exit(3)
     venv.EnvBuilder(symlinks=True).create(runtime)
     managed = Path(os.environ["UV_PYTHON_INSTALL_DIR"]) / "bin/python"
     if not managed.exists():
