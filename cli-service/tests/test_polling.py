@@ -298,11 +298,12 @@ async def test_only_session_loss_requires_rechecking_visible_windows(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("light", [False, True])
 @pytest.mark.parametrize("reconnect, expected_check, expected_renewals", [
     (False, 6, [8, 10]), (True, 10, [10, 12, 14]),
 ])
 async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
-        monkeypatch, upper_jitter, reconnect, expected_check, expected_renewals):
+        monkeypatch, upper_jitter, light, reconnect, expected_check, expected_renewals):
     desk = Desktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
     normal = desk.respond
     grant = str(uuid4())
@@ -310,6 +311,18 @@ async def test_inflight_check_keeps_lease_during_slow_heartbeat_or_reconnect(
 
     async def gateway(request):
         path = request.url.path
+        if light and path == "/session/heartbeat":
+            assert_signed_post(request)
+            if desk.now == 5:
+                if reconnect:
+                    desk.bit_latency = 3
+                    return httpx.Response(503)
+                await asyncio.sleep(15)
+            return httpx.Response(200, json={**json.loads(request.content), "upgradePending": False})
+        if light and path == "/session/report":
+            assert desk.now != 5
+            response = await normal(request)
+            return httpx.Response(200, json={**response.json(), "heartbeatEnabled": True})
         if path == "/session/report" and desk.now == 5:
             if reconnect:
                 desk.failed_reports.add(5)
