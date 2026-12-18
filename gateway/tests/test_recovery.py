@@ -11,7 +11,7 @@ import httpx
 import time
 
 import psycopg
-from gateway_fixture import credentials, live_gateway
+from gateway_fixture import credentials, live_gateway, loopback_tls
 from test_publish_api import claim, register, video
 
 
@@ -146,18 +146,29 @@ def test_silent_commit_discovered_on_resubscribe_or_bounded_recheck(gateway_env,
 
 
 @pytest.mark.asyncio
-async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_gateway_restart(gateway_env, monkeypatch):
+async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_gateway_restart(
+        gateway_env, monkeypatch, tmp_path):
+    import ssl
+
     from sau_worker.worker import Settings, Worker
 
+    tls = loopback_tls(tmp_path)
+    verify = ssl.create_default_context(cafile=tls[0])
+    if url := os.environ.get("GATEWAY_TEST_REDIS_URL"):
+        channel = "test:lost-claim:" + uuid4().hex
+        monkeypatch.setenv("GATEWAY_REDIS_URL", url)
+        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
+        monkeypatch.setenv("GATEWAY_SESSION_CACHE_PREFIX", channel + ":")
+        monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", channel)
     monkeypatch.setenv("GATEWAY_RESULT_TIMEOUT_SECONDS", "120")
-    with live_gateway() as api:
+    with live_gateway(tls=tls) as api:
         task = {**video("lost-claim"), "earliestPublishAt": None,
                 "claimDeadlineAt": (db_now(gateway_env) + timedelta(seconds=2)).isoformat()}
         api.internal.post("/internal/occurrences", json=task).raise_for_status()
         config = Settings.from_env({"SAU_GATEWAY_URL": str(api.public.base_url), **credentials(),
                                     "SAU_DEV_CHROME_ALIASES": "operator-approved"})
 
-        async with httpx.AsyncClient(trust_env=False) as wire:
+        async with httpx.AsyncClient(trust_env=False, verify=verify) as wire:
             async def drop_after_commit(request):
                 response = await wire.send(request)
                 if request.url.path == "/publish-task/claim":
@@ -177,10 +188,10 @@ async def test_worker_losing_claim_reply_cannot_redispatch_after_reconnect_or_ga
                 deadline = datetime.fromisoformat(original["resultDeadlineAt"].replace("Z", "+00:00"))
                 assert before + timedelta(seconds=120) <= deadline <= db_now(gateway_env) + timedelta(seconds=120)
     monkeypatch.setenv("GATEWAY_RESULT_TIMEOUT_SECONDS", "1800")
-    with live_gateway() as api:
+    with live_gateway(tls=tls) as api:
         await wait_until_cutoff(gateway_env, task["claimDeadlineAt"])
         config.gateway = str(api.public.base_url)
-        async with httpx.AsyncClient(trust_env=False) as reconnected:
+        async with httpx.AsyncClient(trust_env=False, verify=verify) as reconnected:
             worker.client = reconnected
             await worker.report()
             assert await worker.claim(0) is None

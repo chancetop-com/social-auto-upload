@@ -140,6 +140,10 @@ def test_rollback_restores_only_current_reports_and_resumes_the_same_grants(
         latest = dict(task, caption="After cutover")
         postiz[1]["task"] = latest
         assert start_upload(peer, identity, task, owner).raise_for_status().json()["task"] == latest
+        # A revocation crossing the start cannot replace the actual result.
+        ref = {key: task[key] for key in ("workflowId", "organizationId", "postId")}
+        gateway.internal.post("/internal/occurrences/revoke", json=ref).raise_for_status()
+        assert lookup(peer, task["workflowId"])["state"] == "started"
         renewed = post(gateway, "/publish-task/profile-lease/renew", lease, owner)
         assert renewed["expiresAt"] > work["leaseExpiresAt"]
         assert lookup(gateway, task["workflowId"])["resultDeadlineAt"] == work["resultDeadlineAt"]
