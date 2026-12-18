@@ -31,6 +31,7 @@ def create_apps(stopping: asyncio.Event):
     async def lifespan(app: FastAPI):
         try:
             async with wakeups.lifespan(app, store):
+                await asyncio.to_thread(store.rollout.recover)
                 yield
         finally:
             store.close()

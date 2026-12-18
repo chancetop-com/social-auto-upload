@@ -199,6 +199,7 @@ _OCCURRENCE_COLUMNS = (
 class Store:
     def __init__(self, dsn: str, *, watch_expiry=False):
         self.watch_expiry = watch_expiry
+        self.rollout = releases.Rollout(self)
         self.dsn = dsn
         self.engine = build_engine(dsn)
         self.session_cache = SessionCache()
@@ -212,6 +213,7 @@ class Store:
         return self.engine.begin()
 
     def close(self):
+        self.rollout.close()
         self.session_cache.close()
         self.engine.dispose()
 
@@ -302,8 +304,10 @@ class Store:
 
     def report(self, session, client_id):
         with self.connect() as db:
-            if session.installation:
-                releases.current_lock(db)
+            pending = False
+            install = session.installation if session.mode == "worker" else None
+            if install:
+                previous_installation = releases.lock_installation(db, install.machineId)
             payload = session.model_dump(mode="json")
             if not session.installation:
                 payload.pop("installation")
@@ -364,15 +368,18 @@ class Store:
             prior = result.pop("previous")
             if session.reportSequence is not None:
                 result["reportSequence"] = session.reportSequence
-            if (install := session.installation) and session.mode == "worker":
-                releases.observe(
+            if install:
+                pending = releases.observe(
                     db,
                     install.machineId,
                     install.target,
                     install.revision,
                     session.sessionId,
+                    previous=previous_installation,
                 )
-            return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
+        if pending:
+            self.rollout.recover()
+        return result, prior is not None and Scope.from_report(prior) != Scope.from_report(payload)
 
     def session(self, session_id):
         with self.connect() as db:
