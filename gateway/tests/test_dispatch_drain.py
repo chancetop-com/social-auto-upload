@@ -53,6 +53,7 @@ async def test_one_instance_retires_waiters_in_waves_even_if_a_broadcast_arrives
             assert any(not poll.done() for poll in polls)
             assert await asyncio.wait_for(asyncio.gather(*polls), timeout=8) == [None] * len(polls)
             assert len(dispatch.metrics.checks) == 1
+            assert dispatch.metrics.checked_out == 0
             workers[0].settings.gateway = str(replacement.public.base_url)
             assert (await workers[0].claim(0))["workflowId"] == "pending"
 

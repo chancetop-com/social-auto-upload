@@ -45,11 +45,11 @@ class GatewayClients:
 
 
 @contextmanager
-def live_gateway(*, tls=None, middleware=None, server_class=GatewayServer):
+def live_gateway(*, tls=None, middleware=None):
     with ExitStack() as resources:
         public = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
         internal = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
-        server = server_class(internal.getsockname()[1])
+        server = GatewayServer(internal.getsockname()[1])
         scheme, verify = "http", True
         if tls:
             cert, key = tls

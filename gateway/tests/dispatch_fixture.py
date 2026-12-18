@@ -5,18 +5,15 @@ from contextlib import asynccontextmanager, contextmanager, ExitStack
 from contextvars import ContextVar
 import logging
 import os
-import re
 import ssl
 import time
 from uuid import uuid4
-from unittest.mock import patch
 
 import httpx
 import pytest
 import pytest_asyncio
 import redis
 from sqlalchemy import Engine, event
-from sqlalchemy.util.queue import Queue
 from sqlalchemy.pool import QueuePool
 
 from gateway_fixture import credentials, live_gateway, loopback_tls
@@ -45,32 +42,14 @@ class Metrics(logging.Handler):
     def reset(self):
         with self.lock:
             assert self.checked_out == 0
-            self.started = time.monotonic()
             self.peak = 0
             self.checks = []
             self.paths = defaultdict(Counter)
-            self.rows = defaultdict(Counter)
-            self.queues = defaultdict(list)
 
     def cost(self, path):
         with self.lock:
             counts = self.paths[path]
-            return {**{key: counts[key] for key in ("sql", "transactions", "writes", "pool_peak")},
-                    "rows": dict(self.rows[path]),
-                    "queue_ms": round(sum(self.queues[path]), 3)}
-
-    def sample(self, eligible=()):
-        """One isolated event or idle interval. Aggregate hits/eligible_events across samples."""
-        with self.lock:
-            wakes = [waiter for _, waiter, notified in self.checks if notified]
-            return {
-                "ms": round(1000 * (time.monotonic() - self.started), 2),
-                "checks": len(self.checks), "notified_checks": len(wakes),
-                "waiters": len(set(wakes)), "eligible_events": int(bool(eligible)),
-                "hits": int(bool(self.woken.intersection(eligible))),
-                "pool_peak": self.peak, "held": self.checked_out,
-                "paths": {path: self.cost(path) for path in self.paths if path},
-            }
+            return {key: counts[key] for key in ("sql", "transactions", "writes", "pool_peak")}
 
     def emit(self, record):
         self.checks.append((str(record.claim_session), record.waiter_id, record.notified))
@@ -108,32 +87,15 @@ class Metrics(logging.Handler):
             counts["sql"] += 1
             if (cursor.statusmessage or "").startswith(("UPDATE ", "DELETE ", "INSERT ")):
                 counts["writes"] += cursor.rowcount
-                match = re.search(r"\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+(\w+)", statement, re.I)
-                self.rows[self.route.get()][match[1] if match else "other"] += cursor.rowcount
 
     @contextmanager
     def observe(self):
         log = logging.getLogger("sau_gateway.claim")
-        # Time blocking QueuePool waits separately from connection creation and pre-ping.
-        get = Queue.get
-
-        def timed_get(queue, block=True, timeout=None):
-            if not block:
-                return get(queue, block, timeout)
-            started = time.monotonic()
-            try:
-                return get(queue, block, timeout)
-            finally:
-                elapsed = (time.monotonic() - started) * 1000
-                with self.lock:
-                    self.queues[self.route.get()].append(elapsed)
-
         with ExitStack() as cleanup:
             cleanup.callback(log.setLevel, log.level)
             log.setLevel(logging.DEBUG)
             log.addHandler(self)
             cleanup.callback(log.removeHandler, self)
-            cleanup.enter_context(patch.object(Queue, "get", timed_get))
             for source, name, callback in [
                 (QueuePool, "checkout", self.checkout), (QueuePool, "checkin", self.checkin),
                 (Engine, "begin", self.begin), (Engine, "after_cursor_execute", self.executed),

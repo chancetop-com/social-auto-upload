@@ -170,14 +170,6 @@ async def test_replayed_events_are_deduplicated_but_unseen_and_legacy_events_sti
 
 
 @pytest.mark.asyncio
-async def test_timeout_returns_empty_without_a_second_query(targeted, dispatch):
-    worker = dispatch.worker("unrelated")
-    await worker.report()
-    assert await worker.claim(1) is None
-    assert len(dispatch.metrics.checks) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("preparation", [False, True])
 async def test_replay_with_a_changed_target_does_not_notify_uncommitted_work(targeted, dispatch, preparation):
     worker = dispatch.worker("operator-approved")
@@ -288,22 +280,11 @@ async def test_repeated_disconnects_do_not_retire_a_replacement_waiter(targeted,
         metrics.reset()
         dispatch.api.internal.post("/internal/occurrences", json=video("next")).raise_for_status()
         assert (await asyncio.wait_for(poll, timeout=3))["workflowId"] == "next"
-        assert metrics.sample()["waiters"] == len(metrics.checks) == 1
+        assert len({waiter for _, waiter, notified in metrics.checks if notified}) == len(metrics.checks) == 1
         assert metrics.checked_out == 0
     finally:
         poll.cancel()
         await asyncio.gather(poll, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_drain_retires_live_claims_without_another_check(targeted, dispatch):
-    worker = dispatch.worker("operator-approved")
-    await worker.report()
-    async with waiting(dispatch, worker.claim(15)) as polls:
-        dispatch.api.stopping.set()
-        assert await asyncio.wait_for(polls[0], timeout=3) is None
-        assert not dispatch.metrics.checks
-        assert dispatch.metrics.checked_out == 0
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,8 @@ async def test_signed_heartbeat_renews_contact_without_a_business_write(dispatch
     dispatch.metrics.reset()
     reply = api.public.post("/session/heartbeat", auth=auth, json=body).raise_for_status().json()
     assert reply == {**body, "upgradePending": False}
-    assert dispatch.metrics.cost("/session/heartbeat")["transactions"] == 0
+    cost = dispatch.metrics.cost("/session/heartbeat")
+    assert cost["sql"] == cost["transactions"] == cost["writes"] == 0
     after = details(api, worker)
     assert after["lastContactAt"] > before["lastContactAt"]
     assert after["reportedAt"] == before["reportedAt"] == receipt["lastContactAt"]

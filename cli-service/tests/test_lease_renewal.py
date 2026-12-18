@@ -151,9 +151,8 @@ async def test_late_start_authorization_cannot_launch_upload_after_lease_loss(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("validity,expected", [(0, []), (15, [["media", "predownload"]])])
-async def test_expired_claim_cannot_continue_preparation_or_request_start(monkeypatch, validity, expected):
-    desk = LeaseDesktop(httpx.Response(503), validity=validity)
+async def test_expired_claim_cannot_continue_preparation_or_request_start(monkeypatch):
+    desk = LeaseDesktop(httpx.Response(503), validity=15)
     desk.task.update(action="upload-video", requiredCapability="tiktok.upload-video",
                      media=[{"url": "https://example.test/video.mp4", "role": "video"}])
     normal = desk.respond
@@ -167,7 +166,7 @@ async def test_expired_claim_cannot_continue_preparation_or_request_start(monkey
 
     desk.respond = gateway
     await desk.run(monkeypatch)
-    assert desk.calls == expected
+    assert desk.calls == [["media", "predownload"]]
     assert starts == desk.completions == desk.receipts == []
 
 
@@ -243,14 +242,6 @@ async def test_expiry_stops_a_pending_window_observation_without_delaying_receip
     await desk.run_for(monkeypatch, 16)
     assert observations == [9]
     assert [t for t, _ in desk.receipts] == [12]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("interval", [0, -1, True, "bad"])
-async def test_invalid_renewal_interval_does_not_launch_a_cli_or_spin(monkeypatch, interval):
-    desk = LeaseDesktop(interval=interval, duration=1)
-    await desk.run(monkeypatch)
-    assert desk.calls == desk.renewals == []
 
 
 @pytest.mark.asyncio

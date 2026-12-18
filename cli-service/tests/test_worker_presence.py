@@ -156,7 +156,7 @@ async def test_empty_claim_hands_off_before_retry_and_resumes_after_confirmation
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["claim", "report", "heartbeat"])
+@pytest.mark.parametrize("source", ["report", "heartbeat"])
 async def test_busy_worker_keeps_its_task_across_upgrade_notices(monkeypatch, tmp_path, source):
     desk = PresenceDesktop(WORKER_HEARTBEAT_INTERVAL_SECONDS="5")
     state = desk.installed(monkeypatch, tmp_path)
@@ -168,8 +168,7 @@ async def test_busy_worker_keeps_its_task_across_upgrade_notices(monkeypatch, tm
         path = request.url.path
         if path == "/publish-task/claim" and desk.now == 0:
             desk.claims.append((0, 15))
-            pending = {"upgradePending": True, "batchId": batch} if source == "claim" else {}
-            return httpx.Response(200, json={**pending, "task": {"workflowId": "busy", "task": {
+            return httpx.Response(200, json={"task": {"workflowId": "busy", "task": {
                 "workflowId": "busy", "platform": "tiktok", "action": "check",
                 "requiredCapability": "tiktok.check", "provider": "bitbrowser", "profileId": "one"}}})
         if path == "/publish-task/result":

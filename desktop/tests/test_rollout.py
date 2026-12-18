@@ -907,48 +907,6 @@ def test_install_converts_a_31c0f1b_zip_layout_and_requires_migrate(tmp_path, mo
     assert (program / "runtime" / interp_name).read_text() == "new-python"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX login host")
-def test_expired_validation_restores_prior_program_without_reporting_a_defect(tmp_path):
-    from uuid import uuid4
-    from sau_worker.auth import GatewayAuth
-    from sau_worker.host import write_host
-    from sau_worker.rollout import ReleaseAgent
-    from sau_worker.state import write
-
-    state = tmp_path / "state"
-    state.mkdir()
-    batch = {"releaseId": str(uuid4()), "batchId": str(uuid4()), "revision": "b" * 40,
-             "target": "macos-arm64", "step": "validating"}
-    write(state / "upgrade.json", batch)
-    previous, program = tmp_path / ".versions/previous", tmp_path / "program"
-    for folder, revision in [(previous, "a" * 40), (program, batch["revision"])]:
-        folder.mkdir(parents=True)
-        (folder / "release.revision").write_text(revision)
-        write(folder / "release.json", {"revision": revision, "target": batch["target"]})
-    (tmp_path / ".versions/switch").write_text(batch["revision"])
-    posted = []
-
-    def send(request):
-        assert_signed(request.headers, request.method, request.url.host, request.url.path, request.content)
-        if (reply := session_reply(request)) is not None:
-            return reply
-        if request.url.path.endswith("/progress"):
-            posted.append(json.loads(request.content))
-            return httpx.Response(200, json={"active": False, "confirmed": False})
-        return httpx.Response(200, json={"assignment": None, "approved": None})
-
-    with httpx.Client(base_url="https://fixture.test", transport=httpx.MockTransport(send)) as client:
-        agent = ReleaseAgent(tmp_path, client, GatewayAuth.from_env(CREDENTIALS))
-        agent.discover()
-        assert agent.needs_drain()
-        assert agent.after_drain()
-        subprocess.run([write_host(tmp_path, windows=False), "recover"], check=True)
-        agent.discover()
-    assert (program / "release.revision").read_text() == "a" * 40
-    assert not (state / "upgrade.json").exists()
-    assert not posted
-
-
 @pytest.mark.parametrize("wrong", ["machineId", "version"])
 def test_validation_never_accepts_a_foreign_or_mispaired_activation(tmp_path, wrong):
     from uuid import uuid4

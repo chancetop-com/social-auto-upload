@@ -1,6 +1,5 @@
 """Two verified loopback listeners and disposable macOS installations."""
 from contextlib import ExitStack
-import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +7,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -40,7 +38,7 @@ def wait_for(check, timeout=20):
     return result
 
 
-def build_source(repo, legacy=None):
+def build_source(repo):
     repo.mkdir()
     env = {**GIT, "HOME": str(repo), "PATH": os.defpath}
 
@@ -57,23 +55,12 @@ def build_source(repo, legacy=None):
     pins = {}
     for label in ("v1", "v2"):
         worker = repo / "cli-service/sau_worker"
-        if legacy and label == "v1":
-            # Only executable sources of the pinned local compatibility fixture.
-            archive = subprocess.check_output(
-                ["git", "-C", ROOT, "archive", legacy, "cli-service/sau_worker"], env=env,
-            )
-            worker.mkdir()
-            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                for member in tar:
-                    if member.isfile() and member.name.endswith((".py", ".sh", ".ps1", ".js")):
-                        (worker / Path(member.name).name).write_bytes(tar.extractfile(member).read())
-        else:
-            if worker.is_dir():
-                shutil.rmtree(worker)
-            worker.mkdir()
-            for file in (ROOT / "cli-service/sau_worker").iterdir():
-                if file.suffix in (".py", ".sh", ".ps1", ".js"):
-                    shutil.copy(file, worker)
+        if worker.is_dir():
+            shutil.rmtree(worker)
+        worker.mkdir()
+        for file in (ROOT / "cli-service/sau_worker").iterdir():
+            if file.suffix in (".py", ".sh", ".ps1", ".js"):
+                shutil.copy(file, worker)
         shutil.copy(STUBS / "switch_fault.py", repo / "cli")
         (repo / "label").write_text(label)
         (repo / "cli/sau_cli.py").write_text((STUBS / "cli.py").read_text().replace("__REVISION__", label))
@@ -197,10 +184,9 @@ class Desktop:
 class Fleet:
     def __init__(self, tmp, cleanup, scenario):
         self.point = scenario if scenario in ("registered", "assigned", "notified", "ready") else None
-        legacy = scenario if not self.point else None
         self.tmp, self.cleanup = tmp, cleanup
         self.repo, self.uv = tmp / "source", tmp / "uv"
-        self.pins = build_source(self.repo, legacy)
+        self.pins = build_source(self.repo)
         self.uv.write_text(f"#!{sys.executable} -I\n" + (STUBS / "uv.py").read_text())
         self.uv.chmod(0o700)
         self.trace = []
