@@ -386,13 +386,16 @@ async def test_signed_renewal_retry_and_receipt_during_session_recovery(postiz, 
             response.raise_for_status()
             started.set()
             await renewed.wait()  # Hold the original start response until a retry succeeds.
-        if path == "/session/report" and started.is_set():
+        if path == "/session/heartbeat" and started.is_set() and not reports:
+            response.raise_for_status()
             reports.append(response.json()["sessionId"])
-            if len(reports) == 1:
-                response.status_code = 503
-            else:
-                recovering.set()
-                await finished.wait()  # Neither renewal nor the final receipt may need this ACK.
+            response.status_code = 503
+        elif path in ("/session/report", "/session/heartbeat") and reports and not recovering.is_set():
+            response.raise_for_status()
+            assert path == "/session/report"
+            reports.append(response.json()["sessionId"])
+            recovering.set()
+            await finished.wait()  # Neither renewal nor the final receipt may need this ACK.
         if path == "/publish-task/profile-lease/renew":
             response.raise_for_status()
             await recovering.wait()
