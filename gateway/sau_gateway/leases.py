@@ -173,13 +173,12 @@ def renew(db, body, policy):
 
 def return_slot(db, session_id):
     # A zero-capacity withdrawal can commit before either kind of completion.
-    # Keep recording contact, but never restore admission to a draining worker.
+    # The caller records contact only after this transaction commits.
     db.execute(
         text(
             """
             UPDATE desktop_session
-            SET last_contact_at = clock_timestamp(),
-                report = CASE WHEN report->>'draining' = 'true' THEN report ELSE jsonb_set(
+            SET report = CASE WHEN report->>'draining' = 'true' THEN report ELSE jsonb_set(
                     report,
                     '{freeSlots}',
                     to_jsonb(least((report->>'capacity')::int, (report->>'freeSlots')::int + 1))

@@ -9,24 +9,28 @@ import os
 from uuid import UUID
 
 from redis import Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from redis.exceptions import RedisError
 
 
 class SessionCache:
     def __init__(self):
         url = os.environ.get("GATEWAY_REDIS_URL")
-        self.prefix = os.environ.get("GATEWAY_SESSION_CACHE_PREFIX", "publish-task-gateway:session:")
+        channel = os.environ.get("GATEWAY_REDIS_CHANNEL", "publish-task-gateway")
+        self.prefix = os.environ.get("GATEWAY_SESSION_CACHE_PREFIX", channel + ":session:")
         self.ttl = int(os.environ.get("GATEWAY_SESSION_CACHE_SECONDS", 1800))
         if self.ttl < 0:
             raise ValueError("GATEWAY_SESSION_CACHE_SECONDS must not be negative")
         self.redis = (
-            Redis.from_url(url, socket_connect_timeout=.5, socket_timeout=.5)
-            if url and self.ttl
+            Redis.from_url(url, socket_connect_timeout=.25, socket_timeout=.25,
+                           retry=Retry(NoBackoff(), 0))
+            if url
             else None
         )
 
     def get(self, token):
-        if self.redis is None:
+        if self.redis is None or not self.ttl:
             return None
         try:
             raw = self.redis.get(self.prefix + str(token))
@@ -38,7 +42,7 @@ class SessionCache:
             return None
 
     def put(self, session):
-        if self.redis is None:
+        if self.redis is None or not self.ttl:
             return
         try:
             self.redis.set(
