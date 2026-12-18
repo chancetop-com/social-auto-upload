@@ -274,8 +274,21 @@ async def replay(dispatch, workers, pg, cache, args, verify):
                 if args.duration:
                     async with client_pools(workers, args.client_pools, dispatch, sample):
                         result = await sustained(sample, workers, args)
-                    if "interrupted" not in result:
-                        verify()
+                    # Keep failed samples. The offline count belongs in the
+                    # result even when another stream failed with HTTPError.
+                    try:
+                        status = verify(dispatch.api)
+                    except httpx.HTTPError as error:
+                        result.setdefault("interrupted", []).append(
+                            {"path": "/internal/releases", "error": type(error).__name__})
+                    else:
+                        nodes = status["nodes"]
+                        result.update(
+                            nodes_after_cancel=len(nodes),
+                            online_after_cancel=sum(bool(node["online"]) for node in nodes),
+                            ready_after_cancel=sum(bool(node["ready"]) for node in nodes),
+                            all_ready_after_cancel=status["onlineReady"],
+                        )
                 elif args.mode == "fault":
                     result = await fault(sample, workers, dispatch, verify)
                 elif args.mode == "load":

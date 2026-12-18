@@ -31,6 +31,9 @@ def validate_batch(run):
 def validate_duration(run):
     assert not run.get("interrupted"), run["interrupted"]
     n, mode, elapsed = run["nodes"], run["mode"], run["elapsed_s"]
+    if "client_pools" in run:  # older captures asserted the same in the live driver
+        assert run["nodes_after_cancel"] == run["online_after_cancel"] == run["ready_after_cancel"] == n
+        assert run["all_ready_after_cancel"]
     assert elapsed >= run["duration"] >= 180 and run["warm_s"] >= 30
     assert run["remaining_waiters"] == run["remaining_connections"] == run["evictions"] == 0
     assert run["pool_peak"] <= 15 and 0 < run["waiter_peak"] <= n
