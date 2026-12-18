@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -17,21 +17,29 @@ from .auth import GatewayAuth
 from .children import Children, Deadline
 from .gateway_retry import GATEWAY_TIMEOUT, GatewayRetry
 from .heartbeat import Heartbeat
-from .state import read, write
-from .rollout import installation, progress_body
+from .state import lock, read, write
+from .rollout import installation
 from .instagram_events import instagram_command
 from .publish import receipt as publish_receipt
 from .platforms import PUBLISH_CAPABILITIES, publish_args
 from .leases import command_lease, current_grant, expiry, lease_valid, local_close_marker, validate_lease
 from .maintenance import daily_cleanup
 from .media import predownload_args
-from .polling import Polling, Retry, wait_for_change
+from .polling import STATUS_EXPIRY_SECONDS, Polling, Retry, wait_for_change
 from .providers import DEFAULT_BASES, ProviderProbe
 
 
 PLATFORMS = ("rednote", "xiaohongshu", "tiktok", "instagram")
 CAPABILITIES = [{"platform": platform, "action": "check"} for platform in PLATFORMS]
 DEFAULT_GATEWAY = "https://publish-task-gateway-web-api.connexup-dev.net"
+
+
+def pending_batch(reply):
+    if reply.get("upgradePending") is True and isinstance(reply.get("batchId"), str):
+        try:
+            return str(UUID(reply["batchId"]))
+        except ValueError:
+            return None
 
 
 def endpoint(value, *, local=False):
@@ -92,10 +100,14 @@ class Worker:
         self.connected = False
         self.report_lock = asyncio.Lock()
         self.report_sequence = 0
+        self.snapshot_version = None
+        self.heartbeat_seq = 0
         self.ordered_reports = False
         self.capacity_dirty = False
         self.last_report = None
+        self.confirmed_at = None
         self.report_clock = None
+        self.last_hint = None
         self.changed = asyncio.Event()
         self.claim_wakeup = asyncio.Event()
         self.claim_blocked = False
@@ -143,8 +155,18 @@ class Worker:
         return entries
 
     @property
+    def fresh(self):
+        return (self.confirmed_at is not None
+                and self.confirmed_at.after(STATUS_EXPIRY_SECONDS).remaining() > 0)
+
+    @property
+    def awaiting_upgrade(self):
+        return self.installation and not self.self_check and (self.state / "upgrade-hint.json").exists()
+
+    @property
     def ready(self):
-        return (self.connected and not self.claim_blocked and self.paired and self.free_slots > 0
+        return (self.connected and self.fresh and not self.claim_blocked and self.paired and self.free_slots > 0
+                and not self.awaiting_upgrade
                 and self.last_report is not None and self.last_report["cliRelease"] == self.cli_release
                 and self.last_report["providers"] == self.providers
                 and any(p["available"] and p["profiles"] for p in self.providers))
@@ -153,7 +175,7 @@ class Worker:
         if self.generation and not self.self_check:
             write(self.state / "worker.json", {"sessionId": self.session_id, "pid": os.getpid(),
                   "claimReady": bool(self.ready), "capacity": self.settings.capacity,
-                  "active": len(self.active), "updatedAt": time.time()})
+                  "active": len(self.active), "updatedAt": self.confirmed_at.wall if self.confirmed_at else 0})
 
     async def _wait_for_drain(self):
         while not self.draining:
@@ -299,8 +321,8 @@ class Worker:
             # A heartbeat ahead of us failed and withdrew the inventory we just read.
             await target_probe.refresh(scheduled=True)
 
-    async def _post_heartbeat(self, report):
-        self.heartbeat_request = asyncio.create_task(self.post("/session/report", report))
+    async def _post_scheduled(self, path, payload):
+        self.heartbeat_request = asyncio.create_task(self.post(path, payload))
         try:
             # Cancelling the child alone supersedes the snapshot. Cancellation of
             # the polling loop itself still propagates through gather.
@@ -313,22 +335,64 @@ class Worker:
         finally:
             self.heartbeat_request = None
 
+    async def _confirm_snapshot(self):
+        self.heartbeat_seq += 1
+        reply = await self._post_scheduled("/session/heartbeat", {
+            "sessionId": self.session_id, "snapshotVersion": self.snapshot_version,
+            "heartbeatSeq": self.heartbeat_seq,
+        })
+        if reply is not None and (
+                reply.get("sessionId") != self.session_id
+                or type(reply.get("snapshotVersion")) is not int
+                or reply["snapshotVersion"] != self.snapshot_version
+                or type(reply.get("heartbeatSeq")) is not int
+                or reply["heartbeatSeq"] != self.heartbeat_seq
+                or type(reply.get("upgradePending")) is not bool
+                or (reply["upgradePending"] and not pending_batch(reply))):
+            raise httpx.RemoteProtocolError("Gateway did not confirm this heartbeat")
+        return reply
+
+    def _confirmed(self, report, sent_at, *, scheduled):
+        # A browser change or a whole job can race the acknowledgement.
+        if not self.capacity_dirty and report == self._snapshot():
+            self.confirmed_at = sent_at
+            self.heartbeat.last_sent = sent_at.monotonic if scheduled else None
+        else:
+            self.changed.set()
+        self.save_status()
+        self.claim_wakeup.set()
+
     async def _report_locked(self, *, scheduled=False):
         """Serialize complete snapshots so a late response cannot overwrite newer state."""
         report = self._snapshot()
-        unchanged = self.connected and not self.capacity_dirty and report == self.last_report
+        unchanged = self.connected and self.fresh and not self.capacity_dirty and report == self.last_report
         if scheduled and not self.heartbeat.required(unchanged):
             self.save_status()
             self.claim_wakeup.set()
             return
-        # Number only outbound requests. Keep sequence numbers out of cache comparisons.
-        self.capacity_dirty = False
-        self.report_sequence += 1
-        payload = {**report, "reportSequence": self.report_sequence}
         sent_at = Deadline.now()
         try:
+            if scheduled and unchanged and self.snapshot_version is not None:
+                try:
+                    reply = await self._confirm_snapshot()
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 409:
+                        raise
+                    # Binding lost. Rebuild from the latest state, including changes in flight.
+                    report = self._snapshot()
+                    sent_at = Deadline.now()
+                else:
+                    if reply is not None:
+                        await self._handoff_upgrade(reply, sent_at)
+                        self._confirmed(report, sent_at, scheduled=True)
+                    return reply
+            # Number only outbound requests. Keep sequence numbers out of cache comparisons.
+            self.capacity_dirty = False
+            self.snapshot_version = None
+            self.report_sequence += 1
+            payload = {**report, "reportSequence": self.report_sequence}
             if scheduled and self.ordered_reports:
-                reply = await self._post_heartbeat(payload)
+                reply = await self._post_scheduled("/session/report", payload)
                 if reply is None:
                     return
             else:
@@ -341,6 +405,7 @@ class Worker:
                                                         or reply["reportSequence"] != self.report_sequence))):
                 raise httpx.RemoteProtocolError("Gateway did not confirm this report")
             self.report_clock = (sent_at, expiry(reply["lastContactAt"])) if "lastContactAt" in reply else None
+            await self._handoff_upgrade(reply, sent_at)
         except httpx.HTTPError as error:
             self.connected = False
             self.report_failure = error, report, self._gateway_identity()
@@ -357,11 +422,41 @@ class Worker:
         elif scheduled and not self.connected:
             self.connected = not self.capacity_dirty and report == self._snapshot()
         self.ordered_reports = reply.get("reportSequence") == self.report_sequence
+        if self.ordered_reports and reply.get("heartbeatEnabled") is True:
+            self.snapshot_version = self.report_sequence
         self.last_report = report
-        self.heartbeat.last_sent = sent_at.monotonic if scheduled else None
-        self.save_status()
-        self.claim_wakeup.set()
+        self._confirmed(report, sent_at, scheduled=scheduled)
         return reply
+
+    async def _handoff_upgrade(self, reply, sent_at):
+        batch = pending_batch(reply)
+        if (not batch or not self.installation or self.self_check
+                or reply.get("sessionId", self.session_id) != self.session_id):
+            return False
+        path = self.state / "upgrade-hint.json"
+        hint = {"sessionId": self.session_id, "batchId": batch}
+        for delay in (0, .05):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                with lock(self.state / "upgrade-hint.lock") as acquired:
+                    if not acquired:
+                        continue
+                    if self.last_hint is not None:
+                        # Ignore older long polls and give Supervisor's rejection of
+                        # this batch one heartbeat interval to propagate.
+                        previous, requested = self.last_hint
+                        age = sent_at.monotonic - requested
+                        if age < 0 or (previous == batch and age < self.settings.polling.heartbeat_interval):
+                            return False
+                    if read(path) != hint:
+                        write(path, hint)
+                    self.last_hint = batch, sent_at.monotonic
+            except OSError:
+                continue
+            return True
+        print("Upgrade notice unavailable; waiting for a repeated assignment", file=sys.stderr, flush=True)
+        return False
 
     async def claim(self, wait_seconds=None):
         if wait_seconds is None:
@@ -371,7 +466,14 @@ class Worker:
         response, headers = await self._post_response("/publish-task/claim", {
             "sessionId": self.session_id, "waitSeconds": wait_seconds, "acceptPreparation": not self.self_check,
         })
-        if "task" in response and response["task"] is None:
+        elapsed_locally = time.monotonic() - sent.monotonic
+        empty = "task" in response and response["task"] is None
+        if response.get("upgradePending"):
+            if await self._handoff_upgrade(response, sent):
+                self.save_status()
+            elif empty:
+                await self.pause(1)
+        if empty:
             return None
         record = response.get("task")
         task = record.get("task") if isinstance(record, dict) else None
@@ -392,7 +494,7 @@ class Worker:
             start, reported = contact
             earliest = start.after(expiry(record.get("claimedAt")) - reported)
             credit = min(earliest.wall - sent.wall, earliest.monotonic - sent.monotonic)
-        if 0 < credit <= min(wait_seconds, time.monotonic() - sent.monotonic):
+        if 0 < credit <= min(wait_seconds, elapsed_locally):
             sent = sent.after(credit)
         return validate_lease(record, sent)
 
@@ -564,16 +666,17 @@ class Worker:
         batch = self.upgrade
         if not batch or batch.get("step") != "validating":
             return False
-        if self.installation.get("batchId") != batch["batchId"]:
-            return True
-        response = await self.post("/session/release/progress", progress_body(
-            self.state.parent, batch, "switched", sessionId=self.session_id))
-        if not response["active"] or not self.paired:
+        # Only Supervisor may confirm a switch or renew the assignment.
+        if (self.installation.get("batchId") != batch["batchId"]
+                or batch.get("switched") is not True or not self.paired):
             return True
         receipt = read(self.state / "release-check-result.json")
         target = self.release_check_target()
         if (receipt.get("batchId") == batch["batchId"] and receipt.get("sessionId") == self.session_id
                 and (receipt.get("checkWorkflowId") or target is None)):
+            return True
+        await self.report_session()
+        if self.upgrade != batch or self.draining:
             return True
         workflow_id = None
         if target:
@@ -585,6 +688,8 @@ class Worker:
             if result["state"] != "succeeded":
                 return True
             workflow_id = result["workflowId"]
+        if self.upgrade != batch or self.draining:
+            return True
         write(self.state / "release-check-result.json", {
             "batchId": batch["batchId"], "sessionId": self.session_id, "checkWorkflowId": workflow_id,
         })
@@ -694,7 +799,15 @@ class Worker:
                         self.changed.set()
                     continue
                 if self.connected and await self.validate_release():
-                    await self.pause(5)
+                    for _ in range(5 if self.upgrade.get("switched") else 1):
+                        if not self.upgrade or self.draining:
+                            break
+                        await self.pause(1)
+                    continue
+                if self.connected and "releaseCheckConfigured" in self.last_report:
+                    # Supervisor cleared validation. Restore capacity in a full report first.
+                    self.changed.set()
+                    await wait_for_change(self.claim_wakeup, 1)
                     continue
             except httpx.HTTPError:
                 # Release validation has its own requests, including self-checks.
@@ -708,6 +821,11 @@ class Worker:
                 rejected = None
                 self.claim_blocked = False
                 self.save_status()
+            if self.awaiting_upgrade:
+                await wait_for_change(self.claim_wakeup, 1)
+                if not self.awaiting_upgrade:
+                    self.save_status()
+                continue
             if not self.ready or len(running) >= self.settings.capacity:
                 await wait_for_change(self.claim_wakeup, 1)
                 continue

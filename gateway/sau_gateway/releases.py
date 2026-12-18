@@ -339,47 +339,40 @@ def evidence(db, batch, release, body, contact):
     ).first()
 
 
-def blocked_claim(db, session):
+def blocked_claim(db, session) -> tuple[bool, UUID | None]:
+    """Fence new work under the session row lock. A block alone is never a hint."""
     installation = session.get("installation")
     if not installation or session["mode"] == "self-check":
-        return False
-    # An old in-flight long poll must not race the drain. The caller already holds
-    # the session row. New work becomes eligible after validation; old claims keep
-    # using their original start, lease and result paths.
-    if db.execute(
-        select(1).where(
-            DesktopRelease.revision == installation["revision"],
-            DesktopRelease.pause_reason.is_not(None),
-        )
-    ).first():
-        return True
-    if installation.get("batchId"):
-        ready = db.execute(
-            select(1)
-            .select_from(
-                DesktopReleaseBatch.__table__.join(
-                    DesktopRelease,
-                    DesktopReleaseBatch.release_id == DesktopRelease.release_id,
-                )
-            )
-            .where(
-                DesktopReleaseBatch.batch_id == installation["batchId"],
-                DesktopReleaseBatch.machine_id == installation["machineId"],
-                DesktopReleaseBatch.phase == "ready",
-                DesktopRelease.revision == installation["revision"],
-            )
-        ).first()
-        if not ready:
-            return True
+        return False, None
+    machine = installation["machineId"]
     current = select(1).where(
-        DesktopInstallation.machine_id == installation["machineId"],
+        DesktopInstallation.machine_id == machine,
         DesktopInstallation.worker_session == session["sessionId"],
     ).exists()
-    assigned = select(1).where(
-        DesktopReleaseBatch.machine_id == installation["machineId"],
-        DesktopReleaseBatch.phase.in_(ACTIVE),
+    denied = select(1).where(
+        DesktopRelease.revision == installation["revision"],
+        DesktopRelease.pause_reason.is_not(None),
     ).exists()
-    return db.scalar(select(~current | assigned))
+    if installation.get("batchId"):
+        denied |= ~select(1).where(
+            DesktopReleaseBatch.batch_id == installation["batchId"],
+            DesktopReleaseBatch.machine_id == machine,
+            DesktopReleaseBatch.phase == "ready",
+            DesktopRelease.release_id == DesktopReleaseBatch.release_id,
+            DesktopRelease.revision == installation["revision"],
+        ).exists()
+    # Keep the fence until expiry is committed, but never advertise a lapsed grant.
+    active = select(
+        DesktopReleaseBatch.batch_id,
+        (DesktopReleaseBatch.deadline > func.clock_timestamp()).label("live"),
+    ).where(
+        DesktopReleaseBatch.machine_id == machine,
+        DesktopReleaseBatch.phase.in_(ACTIVE),
+    ).cte()
+    bound, denied, batch, live = db.execute(select(
+        current, denied, select(active.c.batch_id).scalar_subquery(), select(active.c.live).scalar_subquery(),
+    )).one()
+    return not bound or denied or batch is not None, batch if bound and live else None
 
 
 def details(store, release_id):

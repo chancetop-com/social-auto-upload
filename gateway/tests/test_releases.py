@@ -248,7 +248,7 @@ def test_confirmed_defect_fences_restarted_workers_by_revision(gateway):
         "installation": {"machineId": node, "target": TARGET, "revision": original["revision"]},
     }
     post(gateway, "/session/report", report, node)
-    assert post(gateway, "/publish-task/claim", {"sessionId": sid, "waitSeconds": 0}, node)["task"] is None
+    assert post(gateway, "/publish-task/claim", {"sessionId": sid, "waitSeconds": 0}, node) == {"task": None}
 
 
 def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(gateway):
@@ -383,10 +383,14 @@ def test_real_worker_release_validation(gateway, tmp_path, monkeypatch, target_s
             assert await worker.validate_release()
             return worker.session_id
 
+    # The supervisor signs the switch before the new worker can start its check.
+    agent = ReleaseAgent(tmp_path, gateway.public, desktop_auth(machine))
+    agent.discover()
+    info = gateway.internal.get("/internal/releases/" + release["releaseId"]).json()
+    assert info["batches"][0]["phase"] == "switched"
     worker_session_id = asyncio.run(validate_with_worker())
     skipped = target_source in {"absent", "incomplete"}
     assert (tmp_path / "check-called").exists() is (not skipped)
-    agent = ReleaseAgent(tmp_path, gateway.public, desktop_auth(machine))
     if check_exit:
         agent.discover()
         assert not (tmp_path / "state/release-check-result.json").exists()
