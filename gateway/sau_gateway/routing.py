@@ -40,6 +40,15 @@ class SessionNotice(WireModel):
     sessionId: UUID
 
 
+class UpgradeNotice(WireModel):
+    id: UUID
+    kind: Literal["upgrade"] = "upgrade"
+    sequence: int
+    machineId: UUID | None = None
+    sessionId: UUID | None = None
+    batchId: UUID | None = None
+
+
 class ProfileNotice(WireModel):
     id: UUID
     kind: Literal["profile"]
@@ -52,7 +61,7 @@ class ProfileNotice(WireModel):
                 and record.get("operation") != "prepare")
 
 
-NOTICES = TypeAdapter(TaskNotice | SessionNotice | ProfileNotice)
+NOTICES = TypeAdapter(TaskNotice | SessionNotice | ProfileNotice | UpgradeNotice)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +71,7 @@ class Scope:
     capacity: int
     free_slots: int
     draining: bool
+    machine_id: UUID | None
 
     @classmethod
     def from_report(cls, report):
@@ -72,6 +82,7 @@ class Scope:
             frozenset((c["platform"], c["action"]) for c in report["capabilities"]
                       if worker and (c["action"] == "check" or report.get("preparedStarts", False))),
             report["capacity"], report["freeSlots"], report.get("draining", False),
+            UUID(report["installation"]["machineId"]) if worker and report.get("installation") else None,
         )
 
 
@@ -88,11 +99,13 @@ class Waiter:
     tick: asyncio.Future = field(default_factory=asyncio.Future)
     retired: asyncio.Future = field(default_factory=asyncio.Future)
     recheck: asyncio.TimerHandle | None = None
+    upgrade: UpgradeNotice | None = None
 
     def consume(self):
         # Always consume before the DB call. New work may arrive during the query.
         notified = self.signal.is_set()
         self.signal.clear()
+        self.upgrade = None
         self.check += 1
         return notified
 
@@ -144,6 +157,8 @@ class Registry:
         self.sessions = Index()
         self.seen: OrderedDict[UUID, float] = OrderedDict()
         self.work_generation = 0
+        self.upgrade_sequence = -1
+        self.upgrade_binding = None
 
     @contextmanager
     def register(self, session_id, scope, accept_preparation):
@@ -208,6 +223,20 @@ class Registry:
         if len(self.seen) >= 4096:
             self.seen.popitem(last=False)
         self.seen[notice.id] = now + 60
+        if isinstance(notice, UpgradeNotice):
+            if notice.sequence <= self.upgrade_sequence:
+                return
+            self.upgrade_sequence = notice.sequence
+            binding = (notice.machineId, notice.sessionId, notice.batchId)
+            if self.upgrade_binding == binding:
+                return
+            self.upgrade_binding = binding
+            if all(binding):
+                for waiter in self.sessions.lookup(notice.sessionId):
+                    if waiter.scope.machine_id == notice.machineId:
+                        waiter.upgrade = notice
+                        waiter.signal.set()
+            return
         if isinstance(notice, SessionNotice):
             for waiter in self.sessions.lookup(notice.sessionId):
                 waiter.signal.set()

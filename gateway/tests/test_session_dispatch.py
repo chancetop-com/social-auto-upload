@@ -204,6 +204,7 @@ async def test_other_provider_keeps_receiving_work_after_an_outage(targeted, dis
 @pytest.mark.asyncio
 async def test_restored_capacity_during_upgrade_does_not_bypass_drain(targeted, dispatch):
     worker = dispatch.worker("operator-approved")
+    worker.state.mkdir(exist_ok=True)
     report = dict(session_report(worker.session_id), installation=worker.installation)
     await worker.post("/session/report", dict(report, freeSlots=0))
     dispatch.api.internal.post("/internal/occurrences", json=video("pending")).raise_for_status()
@@ -216,5 +217,8 @@ async def test_restored_capacity_during_upgrade_does_not_bypass_drain(targeted, 
             assert progress(reporter, machine, batch, "draining")["active"]
             reporter.public.post("/session/report", auth=worker.settings.auth, json=report).raise_for_status()
             await dispatch.metrics.wait_checks(1)
-            assert not polls[0].done()
+            assert await asyncio.wait_for(polls[0], 2) is None
+            assert json.loads((worker.state / "upgrade-hint.json").read_text()) == {
+                "sessionId": worker.session_id, "batchId": batch["batchId"],
+            }
             assert lookup(reporter, "pending")["state"] == "pending"

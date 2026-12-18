@@ -6,6 +6,7 @@ import math
 import os
 import random
 import time
+from uuid import uuid4
 
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
@@ -14,7 +15,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from .deadlines import ExpiryTimers, has_urgent_work, urgent_candidates
-from .routing import Registry
+from .routing import Registry, UpgradeNotice
 
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ class Wakeups:
             raise ValueError("GATEWAY_RECHECK_SECONDS must be positive and at most 30")
         self.active = asyncio.Event()
         self.registry = Registry()
+        self.background = set()
+        self.started = False
         self.expiries = ExpiryTimers(self.registry)
         # Assume degraded until Redis confirms the subscription. With no URL
         # local delivery is intentional and there is nothing to reconnect.
@@ -120,13 +123,29 @@ class Wakeups:
             waiter.recheck = None
             if self.degraded_since is not None or self.healthy_rechecks:
                 self._schedule(waiter, self.recheck)
-        return loop.time() < deadline
+        return waiter.upgrade is not None or loop.time() < deadline
 
     async def publish(self, notice=None):
         # The caller has exited the write transaction. A failed notification has no effect on its outcome.
         if not self.targeted:
             notice = None
         self.registry.notify(notice)
+        await self._send(notice)
+
+    def _committed(self, notice):
+        # Always route upgrades by installation and session, even when task
+        # notifications are configured to broadcast.
+        if self.stopping.is_set():
+            return
+        self.registry.notify(notice)
+        self._spawn(self._send(notice))
+
+    def _spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+
+    async def _send(self, notice):
         if self.redis:
             try:
                 data = notice.model_dump_json(exclude_none=True) if notice else "ready"
@@ -134,7 +153,7 @@ class Wakeups:
             except (RedisError, asyncio.TimeoutError, OSError):
                 pass
 
-    async def listen(self):
+    async def listen(self, rollout):
         cap = 1
         while True:
             try:
@@ -144,6 +163,10 @@ class Wakeups:
                         if notice["type"] == "subscribe":
                             cap = 1
                             self._subscribed()
+                            if self.started:
+                                # Do not block the subscription while recovering
+                                # assignments missed during the outage.
+                                self._spawn(asyncio.to_thread(rollout.recover))
                         elif notice["type"] == "message":
                             self.registry.receive(notice["data"])
             except (RedisError, OSError):
@@ -173,12 +196,24 @@ class Wakeups:
 
     @asynccontextmanager
     async def lifespan(self, app, store):
+        loop = asyncio.get_running_loop()
+
+        def committed(machine_id, session_id, batch_id, sequence):
+            # The scheduler runs on request threads and deadline timers.
+            notice = UpgradeNotice(id=uuid4(), sequence=sequence, machineId=machine_id,
+                                   sessionId=session_id, batchId=batch_id)
+            loop.call_soon_threadsafe(self._committed, notice)
+
+        store.rollout.notify = committed
         drain = asyncio.create_task(self.drain())
         guard = asyncio.create_task(self.guard_deadlines(store)) if self.shared else None
-        listener = asyncio.create_task(self.listen()) if self.redis else None
+        listener = asyncio.create_task(self.listen(store.rollout)) if self.redis else None
         try:
+            await asyncio.to_thread(store.rollout.recover)
+            self.started = True
             yield
         finally:
+            store.rollout.notify = None
             drain.cancel()
             with suppress(asyncio.CancelledError):
                 await drain
@@ -194,4 +229,5 @@ class Wakeups:
                 listener.cancel()
                 with suppress(asyncio.CancelledError):
                     await listener
+                await asyncio.gather(*self.background, return_exceptions=True)
                 await self.redis.aclose()
