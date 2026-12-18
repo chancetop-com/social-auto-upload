@@ -4,6 +4,11 @@
 # desktop release runbook; requires bash and is meant for the release manager's
 # machine, not for installed desktops.
 #
+# Tunnel ownership: only --watch and --close-forward open a tunnel (and stop
+# it on exit). A plain run (or --reuse-forward) opens nothing and expects a
+# tunnel the caller already opened on --port, so it can never leave a stray
+# forward behind.
+#
 # Safe to re-run: the Gateway returns the existing release for a revision that is
 # already registered, and rejects one revision under two versions (409).
 set -euo pipefail
@@ -25,12 +30,16 @@ Options:
  --port PORT loopback port for the tunnel (default: ${port})
  --evidence DIR directory for logs and JSON (default: ${evidence_dir})
  --timeout SECONDS wait for the tunnel and /health-check (default: ${timeout})
- --close-forward stop the tunnel on exit instead of leaving it running
- --reuse-forward use a tunnel already listening on --port
+ --close-forward open the tunnel for registration and stop it on exit (incompatible with --watch/--reuse-forward)
+ --watch open the tunnel, watch the rollout until ready, paused or superseded, then stop it
+ --reuse-forward reuse an existing tunnel on --port (same as default; with --watch, watch without opening a tunnel)
  --allow-unpushed skip the check that the revision is on an origin branch
  -h, --help show this message
 
-The tunnel is always stopped when this script fails.
+This script only opens a tunnel with --watch or --close-forward (unless
+--reuse-forward is also given). Without either it expects a tunnel already
+listening on --port and leaves it alone. A tunnel this script opened is always
+stopped when the script exits.
 USAGE
 }
 
@@ -48,6 +57,7 @@ evidence=
 evidence_dir='$sau/.release-evidence'
 timeout=30
 close_forward=0
+watch=0
 reuse_forward=0
 allow_unpushed=0
 
@@ -61,6 +71,7 @@ while (($#)); do
   --evidence) evidence=$2; shift "$arg_count" ;;
   --timeout) timeout=$2; shift "$arg_count" ;;
   --close-forward) close_forward=1; shift ;;
+  --watch) watch=1; shift ;;
   --reuse-forward) reuse_forward=1; shift ;;
   --allow-unpushed) allow_unpushed=1; shift ;;
   -h|--help) usage; exit "$ok" ;;
@@ -73,8 +84,19 @@ if [[ -z $sau ]]; then
   sau=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 fi
 [[ -d $sau ]] || die "Not a directory: $sau"
-[[ $port =~ ^[0-9]+$ ]] || die "--port must be a number"
+[[ $port =~ ^[1-9][0-9]*$ ]] && (( port <= 65535 )) || die "--port must be a number between 1 and 65535"
 [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout must be a number"
+if (( watch && close_forward )); then
+  die "--watch and --close-forward cannot be combined; --watch closes the tunnel when the watch ends"
+fi
+if (( close_forward && reuse_forward )); then
+  die "--close-forward and --reuse-forward cannot be combined"
+fi
+
+open_tunnel=0
+if (( (watch || close_forward) && ! reuse_forward )); then
+  open_tunnel=1
+fi
 
 #1. Resolve the revision with local git only, so a wrong SHA or a missing file
 # is reported before any tunnel or cluster access is needed.
@@ -105,8 +127,12 @@ Push it to chancetop-com/social-auto-upload first, or pass --allow-unpushed."
   fi
 fi
 
-#3. The remaining steps need the cluster and the release CLI.
-for tool in git python3 jq curl kubectl; do
+#3. The remaining steps need the release CLI (and kubectl when opening a tunnel).
+tools=(git python3 jq curl)
+if (( open_tunnel )); then
+  tools+=(kubectl)
+fi
+for tool in "${tools[@]}"; do
   command -v "$tool" &>/dev/null || die "Required tool not found on PATH: $tool"
 done
 
@@ -126,48 +152,96 @@ response=$evidence/worker-release.json
 
 #5. Forward the internal listener. The /internal routes exist on the private
 # port only, never on the public ingress.
+port_in_use() {
+  python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+finally:
+    s.close()' "$1"
+}
+
 forward_pid=
 stop_forward() {
   if [[ -n $forward_pid ]]; then
     kill "$forward_pid" &>/dev/null || true
     wait "$forward_pid" &>/dev/null || true
     forward_pid=
+    # Remove any legacy pid file left by an older version of this script once
+    # we stop a tunnel we opened.
+    if [[ -n $evidence ]]; then
+      rm -f "$evidence/gateway-forward.pid"
+    fi
   fi
 }
 on_exit() {
-  local status=$?
-  # Keep the tunnel up on success so the status watch can reuse it.
-  if (( status )) || (( close_forward )); then
-    stop_forward
-  fi
+  # forward_pid is only set when this script opened a tunnel, so plain and
+  # --reuse-forward runs are no-ops and leave any caller-owned tunnel intact.
+  stop_forward
 }
 
 trap on_exit EXIT
 
 export SAU_RELEASE_GATEWAY_URL="http://127.0.0.1:$port"
-if (( reuse_forward )); then
-  printf 'Reusing the tunnel already listening on port %s\n' "$port" >&2
-else
+if (( open_tunnel )); then
+  if port_in_use "$port"; then
+    if (( watch )); then
+      die "Port 127.0.0.1:$port is already in use, so this script will not open a new tunnel there.
+Pass --port PORT to use a different port, or add --reuse-forward to watch through the existing listener."
+    else
+      die "Port 127.0.0.1:$port is already in use, so this script will not open a new tunnel there.
+Pass --port PORT to use a different port, or omit --close-forward to register through the existing listener without closing it."
+    fi
+  fi
   kubectl --context "$context" --namespace "$namespace" \
     port-forward "--address" "127.0.0.1" "service/$service" "$port:8081" \
     &>"$forward_log" &
   forward_pid=$!
+elif (( reuse_forward )); then
+  printf 'Reusing the tunnel already listening on port %s\n' "$port" >&2
+else
+  printf 'Not opening a tunnel (no --watch/--close-forward); expecting one already listening on port %s\n' "$port" >&2
 fi
 
 # The tunnel process starts before its connection exists, so poll it. A ready
 # /health-check also proves the database and the signing key are usable.
-deadline=$((SECONDS + timeout))
+deadline=$((SECONDS + 10#$timeout))
 until curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" &>/dev/null; do
-  if (( SECONDS >= deadline )); then
-    printf 'Gateway internal port did not answer within %ss\n' "$timeout" >&2
+  if (( open_tunnel )) && ! kill -0 "$forward_pid" &>/dev/null; then
+    printf 'kubectl port-forward exited before port %s became ready\n' "$port" >&2
     if [[ -s $forward_log ]]; then
       sed -n '1,20p' "$forward_log" >&2
     fi
-    die "Check that deploy/$service is Ready in $namespace on $context.
-If an earlier run left a tunnel open, add --reuse-forward."
+    die "Check that deploy/$service is Ready in $namespace on $context and that kubectl can access it."
+  fi
+  if (( SECONDS >= deadline )); then
+    printf 'Gateway internal port did not answer within %ss\n' "$timeout" >&2
+    if (( open_tunnel )); then
+      if [[ -s $forward_log ]]; then
+        sed -n '1,20p' "$forward_log" >&2
+      fi
+      die "Check that deploy/$service is Ready in $namespace on $context and that kubectl can forward port $port."
+    elif (( watch )); then
+      die "No tunnel answered on port $port. Open one yourself with:
+  kubectl --context $context --namespace $namespace port-forward --address 127.0.0.1 service/$service $port:8081
+or omit --reuse-forward to let --watch open and close it.
+Also check that deploy/$service is Ready in $namespace on $context."
+    else
+      die "No tunnel answered on port $port. Open one yourself with:
+  kubectl --context $context --namespace $namespace port-forward --address 127.0.0.1 service/$service $port:8081
+or rerun with --watch (or --close-forward) to let this script open and close it.
+Also check that deploy/$service is Ready in $namespace on $context."
+    fi
   fi
   sleep "$poll"
 done
+if (( open_tunnel )) && ! kill -0 "$forward_pid" &>/dev/null; then
+  if [[ -s $forward_log ]]; then
+    sed -n '1,20p' "$forward_log" >&2
+  fi
+  die "kubectl port-forward exited unexpectedly; refusing to use an unowned listener on port $port."
+fi
 curl -fsS "$SAU_RELEASE_GATEWAY_URL/health-check" | jq -e '.status == "ready"' &>/dev/null ||
   die "Gateway answered /health-check without status=ready"
 
@@ -196,24 +270,38 @@ RELEASE_VERSION=$version
 export SAU_RELEASE_GATEWAY_URL=$SAU_RELEASE_GATEWAY_URL
 EOF
 
-if [[ -n $forward_pid ]] && (( ! close_forward )); then
-  printf '%s\n' "$forward_pid" >"$evidence/gateway-forward.pid"
-fi
-
 printf '\nRegistered %s version %s\n' "${sha:0:10}" "$version"
 printf 'RELEASE_ID=%s\n' "$release_id"
 printf 'Evidence: %s\n' "$evidence"
 printf ' source %q\n' "$evidence/release.env"
-if (( close_forward )); then
+if (( watch )); then
+  if (( open_tunnel )); then
+    printf 'Watching the rollout below; the tunnel closes when the watch ends.\n'
+  else
+    printf 'Tunnel reused on %s:%s; the caller owns it and it stays open.\n' "127.0.0.1" "$port"
+  fi
+elif (( close_forward )); then
+  stop_forward
   printf 'Tunnel closed.\n'
-elif [[ -n $forward_pid ]]; then
-  printf 'Tunnel still open on %s:%s (pid %s).\n' "127.0.0.1" "$port" "$forward_pid"
-  printf 'Watch the rollout, then stop it:\n'
-  printf ' (cd %q && python3 desktop/release.py status%s --release-id "$RELEASE_ID" --watch)\n' "$sau" "${env_args:+ $env_args}"
-  printf ' kill %s\n' "$forward_pid"
 else
-  printf 'Tunnel reused on %s:%s; the caller owns it.\n' "127.0.0.1" "$port"
+  # Plain run or --reuse-forward: this script opened nothing, so the tunnel
+  # already listening on --port belongs to the caller and stays open.
+  printf 'Using the tunnel already listening on %s:%s; the caller owns it and it stays open.\n' "127.0.0.1" "$port"
 fi
 printf '\nNo target is approved yet: batches start empty, and each machine validates\n'
 printf 'its own target the first time it contacts the Gateway, so onlineReady\n'
 printf 'stays false until that happens.\n'
+
+#8. Optionally watch in-process while the tunnel is still up. SAU_RELEASE_GATEWAY_URL
+# is already exported above. status --watch exits once the release is ready,
+# paused or superseded; under set -e any failure (including Ctrl+C in the child)
+# exits this script with that status, and the EXIT trap stops the tunnel.
+if (( watch )); then
+  if (( open_tunnel )); then
+    printf '\nWatching release %s (Ctrl+C stops the watch and closes the tunnel):\n' "$release_id"
+  else
+    printf '\nWatching release %s (Ctrl+C stops the watch; the caller'\''s tunnel stays open):\n' "$release_id"
+  fi
+  # shellcheck disable=SC2086 # The value is the fixed literal above, split on purpose.
+  (cd "$sau" && python3 desktop/release.py status $env_args --release-id "$release_id" --watch)
+fi

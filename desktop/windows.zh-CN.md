@@ -101,7 +101,7 @@ $env:SAU_RELEASE_CHECK_PROFILE = '复制的窗口ID'
 
 引导程序从配置的 Gateway 查询已批准的 Windows x64 版本，直接从 GitHub 拉取对应 commit 并在本地 `uv` 虚拟环境中安装。全新环境可以由首台参加验证。`state\machine-id` 与 `state\session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，重启和更新沿用；每台桌面独立首装。离线机器重新登录后查询当前批次。收到更新时先停止领取，等现有 CLI 退出并尝试原任务回执；任务计划程序从运行时目录外执行切换，随后开新会话，上报实际版本和能力。
 
-发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例），直接向网关登记 Git 提交：
+发布负责人使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `$env:SAU_RELEASE_GATEWAY_URL = 'http://127.0.0.1:18081'`（本地转发端口示例），直接向网关登记 Git 提交。`release.py` 本身不会开隧道，上面的转发必须由发布人自己打开并维护：
 
 ```powershell
 py -3 .\desktop\release.py worker --ref main --watch
@@ -109,6 +109,14 @@ $ReleaseId = '第一条输出中的 releaseId'
 py -3 .\desktop\release.py status --release-id $ReleaseId --watch
 ```
 
-可关闭原发布终端并用第二条续查。输出包括 `revision`、每台机器实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超时后由下一台排空接替，迟到回执记在原批次。确认包本身损坏时，`pauseReason` 说明原因，修复后发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
+若在 Git Bash 中且 `kubectl`、`curl`、`jq`、`python3` 齐备，可用仓库脚本一步完成（自动开回环隧道、登记并盯进度，结束或 Ctrl+C 后自动关隧道）：
+
+```sh
+bash desktop/register-desktop-release.sh --ref main --watch
+```
+
+该脚本默认不自动开隧道：不带 `--watch`/`--close-forward` 时要求 `18081` 已有发布人自己打开的转发；带 `--watch` 时才自动开关并看完整发布过程，带 `--close-forward` 时只登记后自动关。脚本会把 `RELEASE_ID` 保存到 `.release-evidence/release.env`。
+
+可关闭原发布终端，事后重新转发并用上面的 `release.py status` 命令续查（若用 Git Bash 脚本，先 `source .release-evidence/release.env` 再以 `--ref "$SAU_SHA" --watch` 复查原提交，避免 `main` 推进后重跑 `--ref main` 误发新版本）。输出包括 `revision`、每台机器实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超时后由下一台排空接替，迟到回执记在原批次。确认包本身损坏时，`pauseReason` 说明原因，修复后发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
 
 下载断网时节点重试。切换中断电后用原用户重新登录；任务计划程序运行固定的 PowerShell 启动脚本，读 `.versions` 的提交记录恢复完整镜像。已激活程序不能启动时回到上一套并报告失败。保留安装根目录，查看 `status`、`state\worker.log` 和发布进度。目标批次获 Gateway 确认后，`upgrade` 为空，旧程序和 `.versions` 均会清除。若自检提示登录失效，先人工恢复选定账号。对原发布按原工作流核对，避免重复发送。

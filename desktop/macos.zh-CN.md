@@ -117,13 +117,23 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 
 首次安装直接从 GitHub 拉取所连 Gateway 已批准的 commit 并在本地 `uv` 虚拟环境中安装。全新环境首台可取得验证批次。根目录的 `state/machine-id` 与 `state/session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，关机返场、重启和升级沿用同一标识。不要把这两个文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验提交、切换安装目录。新 worker 会话上报实际安装的提交。Gateway 确认该批次后继续下一台。
 
-发布负责人在有内网 Gateway 访问权的终端运行以下命令。使用有权限的 Kubernetes 账号将网关内部端口 8081 转发到本机，再设置 `SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081`（本地转发端口示例），直接向网关登记 Git 提交：
+发布负责人推荐用仓库脚本一条命令登记：它自动把网关内部端口 8081 转发到本机回环、等待 `/health-check` 就绪、登记提交并输出 `releaseId`，`--watch` 会盯着发布进度直到完成、暂停或被取代，然后自动关闭隧道（Ctrl+C 中断同样关闭）：
 
 ```zsh
+bash desktop/register-desktop-release.sh --ref main --watch
+```
+
+脚本把 `RELEASE_ID` 和隧道地址写入 `.release-evidence/release.env`，之后在任意终端 `source .release-evidence/release.env` 即可复用。只登记不盯进度时，把 `--watch` 换成 `--close-forward`（自动开隧道、登记、自动关）。**不带任何开关时脚本不会自己开隧道**：它要求 `18081` 端口已有你自己开的转发（如 `kubectl --context FBRDevAKSCluster --namespace dev port-forward --address 127.0.0.1 service/publish-task-gateway-web-api 18081:8081`），只登记、不碰你的隧道。
+
+手动等价做法（隧道由自己转发并维护）：
+
+```zsh
+export SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081
 python3 desktop/release.py worker --ref main --watch
+RELEASE_ID='第一条输出中的 releaseId'
 python3 desktop/release.py status --release-id "$RELEASE_ID" --watch
 ```
 
-把第一条输出的 `releaseId` 保存为 `RELEASE_ID`。关闭终端后第二条仍能查到目标 `revision`、各节点实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`。失联超过期限后，即使只剩一台忙机，也先排空再接替。迟到回执进入原批次。包内 CLI 不能运行时，查看 `pauseReason`，修复并发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
+无论哪条路径，最后都能查到目标 `revision`、各节点实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`（脚本 `--watch` 结束后隧道已关，事后复查需重新转发并用 `release.py status` 查询，或先 `source .release-evidence/release.env` 再以 `--ref "$SAU_SHA" --watch` 重查原提交；不要在 `main` 推进后重跑 `--ref main`，否则会登记新版本）。失联超过期限后，即使只剩一台忙机，也先排空再接替。迟到回执进入原批次。包内 CLI 不能运行时，查看 `pauseReason`，修复并发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
 
 下载断网时保留现有程序并重试。切换遇断电，恢复后用原用户登录，稳定登录脚本会根据 `.versions` 中的提交记录启动完整镜像；已切换镜像不能启动时，恢复上一套并报告失败。等 `status` 的 `revision` 与目标一致、`upgrade` 为空并核对 Gateway 批次状态；确认后会删除 `.versions` 和旧程序。切换中请保留这些文件。若窗口登录失效，先在选定窗口恢复账号，若无回执请按既有工作流核对原发布结果。
