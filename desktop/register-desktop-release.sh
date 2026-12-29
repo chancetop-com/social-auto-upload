@@ -329,24 +329,27 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 PYTHON
 )
 if [[ -n $env_args ]]; then
-  register_worker --env dev >"$response"
+  registration=$(register_worker --env dev)
 else
-  register_worker >"$response"
+  registration=$(register_worker)
 fi
 
+# Keep this call's reply private until validated. Another run may share the
+# archive, and a failed registration must leave the last good reply intact.
 jq -e --arg sha "$sha" 'select(.revision == $sha) |
-  {releaseId, revision, version, presenceStatus, onlineReady, superseded, paused: (.pauseReason != null)}' "$response" ||
-  die "Gateway returned a release whose revision is not $sha; see $response"
+  {releaseId, revision, version, presenceStatus, onlineReady, superseded, paused: (.pauseReason != null)}' <<<"$registration" ||
+  die "Gateway returned a release whose revision is not $sha"
 
-release_id=$(jq -er '.releaseId' "$response")
-version=$(jq -er '.version' "$response")
+release_id=$(jq -er '.releaseId' <<<"$registration")
+version=$(jq -er '.version' <<<"$registration")
 
 #7. Persist the handle so later steps and reopened shells can find it.
 # Keep the target and complete pin for every registration, even when a later
 # release replaces the convenient latest-response and shell files.
 jq -c --arg context "$context" --arg namespace "$namespace" \
   '{context: $context, namespace: $namespace, releaseId, revision, version}' \
-  "$response" >>"$evidence/registrations.jsonl"
+  <<<"$registration" >>"$evidence/registrations.jsonl"
+printf '%s\n' "$registration" >"$response"
 {
   printf 'RELEASE_ID=%q\n' "$release_id"
   printf 'SAU_SHA=%q\n' "$sha"
@@ -374,9 +377,9 @@ else
   # already listening on --port belongs to the caller and stays open.
   printf 'Using the tunnel already listening on %s:%s; the caller owns it and it stays open.\n' "127.0.0.1" "$port"
 fi
-if jq -e '.superseded' "$response" >/dev/null; then
+if jq -e '.superseded' <<<"$registration" >/dev/null; then
   printf 'This release was superseded. Looking it up does not restore its revision.\n'
-elif jq -e '.pauseReason' "$response" >/dev/null; then
+elif jq -e '.pauseReason' <<<"$registration" >/dev/null; then
   printf 'This release is paused. Check the original batch before scheduling a recovery.\n'
 fi
 

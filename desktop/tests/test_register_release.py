@@ -65,7 +65,7 @@ def _make_bin(tmp_path: Path, *, kubectl_body: str | None = None) -> Path:
     return bin_dir
 
 
-def _start_gateway(sha: str, *, ready: bool = True, version: str = "0.1.0"):
+def _start_gateway(sha: str, *, ready: bool = True, version: str = "0.1.0", conflict: bool = False):
     requests_log: list[tuple[str, str]] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -104,6 +104,9 @@ def _start_gateway(sha: str, *, ready: bool = True, version: str = "0.1.0"):
             requests_log.append(("POST", self.path))
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if conflict:
+                self._send(409, {"error": "registration conflict"})
+                return
             self._send(
                 201,
                 {
@@ -244,6 +247,23 @@ def test_registration_retains_both_environment_receipts_even_for_the_same_revisi
                          "revision": sha, "version": "0.1.0"})
     records = [json.loads(line) for line in (evidence / "registrations.jsonl").read_text().splitlines()]
     assert records == expected
+
+
+def test_rejected_registration_keeps_the_last_successful_receipt(tmp_path):
+    evidence = tmp_path / "archive"
+    bin_dir = _make_bin(tmp_path)
+    for namespace in ("dev", "uat"):
+        gateway, _ = _start_gateway(_head_sha(), conflict=namespace == "uat")
+        try:
+            result = _run(bin_dir, evidence, "--reuse-forward", "--port", str(gateway.server_port),
+                          target=("--context", "fixture-" + namespace, "--namespace", namespace))
+            assert (result.returncode == 0) == (namespace == "dev")
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+    only = json.loads((evidence / "registrations.jsonl").read_text())
+    assert only["namespace"] == "dev"
+    assert json.loads((evidence / "worker-release.json").read_text())["releaseId"] == only["releaseId"]
 
 
 @pytest.mark.parametrize("flag", ["--sau", "--ref", "--context", "--namespace", "--port", "--evidence", "--timeout"])
