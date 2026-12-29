@@ -137,12 +137,7 @@ if [[ -n "${SOURCE_SHA:-}" && ( "$SOURCE_COMMIT" != "$SOURCE_SHA" || "$WORKTREE_
 fi
 
 if [ -z "$GIT_TAG" ]; then
-  if [ "$LOCAL_MODE" -eq 1 ]; then
-    GIT_TAG="$SOURCE_COMMIT"
-  else
-    GIT_TAG="$(git -C "$REPO_ROOT" rev-parse --short=7 "$SOURCE_COMMIT")"
-  fi
-  if [ "$WORKTREE_STATE" = dirty ]; then GIT_TAG="$GIT_TAG-dirty"; fi
+  GIT_TAG="$(build_cache_source_tag "$REPO_ROOT" "$SOURCE_COMMIT" "$WORKTREE_STATE" "$LOCAL_MODE")"
 fi
 build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
 

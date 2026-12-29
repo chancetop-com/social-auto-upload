@@ -31,12 +31,10 @@ if [[ -z "$context" || -z "$namespace" || -z "$image" ]]; then
   exit 2
 fi
 
-case "$namespace" in
-  dev) prefix=app ;;
-  uat) prefix=uat/app ;;
-  *) echo "deploy-gateway: expected dev or uat" >&2; exit 2 ;;
-esac
-if [[ ! "$image" =~ ^fbrdevacr[.]azurecr[.]io/$prefix/$service:[0-9a-f]{7,40}@sha256:[0-9a-f]{64}$ ]]; then
+# shellcheck source=lib/build-cache.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/build-cache.sh"
+repository="$(build_cache_gateway_repository "$namespace")"
+if [[ ! "$image" =~ ^"$BUILD_CACHE_ACR_HOST_DEFAULT/$repository:"[0-9a-f]{7,40}@sha256:[0-9a-f]{64}$ ]]; then
   echo "deploy-gateway: expected the $namespace gateway image with Git tag and digest" >&2
   exit 2
 fi

@@ -440,22 +440,28 @@ build_cache_check_worktree() {
   printf 'dirty\n'
 }
 
-# Print the short source tag, with -dirty
-# appended when the worktree is dirty.
+# A local image may have been built outside this checkout. Keep its full
+# recorded commit. For a checkout, let Git disambiguate the short tag.
+build_cache_source_tag() {
+  local repo_root="$1" commit="$2" state="$3" local_image="${4:-0}" tag
+  tag="$commit"
+  if [ "$local_image" = 0 ]; then
+    tag="$(git -C "$repo_root" rev-parse --short=7 "$commit")" || return 2
+  fi
+  if [ "$state" = dirty ]; then tag="$tag-dirty"; fi
+  printf '%s\n' "$tag"
+}
+
 build_cache_default_tag() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local allow_dirty="${2:-0}"
-  local commit state tag
-  commit="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null)" || {
+  local commit state
+  commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null)" || {
     echo "build-cache: not inside a git work tree: $repo_root" >&2
     return 2
   }
   state="$(build_cache_check_worktree "$repo_root" "$allow_dirty")" || return $?
-  tag="$commit"
-  if [ "$state" = dirty ]; then
-    tag="$tag-dirty"
-  fi
-  printf '%s\n' "$tag"
+  build_cache_source_tag "$repo_root" "$commit" "$state"
 }
 
 build_cache_usage() {

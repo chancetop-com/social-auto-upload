@@ -88,13 +88,10 @@ done
 [[ -n $context && -n $namespace ]] || die "Specify both --context and --namespace explicitly"
 [[ $namespace =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
   die "Invalid --namespace (expected Kubernetes DNS label): $namespace"
-if [[ -z $port ]]; then
-  if [[ $namespace == dev ]]; then
-    port=18081
-  else
-    port=18082
-  fi
-fi
+case "$namespace" in
+  dev) port=${port:-18081}; evidence_dir=.release-evidence ;;
+  *) port=${port:-18082}; evidence_dir=.release-evidence/$namespace ;;
+esac
 
 # The checkout is the parent of desktop/, matching ROOT in desktop/release.py.
 if [[ -z $sau ]]; then
@@ -159,13 +156,7 @@ service=publish-task-gateway-web-api
 #4. Keep every artifact for the handoff. The default directory sits inside the
 # checkout but is ignored by git, so evidence survives reboots and stays out of
 # `git status`.
-if [[ -z $evidence ]]; then
-  if [[ $namespace == dev ]]; then
-    evidence=$sau/.release-evidence
-  else
-    evidence=$sau/.release-evidence/$namespace
-  fi
-fi
+evidence=${evidence:-$sau/$evidence_dir}
 mkdir -p "$evidence"
 evidence=$(cd "$evidence" && pwd -P)
 forward_log=$evidence/gateway-forward.log
