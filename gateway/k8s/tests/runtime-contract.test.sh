@@ -34,14 +34,11 @@ assert_contains "application layer records the source revision" "$DOCKERFILE" \
 echo "help text"
 HELP_TMP="$(mktemp)"
 "$DEPLOY" --help > "$HELP_TMP" 2>&1
-assert_contains "deploy help documents --deployment" "$HELP_TMP" "--deployment"
-assert_contains "deploy help documents --container" "$HELP_TMP" "--container"
+assert_contains "deploy help documents --context" "$HELP_TMP" "--context"
+assert_contains "deploy help documents --namespace" "$HELP_TMP" "--namespace"
 assert_contains "deploy help documents --dry-run" "$HELP_TMP" "--dry-run"
-assert_contains "deploy help documents --allow-missing-provision" "$HELP_TMP" \
-  "--allow-missing-provision"
 "$K8S_DIR/publish-and-deploy.sh" --help > "$HELP_TMP" 2>&1
-assert_contains "wrapper help documents --container" "$HELP_TMP" "--container"
-assert_contains "wrapper help documents --timeout" "$HELP_TMP" "--timeout"
+assert_contains "wrapper help identifies Jenkins" "$HELP_TMP" "Jenkins"
 rm -f "$HELP_TMP"
 
 report_and_exit "runtime-contract"

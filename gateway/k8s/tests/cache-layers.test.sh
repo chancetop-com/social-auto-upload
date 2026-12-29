@@ -41,6 +41,7 @@ awk 'NR == 1 { print "# escape=\\" }
 cp "$WORK/Dockerfile.syntax" "$FIXTURE/gateway/k8s/Dockerfile"
 git -C "$FIXTURE" commit -qam "fixture: exercise Dockerfile syntax"
 FIXTURE_HEAD="$(git -C "$FIXTURE" rev-parse HEAD)"
+FIXTURE_TAG="$(git -C "$FIXTURE" rev-parse --short=7 HEAD)"
 
 # --- deps-hash determinism and invalidation ---
 deps_hash_1="$("$HELPER" deps-hash --repo "$FIXTURE" 2>&1)"
@@ -53,6 +54,16 @@ if [[ "$deps_hash_1" =~ ^[0-9a-f]{16}$ ]]; then
 else
   no "deps-hash is a 16-char lowercase hex digest (got [$deps_hash_1])"
 fi
+
+# An image built with a previous migration environment is not reusable.
+printf 'alembic==1.13.0\n' > "$FIXTURE/gateway/requirements.lock"
+mutated="$("$HELPER" deps-hash --repo "$FIXTURE")"
+if [[ "$mutated" =~ ^[0-9a-f]{16}$ && "$mutated" != "$deps_hash_1" ]]; then
+  ok "changing the migration dependency lock invalidates the image cache"
+else
+  no "changing the migration dependency lock invalidates the image cache"
+fi
+git -C "$FIXTURE" checkout -- gateway/requirements.lock
 
 cp "$FIXTURE/gateway/pyproject.toml" "$WORK/pyproject.orig"
 printf '\n# mutating dependency input\n' >> "$FIXTURE/gateway/pyproject.toml"
@@ -113,14 +124,14 @@ assert_eq "validate-inputs exits 0 when all required files exist" "$?" "0"
 "$HELPER" validate-inputs --repo "$REPO_ROOT" >/dev/null 2>&1
 assert_eq "validate-inputs exits 0 on the real repository root" "$?" "0"
 
-rm -f "$FIXTURE/gateway/sau_gateway/provision.py"
+rm -f "$FIXTURE/gateway/sau_gateway/database.py"
 "$HELPER" validate-inputs --repo "$FIXTURE" >/dev/null 2>&1
 assert_eq "validate-inputs exits 1 when a required file is missing" "$?" "1"
-git -C "$FIXTURE" checkout -- gateway/sau_gateway/provision.py
+git -C "$FIXTURE" checkout -- gateway/sau_gateway/database.py
 
 # --- worktree guard and default tag ---
 assert_eq "check-worktree reports clean" "$("$HELPER" check-worktree --repo "$FIXTURE")" "clean"
-assert_eq "default-tag is the full HEAD commit" "$("$HELPER" default-tag --repo "$FIXTURE")" "$FIXTURE_HEAD"
+assert_eq "default-tag is the requested short HEAD commit" "$("$HELPER" default-tag --repo "$FIXTURE")" "$FIXTURE_TAG"
 
 printf '\n# dirty\n' >> "$FIXTURE/gateway/sau_gateway/app.py"
 "$HELPER" check-worktree --repo "$FIXTURE" >/dev/null 2>&1
@@ -130,7 +141,7 @@ assert_eq "check-worktree accepts a dirty tree with --allow-dirty" \
 "$HELPER" default-tag --repo "$FIXTURE" >/dev/null 2>&1
 assert_eq "default-tag exits 2 on a dirty tree without --allow-dirty" "$?" "2"
 assert_eq "default-tag appends -dirty when allowed" \
-  "$("$HELPER" default-tag --repo "$FIXTURE" --allow-dirty)" "$FIXTURE_HEAD-dirty"
+  "$("$HELPER" default-tag --repo "$FIXTURE" --allow-dirty)" "$FIXTURE_TAG-dirty"
 git -C "$FIXTURE" checkout -- gateway/sau_gateway/app.py
 
 # --- publish tag validation (sourced helper) ---

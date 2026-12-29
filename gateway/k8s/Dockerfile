@@ -5,15 +5,16 @@ ARG DEPS_IMAGE=deps
 FROM ${PYTHON_IMAGE} AS deps
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
-COPY pyproject.toml ./
+COPY pyproject.toml requirements.lock ./
 RUN python -m venv /opt/gateway \
  && python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/requirements.txt \
- && /opt/gateway/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+ && /opt/gateway/bin/pip install --no-cache-dir -c requirements.lock -r /tmp/requirements.txt
 
 FROM ${DEPS_IMAGE} AS package
 WORKDIR /build
 COPY sau_gateway ./sau_gateway
 RUN /opt/gateway/bin/pip install --no-cache-dir --no-deps . \
+ && /opt/gateway/bin/pip check \
  && find /opt/gateway -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 FROM ${PYTHON_IMAGE} AS runtime

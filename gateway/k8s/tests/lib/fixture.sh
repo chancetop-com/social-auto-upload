@@ -10,10 +10,11 @@ GATEWAY_FIXTURE_FILES=(
   .gitignore
   gateway/.dockerignore
   gateway/pyproject.toml
+  gateway/requirements.lock
   gateway/sau_gateway/__init__.py
   gateway/sau_gateway/__main__.py
   gateway/sau_gateway/app.py
-  gateway/sau_gateway/provision.py
+  gateway/sau_gateway/database.py
   gateway/sau_gateway/alembic/__init__.py
   gateway/sau_gateway/alembic/env.py
   gateway/sau_gateway/alembic/script.py.mako
@@ -23,6 +24,7 @@ GATEWAY_FIXTURE_FILES=(
   gateway/k8s/build-local.sh
   gateway/k8s/build-gateway.sh
   gateway/k8s/deploy-gateway.sh
+  gateway/k8s/verify-database.py
   gateway/k8s/publish-and-deploy.sh
   gateway/k8s/lib/build-cache.sh
   gateway/k8s/lib/acr-run.sh

@@ -348,78 +348,21 @@ case "$tool" in
         printf 'publish-task-gateway-web-api\n'
       fi
     }
-    kubectl_init_containers() {
-      if [ -f "$STUB_STATE/kubectl/init-containers" ]; then
-        cat "$STUB_STATE/kubectl/init-containers"
-      else
-        printf 'provision\n'
-      fi
-    }
     case "${1:-}" in
       get)
-        shift || true
         if [ "${STUB_KUBECTL_MISSING:-0}" = 1 ]; then
           echo "Error from server (NotFound): deployments.apps not found" >&2
           exit 1
         fi
         case "$*" in
-          *jsonpath*)
-            case "$*" in
-              *initContainers*) kubectl_init_containers ;;
-              *) kubectl_containers ;;
-            esac
-            ;;
-          *"-o name"*) echo "deployment/publish-task-gateway-web-api" ;;
-          *) echo "NAME READY UP-TO-DATE AVAILABLE AGE" ;;
+          *initContainers*) printf 'wait-for-postgres\nwait-for-redis\n' ;;
+          *jsonpath*) kubectl_containers ;;
+          *) echo "deployment/publish-task-gateway-web-api" ;;
         esac
         ;;
-      patch)
-        patch_json=""
-        shift || true
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --type) shift 2 ;;
-            --type=*) shift ;;
-            --patch) patch_json="$2"; shift 2 ;;
-            --patch=*) patch_json="${1#--patch=}"; shift ;;
-            -*)
-              echo "stub kubectl: unknown patch flag: $1" >&2
-              exit 2
-              ;;
-            *) shift ;;
-          esac
-        done
-        [ -n "$patch_json" ] || { echo "stub kubectl: patch needs --patch" >&2; exit 2; }
-        STUB_PATCH_JSON="$patch_json" \
-        STUB_CONTAINERS="$(kubectl_containers)" \
-        STUB_INIT_CONTAINERS="$(kubectl_init_containers)" \
-        python3 - <<'PY' || exit 2
-import json
-import os
-import sys
-
-try:
-    patch = json.loads(os.environ['STUB_PATCH_JSON'])
-except json.JSONDecodeError as exc:
-    sys.exit(f'stub kubectl: invalid patch JSON: {exc}')
-spec = patch.get('spec', {}).get('template', {}).get('spec', {})
-known = set(os.environ['STUB_CONTAINERS'].split())
-known_init = set(os.environ['STUB_INIT_CONTAINERS'].split())
-if not spec.get('containers') and not spec.get('initContainers'):
-    sys.exit('stub kubectl: patch updates no container')
-for container in spec.get('containers', []):
-    if container.get('name') not in known:
-        sys.exit(f"stub kubectl: patch would add container {container.get('name')!r}")
-    if not container.get('image'):
-        sys.exit(f"stub kubectl: container {container.get('name')!r} has no image")
-for container in spec.get('initContainers', []):
-    if container.get('name') not in known_init:
-        sys.exit(f"stub kubectl: patch would add initContainer {container.get('name')!r}")
-    if not container.get('image'):
-        sys.exit(f"stub kubectl: initContainer {container.get('name')!r} has no image")
-PY
-        ;;
-      rollout)
+      set)
+        [[ "$2" = image && $# -eq 4 && "$4" = publish-task-gateway-web-api=* ]] || exit 2
+        exit "${STUB_SET_IMAGE_STATUS:-0}"
         ;;
       *)
         echo "stub kubectl: unsupported command: ${1:-}" >&2
