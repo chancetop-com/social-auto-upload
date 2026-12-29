@@ -23,6 +23,11 @@ class GatewayServer(uvicorn.Server):
 
         super().__init__(uvicorn.Config(dispatch, timeout_graceful_shutdown=20))
 
+    def handle_exit(self, sig, frame):
+        # Stop granting work immediately. Uvicorn closes listeners on its next tick.
+        self.stopping.set()
+        super().handle_exit(sig, frame)
+
     async def shutdown(self, sockets=None):
         # Uvicorn waits for open HTTP requests before ASGI lifespan shutdown.
         self.stopping.set()

@@ -149,7 +149,7 @@ class MobileNetwork(httpx.AsyncHTTPTransport):
 async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(postiz, gateway_env, tmp_path, monkeypatch, refuse):
     if url := os.environ.get('GATEWAY_TEST_REDIS_URL'):
         monkeypatch.setenv('GATEWAY_REDIS_URL', url)
-        monkeypatch.setenv('GATEWAY_REDIS_CHANNEL', 'test:lease-takeover:' + uuid4().hex)
+        monkeypatch.setenv('GATEWAY_REDIS_CHANNEL', 'postiz:test:lease-takeover:' + uuid4().hex)
     monkeypatch.setenv('GATEWAY_PROFILE_RENEW_SECONDS', '1')
     monkeypatch.setenv('GATEWAY_PROFILE_LEASE_SECONDS', '8')
     script = paired_cli(tmp_path)
