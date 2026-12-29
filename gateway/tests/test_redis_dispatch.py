@@ -91,7 +91,7 @@ async def test_listener_backoff_resets_only_on_ack(monkeypatch, gateway_env, fra
     monkeypatch.setattr(time, "monotonic", lambda: start + now)
     monkeypatch.setattr(random, "uniform", lambda lo, hi: lo + (hi - lo) * fraction)
     monkeypatch.setenv("GATEWAY_REDIS_URL", "redis://127.0.0.1:1")
-    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "test:retry")
+    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:test:retry")
 
     class Subscription:
         async def subscribe(self, channel):

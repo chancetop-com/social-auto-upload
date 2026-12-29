@@ -178,7 +178,7 @@ class Presence:
         self.online_seconds = online_seconds
         # All keys touched by an atomic operation share a Redis cluster hash tag.
         channel = os.environ.get("GATEWAY_PRESENCE_NAMESPACE") or os.environ.get("GATEWAY_REDIS_CHANNEL", "")
-        self.prefix = "gateway:{" + sha256(channel.encode()).hexdigest() + "}:presence:"
+        self.prefix = "postiz:gateway:{" + sha256(channel.encode()).hexdigest() + "}:presence:"
         self.sessions = self.prefix + "sessions"
         self.confirmed = self.prefix + "confirmed"
         self.installations = self.prefix + "installations"

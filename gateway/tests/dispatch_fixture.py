@@ -151,12 +151,11 @@ async def dispatch_lab(monkeypatch, tmp_path):
     url = os.getenv("GATEWAY_TEST_REDIS_URL")
     if not url:
         pytest.skip("set GATEWAY_TEST_REDIS_URL for dispatch tests")
-    channel = "test:dispatch:" + uuid4().hex
+    channel = "postiz:test:dispatch:" + uuid4().hex
     monkeypatch.setenv("GATEWAY_REDIS_URL", url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
     # Keep commands available when an experiment isolates the notification channel.
     monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", channel)
-    monkeypatch.setenv("GATEWAY_SESSION_CACHE_PREFIX", channel + ":")
     monkeypatch.delenv("SAU_INSTALL_ROOT", raising=False)
     monkeypatch.delenv("SAU_WORKER_GENERATION", raising=False)
     metrics = Metrics()
