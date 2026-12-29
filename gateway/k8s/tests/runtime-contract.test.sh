@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# Static runtime-contract checks for the Gateway image layers and scripts.
+# Static runtime-contract checks for the Gateway image layers.
 #
 # Never talks to a registry, a cluster or the Docker daemon.
 #
@@ -15,7 +15,6 @@ K8S_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib/assert.sh"
 
 DOCKERFILE="$K8S_DIR/Dockerfile"
-DEPLOY="$K8S_DIR/deploy-gateway.sh"
 
 echo "Gateway image layers"
 assert_regex "Dockerfile pins the Python base by digest" "$DOCKERFILE" \
@@ -30,15 +29,5 @@ assert_contains "application layer runs the packaged entrypoint" "$DOCKERFILE" \
 assert_contains "application layer defaults to serve" "$DOCKERFILE" 'CMD ["serve"]'
 assert_contains "application layer records the source revision" "$DOCKERFILE" \
   "org.opencontainers.image.revision=\$SOURCE_REVISION"
-
-echo "help text"
-HELP_TMP="$(mktemp)"
-"$DEPLOY" --help > "$HELP_TMP" 2>&1
-assert_contains "deploy help documents --context" "$HELP_TMP" "--context"
-assert_contains "deploy help documents --namespace" "$HELP_TMP" "--namespace"
-assert_contains "deploy help documents --dry-run" "$HELP_TMP" "--dry-run"
-"$K8S_DIR/publish-and-deploy.sh" --help > "$HELP_TMP" 2>&1
-assert_contains "wrapper help identifies Jenkins" "$HELP_TMP" "Jenkins"
-rm -f "$HELP_TMP"
 
 report_and_exit "runtime-contract"

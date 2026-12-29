@@ -7,6 +7,9 @@ import sys
 
 import psycopg
 import pytest
+from alembic.script import ScriptDirectory
+
+from sau_gateway.database import MIGRATION_DIRECTORY
 
 CHECK = Path(__file__).parents[1] / "k8s" / "verify-database.py"
 
@@ -113,10 +116,10 @@ def test_rejects_wrong_owner_without_repairing_it(monkeypatch, cluster):
     assert admin.execute("SELECT pg_get_userbyid(datdba) = CURRENT_USER FROM pg_database WHERE datname='gateway'").fetchone() == (True,)
 
 
-def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monkeypatch, cluster, capsys):
+def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monkeypatch, cluster):
     from sau_gateway.__main__ import main
 
-    check(monkeypatch, "uat")
+    candidate = ScriptDirectory(MIGRATION_DIRECTORY).get_current_head()
     with pytest.raises(SystemExit) as uncertain:
         check(monkeypatch, "uat", "after")
     assert uncertain.value.code == 1
@@ -126,14 +129,16 @@ def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monke
         monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
         main()
         check(monkeypatch, "uat", "after")
-        assert "0007_retire_bindings" in capsys.readouterr().out
+        with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:
+            assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(candidate,)]
 
 
 @pytest.mark.parametrize("ddl", [
     "CREATE TABLE unrelated(id integer)",
     "CREATE TABLE alembic_version(version_num text)",
     "CREATE TABLE alembic_version(version_num text); INSERT INTO alembic_version VALUES ('future')",
-    "CREATE TABLE alembic_version(version_num text); INSERT INTO alembic_version VALUES ('0007_retire_bindings')",
+    # A recognized older revision still needs its tables before an upgrade.
+    "CREATE TABLE alembic_version(version_num text); INSERT INTO alembic_version VALUES ('0001_initial_schema')",
 ])
 def test_unknown_or_incomplete_schema_blocks_the_candidate(monkeypatch, cluster, ddl):
     with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:

@@ -9,6 +9,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -46,52 +47,18 @@ def test_sqlalchemy_url_supports_uris_and_libpq_conninfo():
     assert libpq_url.query["options"] == "-c search_path=fixture_schema"
 
 
-def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent():
-    root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
-    if not root:
-        pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
-    schema = "alembic_check_" + uuid4().hex
-    with psycopg.connect(root, autocommit=True) as conn:
-        conn.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
-    try:
-        dsn = make_conninfo(root, options="-c search_path=" + schema)
-        migrate(dsn)
-        migrate(dsn)
-
-        with psycopg.connect(dsn) as conn:
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT tablename FROM pg_tables WHERE schemaname = %s",
-                    (schema,),
-                )
-            }
-            assert "alembic_version" in tables
-            assert "sessions" in tables
-            assert "client_device" not in tables
-            assert "client_session" not in tables
-            assert "gateway_migration" not in tables
-            assert "desktop_package" not in tables
-            assert "desktop_package_chunk" not in tables
-            assert len(Base.metadata.tables) == 10
-            assert set(Base.metadata.tables.keys()) <= tables
-            version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0007_retire_bindings"
-
-        engine = build_engine(dsn, null_pool=True)
-        try:
-            with engine.connect() as conn:
-                mc = MigrationContext.configure(
-                    conn,
-                    opts={"compare_type": True, "compare_server_default": True},
-                )
-                diffs = compare_metadata(mc, Base.metadata)
-                assert diffs == []
-        finally:
-            engine.dispose()
-    finally:
-        with psycopg.connect(root, autocommit=True) as conn:
-            conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+def test_alembic_migrate_creates_schema_without_drift_and_is_idempotent(gateway_env):
+    # The fixture migrated an empty schema. Re-run the candidate on that schema.
+    migrate(gateway_env)
+    _assert_schema_parity(gateway_env)
+    with psycopg.connect(gateway_env) as conn:
+        tables = {row[0] for row in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )}
+        assert "sessions" in tables
+        assert tables.isdisjoint({
+            "client_device", "client_session", "gateway_migration", "desktop_package", "desktop_package_chunk",
+        })
 
 
 def _upgrade(dsn: str, revision: str) -> None:
@@ -119,8 +86,9 @@ def _assert_schema_parity(dsn: str) -> None:
                 conn,
                 opts={"compare_type": True, "compare_server_default": True},
             )
-            diffs = compare_metadata(mc, Base.metadata)
-            assert diffs == []
+            scripts = ScriptDirectory(str(files("sau_gateway").joinpath("alembic")))
+            assert mc.get_current_heads() == (scripts.get_current_head(),)
+            assert compare_metadata(mc, Base.metadata) == []
     finally:
         engine.dispose()
 
@@ -173,8 +141,6 @@ def test_migrate_preserves_existing_releases_and_batches_from_initial_schema():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "0007_retire_bindings"
             occ = conn.execute(
                 "SELECT state, session_id::text FROM occurrence WHERE workflow_id = 'wf-initial'"
             ).fetchone()
@@ -219,7 +185,6 @@ def test_native_alembic_downgrade_to_base_preserves_head(gateway_env):
     with pytest.raises(RuntimeError, match="Cannot downgrade below 0001"):
         command.downgrade(cfg, "base")
     with psycopg.connect(gateway_env) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
         assert conn.execute("SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)).fetchone() == ("f" * 40,)
     _assert_schema_parity(gateway_env)
 
@@ -282,7 +247,6 @@ def test_downgrade_restores_the_schema_an_older_image_expects():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             assert conn.execute(
                 "SELECT revision FROM desktop_release WHERE release_id = %s", (release_id,)
             ).fetchone() == ("e" * 40,)
@@ -314,7 +278,6 @@ def test_migrate_from_0002_backfills_reported_at_and_downgrade_drops_it():
         migrate(dsn)
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             contacted, reported = conn.execute(
                 "SELECT last_contact_at, reported_at FROM desktop_session WHERE session_id = %s",
                 (session_id,),
@@ -585,7 +548,6 @@ def test_upgrade_from_31c0f1b_legacy_sql_schema_preserves_rows_without_drift():
             assert "gateway_migration" not in tables
             assert "desktop_package" not in tables
             assert "desktop_package_chunk" not in tables
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_retire_bindings"
             release_columns = {
                 row[0]
                 for row in conn.execute(

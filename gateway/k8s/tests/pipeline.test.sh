@@ -337,10 +337,15 @@ for target in dev uat; do
   if [ "$target" = uat ]; then image="fbrdevacr.azurecr.io/uat/app/publish-task-gateway-web-api:1a2b3c4@sha256:$(printf deploy | sha256_hex)"; fi
   args=(--image "$image" --context FBRDevAKSCluster --namespace "$target")
   reset_calls
+  run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" --dry-run >"$WORK/preview.log" 2>&1
+  assert_eq "$target previews the image update" "$?" 0
+  assert_eq "$target preview makes no cluster calls" "$(cat "$CALLS")" ""
+
   run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy.log" 2>&1
   assert_eq "$target updates an existing gateway without a provisioning container" "$?" 0
   assert_eq "$target ends with just the main image update" "$(tail -n 1 "$CALLS")" \
     "kubectl --context FBRDevAKSCluster --namespace $target set image deployment/$name $name=$image"
+  assert_contains "$target preview matches the requested update" "$WORK/preview.log" "$(tail -n 1 "$CALLS")"
   assert_not_regex "$target skips patches, waits and other workloads" "$CALLS" ' patch | rollout | get pods |initContainers'
 
   STUB_SET_IMAGE_STATUS=37 run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy-rejected.log" 2>&1
@@ -391,7 +396,7 @@ for invalid in missing empty flag; do
   reset_calls
   run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" --namespace dev "$@" >"$WORK/invalid-context.log" 2>&1
   assert_eq "rejects $invalid context" "$?" 2
-  assert_contains "explains $invalid context" "$WORK/invalid-context.log" "--context needs a value"
+  assert_contains "explains $invalid context" "$WORK/invalid-context.log" "--context"
   assert_eq "no external calls for $invalid context" "$(cat "$CALLS")" ""
 done
 

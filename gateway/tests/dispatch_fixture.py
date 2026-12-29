@@ -58,10 +58,14 @@ class Metrics(logging.Handler):
     def woken(self):
         return {session for session, _, notified in self.checks if notified}
 
-    async def wait_checks(self, count, timeout=10):
+    async def wait_checks(self, count, timeout=10, *, session=None):
         until = time.monotonic() + timeout
-        while len(self.checks) < count:
-            assert time.monotonic() < until, (len(self.checks), count)
+        while True:
+            with self.lock:
+                done = len(self.checks) if session is None else sum(s == session for s, _, _ in self.checks)
+            if done >= count:
+                return
+            assert time.monotonic() < until, (done, count)
             await asyncio.sleep(.01)
 
     def checkout(self, *args):

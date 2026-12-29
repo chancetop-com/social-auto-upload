@@ -68,6 +68,7 @@ def register(lab, admin, namespace, label, *, superseded=False):
     assert record["namespace"] == namespace and record["revision"] == lab.pins[label]
     release = lab.status(record)
     assert release["revision"] == record["revision"] and release["superseded"] is superseded
+    assert release["version"] == record["version"]
     if superseded:
         assert json.JSONDecoder().raw_decode(result.stdout)[0]["superseded"] is True
     return release
@@ -94,37 +95,21 @@ def verify(node, label, version):
     return session
 
 
-@pytest.mark.parametrize(("namespace", "prefix"), [("dev", "app"), ("uat", "uat/app")])
-def test_gateway_image_change_preserves_desktop_selection(fleet, namespace, prefix):
-    prepare_source(fleet)
-    with live_gateway() as admin:
-        initial = register(fleet, admin, namespace, "v1")
-    node = fleet.install(approved=True, alias=namespace + "-image", heartbeat=1)
+def test_new_gateway_reads_the_active_desktop_release_and_session(fleet):
+    initial = fleet.release("v1")
+    node = fleet.install(approved=True, heartbeat=1)
     session = verify(node, "v1", "0.1.0")
     wait_for(lambda: fleet.status(initial)["onlineReady"])
 
-    # Exercise the real image command with the pipeline's offline kubectl.
-    # Start a fresh gateway listener against the original store after it.
-    k8s = ROOT / "gateway/k8s"
-    kubectl = fleet.tmp / "kubectl"
-    kubectl.write_text('#!/bin/bash\nexec /bin/bash "$STUB" kubectl "$@"\n')
-    kubectl.chmod(0o700)
-    calls = fleet.tmp / "calls"
-    image = f"fbrdevacr.azurecr.io/{prefix}/publish-task-gateway-web-api:1234567@sha256:" + "1" * 64
-    subprocess.run([
-        "/bin/bash", k8s / "deploy-gateway.sh", "--context", "fixture-" + namespace,
-        "--namespace", namespace, "--image", image,
-    ], cwd=fleet.tmp, check=True, timeout=10, env={
-        "PATH": f"{fleet.tmp}:/usr/bin:/bin", "HOME": str(fleet.tmp),
-        "STUB": str(k8s / "tests/lib/stub-cli.sh"), "STUB_CALLS": str(calls),
-        "STUB_STATE": str(fleet.tmp / "offline"),
-    })
-    assert any(image in call and "--namespace " + namespace in call for call in calls.read_text().splitlines())
+    # A fresh listener shares the stores but has never seen this worker.
     with live_gateway() as replacement:
         status = replacement.internal.get("/internal/releases/" + initial["releaseId"]).raise_for_status().json()
-        assert status["revision"] == initial["revision"] and not status["superseded"]
+        assert status["revision"] == fleet.pins["v1"] and not status["superseded"]
         assert status["onlineReady"] and status["version"] == "0.1.0"
-    assert verify(node, "v1", "0.1.0") == session and node.installs() == ["v1"]
+        worker, = status["nodes"]
+        assert worker["workerSessionId"] == session and worker["workerConfirmed"]
+        report = replacement.internal.get("/internal/sessions/" + session).raise_for_status().json()
+        assert report["online"] and report["installation"]["revision"] == fleet.pins["v1"]
 
 
 def test_independent_desktop_rollout_and_compatible_recovery(environments):

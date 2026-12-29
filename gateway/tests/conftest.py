@@ -32,7 +32,6 @@ def gateway_database(monkeypatch):
         monkeypatch.setenv("GATEWAY_AUTH_CLIENT_ID", SHARED_CLIENT_ID)
         monkeypatch.setenv("GATEWAY_AUTH_SECRET_KEY", SHARED_SECRET_KEY)
         migrate(dsn)
-        migrate(dsn)
         yield dsn
     finally:
         with psycopg.connect(root, autocommit=True) as conn:

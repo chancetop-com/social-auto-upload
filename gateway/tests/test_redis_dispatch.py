@@ -174,11 +174,17 @@ async def test_open_and_new_polls_find_work_during_outage_despite_stale_routes(f
             # Both the capacity update and subsequent enqueue miss the subscriber.
             publisher.public.post("/session/report", json=report, auth=stale.settings.auth).raise_for_status()
             assert (await asyncio.wait_for(existing, timeout=3))["workflowId"] == "before"
-        async with waiting(dispatch, claim(late)) as (new,):
-            await dispatch.metrics.wait_checks(2, timeout=3)
+        # During an outage the next check can already be in flight. Count this
+        # worker's initial check and two retries without resetting the pool metrics.
+        poll = asyncio.create_task(claim(late))
+        try:
+            await dispatch.metrics.wait_checks(3, timeout=3, session=late.session_id)
             task = dict(video("during"), profileId="late")
             publisher.internal.post("/internal/occurrences", json=task).raise_for_status()
-            assert (await asyncio.wait_for(new, timeout=3))["workflowId"] == "during"
+            assert (await asyncio.wait_for(poll, timeout=3))["workflowId"] == "during"
+        finally:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
 
 
 @pytest.fixture
