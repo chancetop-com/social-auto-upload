@@ -50,7 +50,15 @@ SELECT version_num FROM public.alembic_version;
 2. [数据库检查](verify-database.py)验证目标、连通性、库主、受限登录、公共 schema 权限及当前版本。Jenkins 运行 `publish-task-gateway-web-api migrate`，即使表结构已最新也要运行。迁移后重新连库核对唯一的候选 Alembic 版本及必要表列。数据库阶段超过 10 分钟、命令失败或结果不明都会停止发布。
 3. 迁移成功后，[更新脚本](deploy-gateway.sh)检查已有 Deployment 内的主容器，再执行 `kubectl set image`。其他容器、服务和桌面登记不变。资源缺失时停止，不补建。命令退出码为零只代表更新已被接受。Jenkins 此时结束，不等待滚动或端点就绪。
 
-同环境的同一任务一次只运行一轮，后续运行排队，不中断前一轮。前一轮 Jenkins 结束后，下一轮即可执行自己的数据库步骤，不需要确认上一轮滚动完成。中间镜像可能从未提供服务，不能仅凭任务成功就选作恢复版本。另一环境和 Web 任务独立运行。
+### 连续发布两个网关提交
+
+以 UAT 已有 Deployment 为例。把最后实际验证过的网关版本记为 V，保留它的提交、镜像标签、摘要、配置和 Alembic 版本。先确认 V、两个候选版本及已登记的桌面版本能在升级期间协同工作。
+
+1. 用 `publish-task-gateway-web-api-uat` 运行 `MODE=DEPLOY`，`SOURCE_SHA` 填 `social-auto-upload` 提交 A 的完整提交号。在 A 运行期间，用提交 B 的完整提交号再次触发同一任务。B 排队，A 不会被取消。DEV 网关和两套 Web 任务仍能独立运行。
+2. A 的 Alembic 迁移检查通过，`kubectl set image` 返回 0，Jenkins 随即结束 A，B 即可开始。正常滚动期间无需人工确认，也不等待端点就绪。
+3. B 从自己的提交构建镜像和迁移环境，以 `gateway_app` 再执行 `publish-task-gateway-web-api migrate` 并核对迁移结果。失败、超时或结果不明就停止，不换镜像。迁移通过后才更新主容器。更新命令返回非零时 B 失败，先核对实际服务版本是否兼容迁移后的库。
+
+B 更新成功时 Kubernetes 可以直接从 V 转向 B。A 可能从未接到请求，不能凭 Jenkins 成功记录把恢复候选从 V 改成 A。DEV 在 `publish-task-gateway-web-api-dev` 上按同样方法运行两次，使用 DEV 自己的验证记录。两轮都不改变任何桌面 `releaseId`。
 
 ## 发布后检查
 
@@ -72,8 +80,9 @@ kubectl --context FBRDevAKSCluster --namespace uat get endpointslices -l kuberne
 
 ## 暂停和人工恢复
 
+- 发现启动或就绪故障、队列停止消费、续租异常或回执不明时，暂停受影响的升级和派发，保留仍能服务的旧 Pod。检查事件、迁移记录和脱敏日志，按原 `workflowId` 核对在途任务和延迟回执，未知结果保持待核对，禁止重发。
 - 数据库阶段失败、超时、连接中断或结果不明时，保留原 Deployment 和数据，核对实际版本、已提交变更及在途任务，再判断能否重试。
-- 数据库成功但换镜像失败时，首先核对实际服务中的版本能否读写新表、续租和接收旧回执。不能确认时暂停相关发布和派发。对启动或就绪故障检查 Pod 事件、迁移记录和脱敏日志，保留仍能服务的旧 Pod。
+- 数据库成功但换镜像失败时，首先核对实际服务中的版本能否读写新表、续租和接收旧回执。不能确认时暂停相关发布和派发。
 - 只有确实服务过、兼容当前 Alembic 版本和桌面协议、启动不改表的版本才可用于人工恢复。使用核实过的镜像和兼容配置，保持 Redis 实例、键及频道命名不变。不要恢复 `provision` 或管理员凭据，不自动降级数据库，不清空共享数据。无法验证兼容性时停止回退，制定专项修复方案。
 
 经核实后，在本地变量 `DEV_VERIFIED_IMAGE` 或 `UAT_VERIFIED_IMAGE` 填入本环境带短提交号和摘要的目标引用，先运行对应的预览。实际恢复由授权操作人单独去掉 `--dry-run`，按上述步骤复核实际版本、就绪、连接和回执，另记恢复结果。
