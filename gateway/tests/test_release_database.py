@@ -36,7 +36,8 @@ def test_target_mismatch_stops_before_connecting(monkeypatch, change, capsys):
 
 
 @pytest.fixture
-def cluster(monkeypatch):
+def cluster(monkeypatch, request):
+    host = f"postiz-postgres.{getattr(request, 'param', 'uat')}.svc.cluster.local"
     root = os.environ.get("GATEWAY_RELEASE_TEST_DATABASE_URL")
     if not root:
         pytest.skip("set GATEWAY_RELEASE_TEST_DATABASE_URL to an empty disposable loopback cluster")
@@ -54,19 +55,53 @@ def cluster(monkeypatch):
 
                 def loopback(dsn="", **kwargs):
                     params = psycopg.conninfo.conninfo_to_dict(dsn, **kwargs)
-                    if (params.pop("host") != "postiz-postgres.uat.svc.cluster.local"
+                    if (params.pop("host") != host
                             or str(params.pop("port")) != "5432"):
                         pytest.fail("unexpected database endpoint")
                     return connect(host="127.0.0.1", port=target["port"], **params)
 
                 monkeypatch.setenv("GATEWAY_DATABASE_URL", psycopg.conninfo.make_conninfo(
-                    host="postiz-postgres.uat.svc.cluster.local", port=5432, **role))
+                    host=host, port=5432, **role))
                 monkeypatch.setattr(psycopg, "connect", loopback)
                 yield admin
             finally:
                 admin.execute("DROP DATABASE gateway")
         finally:
             admin.execute("DROP ROLE gateway_app")
+
+
+@pytest.mark.parametrize("cluster", ["dev"], indirect=True)
+def test_dev_must_not_initialize_an_empty_replacement_volume(monkeypatch, cluster):
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "dev")
+    assert failed.value.code == 1
+
+
+@pytest.mark.parametrize("cluster", ["dev"], indirect=True)
+def test_dev_reuses_the_history_and_desktop_registration(monkeypatch, cluster):
+    from sau_gateway.__main__ import main
+
+    def migrate():
+        monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
+        main()
+
+    migrate()  # Model the already initialized DEV volume.
+    release_id = uuid4()
+    dsn = os.environ["GATEWAY_DATABASE_URL"]
+    with psycopg.connect(dsn) as db:
+        db.execute("INSERT INTO desktop_release (release_id, revision, version) VALUES (%s, %s, '1.0')",
+                   (release_id, "d" * 40))
+        db.execute("""INSERT INTO occurrence (workflow_id, task, state, receipt_history)
+                      VALUES ('original', '{}', 'succeeded', '[{"exitCode":0}]')""")
+
+    check(monkeypatch, "dev")
+    migrate()
+    check(monkeypatch, "dev", "after")
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT revision FROM desktop_release WHERE release_id = %s",
+                          (release_id,)).fetchone() == ("d" * 40,)
+        assert db.execute("SELECT state, receipt_history FROM occurrence WHERE workflow_id = 'original'").fetchone() == (
+            "succeeded", [{"exitCode": 0}])
 
 
 def test_rejects_wrong_owner_without_repairing_it(monkeypatch, cluster):

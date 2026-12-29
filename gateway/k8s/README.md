@@ -26,7 +26,7 @@
 1. 先记录当前线上已核实的镜像、配置、数据库版本、桌面登记和活动批次。对已有数据核实可恢复备份和恢复步骤，按当前版本到候选版本逐项审查[迁移差异](../sau_gateway/alembic/versions/)。例行升级要兼容仍可能服务的多个版本，包括桌面会话、租约、启动许可、批次和原任务回执。不兼容时停止，单独安排维护和恢复方案。此审查在发布前完成，流水线不弹出确认。
 2. 检查执行节点的 Python 3.11、venv、pip 和包源。构建使用[固定基础镜像](Dockerfile)。迁移阶段从相同提交的 [pyproject.toml](../pyproject.toml) 和[依赖约束](../requirements.lock) 安装网关到新建的独立环境，执行 `pip check`。不得复用桌面虚拟环境或要求节点运行 Docker。
 3. 确认只有本环境的 `gateway_app` 登录角色可执行这次迁移。DEV 指向 `postiz-postgres.dev.svc.cluster.local:5432`，UAT 指向 `postiz-postgres.uat.svc.cluster.local:5432`，数据库均为 `gateway`。只在 `db-migration` 绑定对应的 `GATEWAY_DATABASE_URL`。引用名分别为 `gateway-dev-database-url`、`gateway-uat-database-url`。不要在命令行、参数、截图或日志中记录连接串。
-4. 通过有权限的数据库会话核对以下只读查询。预期库主、登录身份和当前角色均为 `gateway_app`。已有表时记录唯一 Alembic 版本，必须属于本次提交包含的迁移链。空库尚无版本表。缺角色、缺库、权限过大、归属不符、已有表却无已知版本或恢复能力不明时停止。
+4. 通过有权限的数据库会话核对以下只读查询。预期库主、登录身份和当前角色均为 `gateway_app`。已有表时记录唯一 Alembic 版本，必须属于本次提交包含的迁移链。仅 UAT 首装允许空库没有版本表。DEV 若为空库，先停止并核实卷、备份、历史回执和桌面登记，禁止用迁移重建空表代替恢复。缺角色、缺库、权限过大、归属不符、已有表却无已知版本或恢复能力不明时停止。
 
 ```sql
 SELECT current_database(), session_user, current_user, pg_get_userbyid(datdba)

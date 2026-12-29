@@ -41,7 +41,7 @@ def verify(namespace: str, phase: str) -> None:
         if not head:
             raise ValueError("missing candidate revision")
         tables = dict(db.execute("SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'"))
-        if not tables and phase == "before":
+        if not tables and namespace == "uat" and phase == "before":
             print(f"{namespace} gateway empty, candidate {head}")
             return
         if "alembic_version" not in tables or any(owner != "gateway_app" for owner in tables.values()):
