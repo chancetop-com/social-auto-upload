@@ -138,7 +138,7 @@ async def test_recovery_burst_leaves_room_for_renewals_receipts_and_short_polls(
         async with waiting(dispatch, claim(waiter, 25)) as (poll,):
             disconnect()
             with redis.Redis.from_url(os.environ["GATEWAY_TEST_REDIS_URL"]) as control:
-                keys = list(control.scan_iter(match=os.environ["GATEWAY_SESSION_CACHE_PREFIX"] + "*"))
+                keys = list(control.scan_iter(match=os.environ["GATEWAY_REDIS_CHANNEL"] + ":session:*"))
                 assert keys and control.unlink(*keys) == len(keys)
             with monkeypatch.context() as fault:
                 # Pub/Sub is already disconnected on the subscriber. Suppress

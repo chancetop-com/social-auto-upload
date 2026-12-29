@@ -675,10 +675,13 @@ class Worker:
         if provider in self.probes:
             await self.probes[provider].refresh()
         await request(self.report_session)
-        queued = await request(self.post, f"/session/{self.session_id}/self-check", {
-            "provider": provider, "profileId": profile_id, "platform": platform})
+        target = {"provider": provider, "profileId": profile_id, "platform": platform}
+        queued = await request(self.post, f"/session/{self.session_id}/self-check", target)
         record = await request(self.claim, 5)
-        if not record or record["workflowId"] != queued["workflowId"]:
+        expected = {**target, "action": "check", "requiredCapability": platform + ".check"}
+        if (not record or record["workflowId"] != queued["workflowId"]
+                or record.get("sessionId", self.session_id) != self.session_id
+                or any(record["task"].get(key) != value for key, value in expected.items())):
             raise RuntimeError("Self-check was not claimed")
         return await self.finish(record, request=request)
 

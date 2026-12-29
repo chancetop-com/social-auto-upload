@@ -292,11 +292,10 @@ def local_services():
 def fleet(tmp_path, monkeypatch, request):
     redis_url = local_services()
     request.getfixturevalue("gateway_env")  # Only create the schema after checking both endpoints.
-    channel = "test:rollout:" + uuid4().hex
+    channel = "postiz:test:rollout:" + uuid4().hex
     monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
     monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", channel)
-    monkeypatch.setenv("GATEWAY_SESSION_CACHE_PREFIX", channel + ":")
     with ExitStack() as cleanup:
         lab = Fleet(tmp_path, cleanup, getattr(request, "param", None))
         with redis.Redis.from_url(redis_url) as observer:
