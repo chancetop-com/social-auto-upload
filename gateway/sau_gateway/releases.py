@@ -169,10 +169,10 @@ def candidate_for(db, presence):
     if presence is None:  # Local mode
         join = ""
         seen = "m.last_seen"
-        # A first install has no Worker yet. Once paired, both independent
-        # contact clocks must still be current, as in the Redis path below.
+        # A first install has no Worker yet. Once paired,
+        # supervisor contact and a Worker report must both be current.
         eligible = """CASE WHEN m.worker_session IS NULL THEN m.last_seen
-                           WHEN s.last_contact_at IS NOT NULL THEN least(m.last_seen, s.last_contact_at) END"""
+                           WHEN s.reported_at IS NOT NULL THEN least(m.last_seen, s.reported_at) END"""
         args = {}
     else:
         join = '''
@@ -185,7 +185,7 @@ def candidate_for(db, presence):
         eligible = '''CASE WHEN m.worker_session IS NULL THEN device.contact
                             WHEN worker.seen IS NOT NULL THEN least(device.contact, worker.seen) END'''
         args = {"machines": list(presence.installations), "contact": list(presence.installations.values()),
-                "sessions": list(presence.sessions), "seen": list(presence.sessions.values())}
+                "sessions": list(presence.confirmed), "seen": list(presence.confirmed.values())}
 
     # Rank in the database, returning just one row to the dispatcher. Approved
     # pins apply per platform only when the current rollout is unavailable.
@@ -436,6 +436,8 @@ def release_details(db, release_id, snapshot):
                     s.last_contact_at AS "workerLastContactAt",
                     coalesce(s.last_contact_at > clock_timestamp() -
                              make_interval(secs => :online_seconds), false) AS "workerOnline",
+                    coalesce(s.reported_at > clock_timestamp() -
+                             make_interval(secs => :online_seconds), false) AS "workerConfirmed",
                     m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds) AS online,
                     s.report->'capabilities' AS capabilities, s.report->>'release' AS version,
                     coalesce(m.revision = :revision AND b.phase = 'ready', false) AS ready
@@ -465,14 +467,15 @@ def release_details(db, release_id, snapshot):
             node.update(lastContactAt=installation or node["lastContactAt"],
                         online=online_status(installation, trusted),
                         workerLastContactAt=worker or node["workerLastContactAt"],
-                        workerOnline=online_status(worker, trusted))
+                        workerOnline=online_status(worker, trusted),
+                        workerConfirmed=online_status(snapshot.confirmed.get(node["workerSessionId"]), trusted))
     for node in release["nodes"]:
         if node.pop("binding_revoked"):
-            node.update(online=False, workerOnline=False)
+            node.update(online=False, workerOnline=False, workerConfirmed=False)
     online = [node for node in release["nodes"] if node["online"]]
     release["onlineReady"] = bool(
         trusted and online and not release["pauseReason"]
-        and all(n["ready"] and n["workerOnline"] for n in online)
+        and all(n["ready"] and n["workerOnline"] and n["workerConfirmed"] for n in online)
     )
     return release
 
@@ -744,7 +747,11 @@ def register(desktop, internal, store):
             raise HTTPException(403, "Installation belongs to another client")
         contact = None
         if body.phase == "ready" and body.sessionId and store.presence.redis is not None:
-            contact = store.presence.session(body.sessionId)
+            # A poll or slot return is contact, never confirmation of a report.
+            # Without trusted heartbeat evidence rely on the actual DB report.
+            snapshot = store.presence.snapshot()
+            if snapshot.trusted:
+                contact = snapshot.confirmed.get(body.sessionId)
         with store.connect() as db:
             decision = record_progress(db, body, contact)
             if decision.contact and store.presence.redis is None:

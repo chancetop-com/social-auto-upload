@@ -26,6 +26,7 @@ async def test_heartbeat_and_supervisor_have_independent_contact_clocks(fast_exp
     renewed, = status(api, release)["nodes"]
     assert renewed["lastContactAt"] > before["lastContactAt"]
     assert renewed["workerOnline"] is True
+    assert renewed["workerConfirmed"] is True
     assert renewed["workerLastContactAt"] == renewed["lastContactAt"]
     await asyncio.sleep(1.05)
     assert poll(api, machine, revision=worker.installation["revision"])["assignment"]
@@ -68,6 +69,25 @@ async def test_fresh_heartbeat_keeps_trial_eligible_beyond_snapshot_window(fast_
     node, = current["nodes"]
     assert node["online"] and not node["workerOnline"]
     assert not current["onlineReady"]
+
+@pytest.mark.asyncio
+async def test_poll_cannot_confirm_a_trial_after_its_report_expires(fast_expiry, dispatch):
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    machine = worker.installation["machineId"]
+    await worker.post("/session/report", report(worker))
+    release = register(api, manifest())
+    trial = {**release, **release["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        assert progress(api, machine, trial, phase)["active"]
+    sid = session(api, machine, trial, "worker", releaseCheckConfigured=False, reportSequence=1)
+    await asyncio.sleep(1.1)
+    poll(api, machine, revision=trial["revision"])
+    await worker.post("/publish-task/claim", {"sessionId": sid, "waitSeconds": 0})
+    assert not progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
+    fresh = session(api, machine, trial, "worker", releaseCheckConfigured=False, reportSequence=1)
+    assert progress(api, machine, trial, "ready", sessionId=fresh)["confirmed"]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("crosses_expiry", [False, True])
@@ -308,6 +328,26 @@ async def test_revoked_installation_requires_new_supervisor_contact(dispatch):
     fresh = api.public.post(discovery, auth=auth, json=worker.installation).raise_for_status().json()
     assert fresh["assignment"]["releaseId"] == release["releaseId"]
     assert status(api, release)["nodes"][0]["online"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_and_poll_do_not_replace_expired_worker_confirmation(fast_expiry, dispatch):
+    api = dispatch.api
+    worker = dispatch.worker("operator-approved")
+    machine = worker.installation["machineId"]
+    await worker.post("/session/report", report(worker))
+    await asyncio.sleep(1.1)
+    poll(api, machine, revision=worker.installation["revision"])
+    assert await worker.claim(0) is None
+    assert api.public.post("/session/heartbeat", auth=worker.settings.auth, json=pulse(worker)).status_code == 409
+    release = register(api, manifest())
+    node, = release["nodes"]
+    assert node["online"] and node["workerOnline"]
+    assert not release["batches"]
+
+    await worker.post("/session/report", report(worker, 2))
+    assigned, = status(api, release)["batches"]
+    assert assigned["machineId"] == machine
 
 
 @pytest.mark.asyncio

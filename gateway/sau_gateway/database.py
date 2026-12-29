@@ -398,7 +398,7 @@ class Store:
             # Read the prior version under the upsert's row lock. Referencing
             # it in the conflict guard captures it before replacing the report.
             previous = (
-                select(DesktopSession.report, DesktopSession.last_contact_at)
+                select(DesktopSession.report, DesktopSession.reported_at)
                 .where(DesktopSession.session_id == session.sessionId)
                 .with_for_update()
                 .cte("previous")
@@ -434,7 +434,7 @@ class Store:
                 select(previous.c.report).scalar_subquery().label("previous"),
             )
             if install and self.presence.redis is None:
-                stmt = stmt.returning(select(previous.c.last_contact_at).scalar_subquery().label("priorContact"))
+                stmt = stmt.returning(select(previous.c.reported_at).scalar_subquery().label("priorReport"))
             result = one(db.execute(stmt))
             if not result:
                 # A concurrent first registration can conflict with INSERT
@@ -444,7 +444,7 @@ class Store:
             if not result:
                 raise Conflict()
             prior = result.pop("previous")
-            prior_contact = result.pop("priorContact", None)
+            prior_report = result.pop("priorReport", None)
             if session.reportSequence is not None:
                 result["reportSequence"] = session.reportSequence
             if install:
@@ -462,8 +462,8 @@ class Store:
                 )
                 # In database-only mode discovery can have refreshed just the
                 # Supervisor. Reconsider the pair when its Worker comes back.
-                if (not pending and prior_contact is not None and
-                        (result["lastContactAt"] - prior_contact).total_seconds() >= releases.online_seconds()):
+                if (not pending and prior_report is not None and
+                        (result["lastContactAt"] - prior_report).total_seconds() >= releases.online_seconds()):
                     releases.request_schedule(db)
                     pending = True
         enabled, restored = self.presence.bind(session, client_id, result["lastContactAt"], current)

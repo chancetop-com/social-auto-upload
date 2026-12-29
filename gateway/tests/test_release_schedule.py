@@ -1,7 +1,10 @@
 """Observe scheduling through two Gateway listeners and signed desktop requests."""
 from concurrent.futures import ThreadPoolExecutor
+import os
 import time
 from uuid import uuid4
+
+import pytest
 
 from gateway_fixture import MACHINES, desktop_auth, live_gateway, loopback_tls
 from test_publish_api import claim, session_report, video
@@ -61,7 +64,8 @@ def test_first_report_and_ready_drive_rollout_to_last_busy_machine(gateway):
     assert second["target"] == "windows-x86_64"
 
 
-def test_next_batch_needs_a_new_worker_report_after_supervisor_only_reconnect(gateway, monkeypatch):
+@pytest.mark.parametrize("worker_polls", [False, True])
+def test_next_batch_needs_a_new_worker_report_after_reconnect(gateway, monkeypatch, worker_polls):
     monkeypatch.setenv("GATEWAY_RELEASE_ONLINE_SECONDS", "1")
     first, next_machine = MACHINES[:2]
     worker(gateway, first)
@@ -70,6 +74,8 @@ def test_next_batch_needs_a_new_worker_report_after_supervisor_only_reconnect(ga
     report = worker(gateway, next_machine)
     time.sleep(1.1)
     poll(gateway, next_machine, revision="0" * 40)
+    if worker_polls:
+        assert claim(gateway, report["sessionId"], next_machine) is None
     for phase in ("draining", "staging", "switched"):
         assert progress(gateway, first, trial, phase)["active"]
     sid = session(gateway, first, trial, "worker", releaseCheckConfigured=False)
@@ -80,8 +86,36 @@ def test_next_batch_needs_a_new_worker_report_after_supervisor_only_reconnect(ga
     assert second["machineId"] == next_machine and second["phase"] == "assigned"
 
 
+@pytest.mark.parametrize("use_redis", [False, True])
+def test_ready_status_requires_more_than_discovery_and_claims(gateway_env, monkeypatch, use_redis):
+    monkeypatch.setenv("GATEWAY_RELEASE_ONLINE_SECONDS", "1")
+    if use_redis:
+        if not (url := os.getenv("GATEWAY_TEST_REDIS_URL")):
+            pytest.skip("set GATEWAY_TEST_REDIS_URL for Redis presence")
+        monkeypatch.setenv("GATEWAY_REDIS_URL", url)
+        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:ready:" + uuid4().hex)
+    with live_gateway() as api:
+        machine = MACHINES[0]
+        worker(api, machine)
+        release = register(api, manifest())
+        trial = {**release, **release["batches"][0]}
+        for phase in ("draining", "staging", "switched"):
+            assert progress(api, machine, trial, phase)["active"]
+        sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
+        assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
+        assert register(api, manifest())["onlineReady"]
+
+        time.sleep(1.1)
+        poll(api, machine, revision=trial["revision"])
+        assert claim(api, sid, machine) is None
+        release = register(api, manifest())
+        node, = release["nodes"]
+        assert node["online"] and node["workerOnline"]
+        assert not release["onlineReady"]
+        assert node["workerConfirmed"] is False
+
+
 def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkeypatch):
-    import time
     from datetime import datetime
 
     def wait_past(batch):
@@ -196,7 +230,6 @@ def test_wrong_target_cannot_renew_or_redirect_an_existing_assignment(gateway):
 
 
 def test_migrated_registration_recovers_and_expires_without_any_worker(gateway_env, monkeypatch):
-    import time
 
     import psycopg
 

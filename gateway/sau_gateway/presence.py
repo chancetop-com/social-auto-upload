@@ -55,9 +55,12 @@ local function confirm(paired)
     if paired == '1' then
         -- Membership can expire between the pre-transaction read and this
         -- publication. Report a return once, atomically with both touches.
-        local prior = redis.call('HMGET', KEYS[#KEYS], 's' .. sid, 'm' .. device)
+        -- Polling can keep a session online after its confirmation expires.
+        local worker = redis.call('HGET', KEYS[4], 'confirmed')
+        local supervisor = redis.call('HGET', KEYS[#KEYS], 'm' .. device)
         local cutoff = (clock[1] - ttl) * 1000000 + clock[2]
-        if not prior[1] or not prior[2] or math.min(tonumber(prior[1]), tonumber(prior[2])) <= cutoff then
+        if not worker or not supervisor or worker ~= redis.call('HGET', KEYS[2], sid)
+            or math.min(tonumber(worker), tonumber(supervisor)) <= cutoff then
             result = 2
         end
     end
@@ -369,9 +372,10 @@ class Presence:
                         scores, *bindings, clock = pipe.time().execute()
                     expires = (clock[0] - self.online_seconds()) * 1_000_000 + clock[1]
                     for sid, score, bound in zip(page, scores, bindings):
-                        if score:
-                            confirmed[sid] = _instant(score)
-                            if int(score) > expires and bound != score:
+                        if score and int(score) > expires:
+                            if bound == score:
+                                confirmed[sid] = _instant(score)
+                            else:
                                 missing += 1
                     if missing > 1:
                         self.index.invalidate(epoch)
