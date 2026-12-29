@@ -25,20 +25,26 @@
 
 ## 用独立自检恢复验证
 
-选择本环境的隔离测试节点和已授权的空闲窗口，核实没有在途工作。使用该环境安装的桌面程序，提前将 `CHECK_PROFILE_ID` 指向测试窗口。以下示例只执行选定环境的一条命令。自检仅调用版本检查和登录检查，可能打开并关闭测试窗口。
+选择本环境的隔离测试节点和已授权的空闲窗口，核实没有在途工作。先按[桌面指南](../../desktop/README.md#bootstrap-and-check)确认安装目录。以下为 macOS 默认示例，已有安装沿用原目录。Windows 在对应安装根目录使用 `cli-service.cmd`，见 [Windows 指南](../../desktop/windows.zh-CN.md)。提前将 `DEV_WINDOW_ID` 或 `UAT_WINDOW_ID` 指向本环境独有的窗口。只执行所选环境的示例，先看 `status` 的 `gatewayOrigin`、会话和两端版本，任一不符立即停止，再单独运行 `check`。自检仅调用版本检查和登录检查，可能打开并关闭测试窗口。
 
 **DEV**
 
 ```sh
-SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-dev.net \
-  social-media-worker check --provider bitbrowser --profile-id "${CHECK_PROFILE_ID:?}" --platform tiktok
+export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-dev.net
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-dev"
+"$INSTALL_ROOT/cli-service" status
+# 核实环境和会话后再执行
+"$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "${DEV_WINDOW_ID:?}" --platform tiktok
 ```
 
 **UAT**
 
 ```sh
-SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net \
-  social-media-worker check --provider bitbrowser --profile-id "${CHECK_PROFILE_ID:?}" --platform tiktok
+export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-uat"
+"$INSTALL_ROOT/cli-service" status
+# 核实环境和会话后再执行
+"$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "${UAT_WINDOW_ID:?}" --platform tiktok
 ```
 
 在自检专用会话和内网原期查询中交叉核对 `workflowId`、目标、`action=check`、`state=succeeded`、`receipt.platformLogin=valid`。自检失败、目标不符或回执未确认时暂停，核实会话与配对版本，不运行上传命令。正常自检只证明该次检查成功。另行确认原工作会话恢复轮询、租约正常、未决结果已妥善处理后再恢复受影响的业务。
