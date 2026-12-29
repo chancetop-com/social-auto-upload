@@ -1,6 +1,6 @@
 # 发布网关的 DEV 和 UAT 发版
 
-网关 `publish-task-gateway-web-api` 单独构建、迁移和更新。Jenkins 不发布 Postiz Web，不调用桌面登记接口，不安装 `sau` 或 `social-media-worker`。桌面版本仍取决于已登记的源提交和 `releaseId`。协议兼容时可以先发网关，Web 无需等待网关滚动结束。
+网关 `publish-task-gateway-web-api` 单独构建、迁移和更新。Jenkins 不发布 Postiz Web，不调用桌面登记接口，不安装 `sau` 或 `social-media-worker`。桌面版本仍取决于已登记的源提交和 `releaseId`。仅在使用同一业务 Redis 的日常升级中，协议兼容时可以先发网关，Web 无需等待网关滚动结束。
 
 ## 选择任务和提交
 
@@ -38,7 +38,11 @@ SELECT version_num FROM public.alembic_version;
 
 ## 首次切换和首装
 
-**DEV 维护窗口**。复用已有 PostgreSQL、Redis、任务、回执和桌面登记。先用 DEV 任务 `BUILD_ONLY` 准备候选。选空闲时段暂停派发和桌面升级，核清原 `workflowId` 的在途任务及回执。防止旧 Pod 重启执行原有迁移，旧消费者全部停止后再切换锁名。用同一提交运行 DEV 任务 `DATABASE_ONLY`，成功后由操作人按 FBR 的 `azure/dev/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` 完整替换模板，使用刚核实的镜像和配置。只换镜像无法删除旧建库容器及其管理员绑定。保留原有数据卷，核实任务、桌面重连和新鲜心跳后分批恢复。
+两个环境的网关都显式设置 `GATEWAY_REDIS_URL=redis://redis:6379/0`，启动等待 `redis 6379`，频道为 `postiz:publish-task-gateway-web-api:publish-task`。与 Web 共用本命名空间的 FBR 业务 Redis。DEV 是 `redis.dev.svc.cluster.local`，UAT 是独立的 `redis.uat.svc.cluster.local`。目标不符、无就绪端点或后端混用时停止。
+
+**DEV 维护窗口**。已用 Jenkins 但仍连 `postiz-redis` 时也按 Home 仓库 `.scratch/postiz-sau-gateway/dev-apply.md` 切换。用 `BUILD_ONLY` 准备两个候选，选空闲时段暂停派发和桌面升级，排空并按原 `workflowId` 核清回执。停用旧 Web 和网关并防止重启。同名锁无法跨实例互斥，禁止滚动切换。
+
+两个任务各自完成 `DATABASE_ONLY` 后，在零副本下换完整模板。网关使用 FBR 的 `azure/dev/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml`，移除旧建库容器及管理员绑定。两份模板的连接、等待和频道均核实后才启动。保留原 PostgreSQL、卷、任务、回执和桌面登记。核实实际连接、无发帖自检和新鲜上报后分批恢复。保持旧 Redis 运行，不搬键、不双写、不清库。验证和观察后另按该清单第 9 节确认回收。
 
 **UAT 首装**。空卷上的 `postiz-postgres` 初次启动时先创建 `postiz` 库，初始化钩子再创建受限角色 `gateway_app` 和它拥有的 `gateway` 库。只有 PostgreSQL 使用 `publish-task-gateway-secret/GATEWAY_DATABASE_PASSWORD`，与本环境应用连接使用的口令一致。已有卷或启动中断后先核实两个库、角色和归属。保留卷及初始化记录，不能依赖重启补建，不能删卷重试或授权 Jenkins 建库。UAT 任务 `DATABASE_ONLY` 成功后，操作人按 `azure/uat/kube/resource/app/postiz/05-publish-task-gateway-web-api.yml` 使用该次候选创建资源，替换清单中的镜像占位值。首装失败没有上一版可退。
 
@@ -80,10 +84,10 @@ kubectl --context FBRDevAKSCluster --namespace uat get endpointslices -l kuberne
 
 ## 暂停和人工恢复
 
-- 发现启动或就绪故障、队列停止消费、续租异常或回执不明时，暂停受影响的升级和派发，保留仍能服务的旧 Pod。检查事件、迁移记录和脱敏日志，按原 `workflowId` 核对在途任务和延迟回执，未知结果保持待核对，禁止重发。
+- 发现启动或就绪故障、队列停止消费、续租异常或回执不明时，暂停受影响的升级和派发，只保留连接同一业务 Redis 且兼容的在服 Pod。检查事件、迁移记录和脱敏日志，按原 `workflowId` 核对在途任务和延迟回执，未知结果保持待核对，禁止重发。
 - 数据库阶段失败、超时、连接中断或结果不明时，保留原 Deployment 和数据，核对实际版本、已提交变更及在途任务，再判断能否重试。
 - 数据库成功但换镜像失败时，首先核对实际服务中的版本能否读写新表、续租和接收旧回执。不能确认时暂停相关发布和派发。
-- 只有确实服务过、兼容当前 Alembic 版本和桌面协议、启动不改表的版本才可用于人工恢复。使用核实过的镜像和兼容配置，保持 Redis 实例、键及频道命名不变。不要恢复 `provision` 或管理员凭据，不自动降级数据库，不清空共享数据。无法验证兼容性时停止回退，制定专项修复方案。
+- 只有确实服务过、兼容当前 Alembic 版本和桌面协议、启动不改表的版本才可用于人工恢复。使用核实过的镜像和兼容配置，保持本环境 FBR 业务 Redis、键及频道命名不变。DEV 禁止重新连接旧专用实例或恢复其临时状态。不要恢复 `provision` 或管理员凭据，不自动降级数据库，不清空共享数据。无法验证兼容性时停止回退，制定专项修复方案。
 
 经核实后，在本地变量 `DEV_VERIFIED_IMAGE` 或 `UAT_VERIFIED_IMAGE` 填入本环境带短提交号和摘要的目标引用，先运行对应的预览。实际恢复由授权操作人单独去掉 `--dry-run`，按上述步骤复核实际版本、就绪、连接和回执，另记恢复结果。
 
