@@ -1,4 +1,4 @@
-"""Verify Alembic migrations, schema parity, DSN parsing, and startup migration guard."""
+"""Verify Alembic migrations, schema parity, DSN parsing, and schema-free server startup."""
 import json
 import os
 import sys
@@ -13,6 +13,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
+import uvicorn
 from sqlalchemy import text
 
 from sau_gateway import __main__ as gateway_main
@@ -669,55 +670,25 @@ def test_migrate_rejects_incomplete_legacy_or_unmanaged_schema():
                 conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
 
 
-def test_serve_refuses_to_start_when_startup_migration_fails(monkeypatch, capsys):
-    calls = []
+def test_serve_and_restart_bind_both_listeners_without_a_database_operation(monkeypatch):
+    listeners = []
 
-    def failing_migrate(dsn):
-        calls.append(("migrate", dsn))
-        raise RuntimeError("broken migration")
+    def refuse_connection(*args, **kwargs):
+        pytest.fail("serve attempted a database operation before starting HTTP")
 
-    def unexpected_server(*args, **kwargs):
-        calls.append(("server", args, kwargs))
-        raise AssertionError("GatewayServer must not start when migration fails")
+    def serve(self, sockets):
+        listeners.append([listener.getsockname()[0] for listener in sockets])
 
-    monkeypatch.setenv("GATEWAY_DATABASE_URL", "postgresql://gateway_app:pw@127.0.0.1:5432/gateway")
-    monkeypatch.setattr(gateway_main, "migrate", failing_migrate)
-    monkeypatch.setattr(gateway_main, "GatewayServer", unexpected_server)
-    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "serve"])
-
-    with pytest.raises(SystemExit) as exc:
-        gateway_main.main()
-
-    assert exc.value.code == 1
-    assert calls == [("migrate", "postgresql://gateway_app:pw@127.0.0.1:5432/gateway")]
-    captured = capsys.readouterr()
-    assert "[startup-migrate] FAILED: broken migration" in captured.err
-    assert "refusing to start server" in captured.err
-
-
-def test_serve_runs_startup_migration_before_starting_server(monkeypatch):
-    events = []
-
-    def ok_migrate(dsn):
-        events.append(("migrate", dsn))
-
-    class StubServer:
-        def __init__(self, internal_port):
-            events.append(("init", internal_port))
-
-        def run(self, sockets=None):
-            events.append(("run", len(sockets or [])))
-
-    monkeypatch.setenv("GATEWAY_DATABASE_URL", "postgresql://gateway_app:pw@127.0.0.1:5432/gateway")
-    monkeypatch.setattr(gateway_main, "migrate", ok_migrate)
-    monkeypatch.setattr(gateway_main, "GatewayServer", StubServer)
-    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "serve", "--host", "127.0.0.1", "--port", "0", "--internal-port", "0"])
+    monkeypatch.setenv("GATEWAY_DATABASE_URL", "postgresql://gateway_app@127.0.0.1:1/gateway")
+    monkeypatch.setattr(psycopg, "connect", refuse_connection)
+    monkeypatch.setattr(uvicorn.Server, "run", serve)
+    monkeypatch.setattr(sys, "argv", [
+        "publish-task-gateway-web-api", "serve", "--host", "127.0.0.1", "--port", "0", "--internal-port", "0",
+    ])
 
     gateway_main.main()
-
-    assert events[0] == ("migrate", "postgresql://gateway_app:pw@127.0.0.1:5432/gateway")
-    assert events[1][0] == "init"
-    assert events[2] == ("run", 2)
+    gateway_main.main()
+    assert listeners == [["127.0.0.1", "127.0.0.1"], ["127.0.0.1", "127.0.0.1"]]
 
 
 def test_global_batch_slot_preserves_active_and_historical_batches_across_rollback(gateway_env):

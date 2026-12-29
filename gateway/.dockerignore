@@ -2,5 +2,6 @@
 !k8s/Dockerfile
 !k8s/build-app.yaml
 !pyproject.toml
+!requirements.lock
 !sau_gateway/*.py
 !sau_gateway/alembic/**

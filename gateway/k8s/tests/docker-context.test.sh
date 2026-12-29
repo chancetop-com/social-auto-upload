@@ -34,6 +34,7 @@ cp "$GATEWAY_DIR/.dockerignore" "$CONTEXT/.dockerignore"
 CASES="$WORK/cases"
 cat > "$CASES" <<'CASES'
 yes pyproject.toml
+yes requirements.lock
 yes k8s/Dockerfile
 yes k8s/build-app.yaml
 yes sau_gateway/__init__.py

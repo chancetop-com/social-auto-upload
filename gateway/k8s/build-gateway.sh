@@ -4,19 +4,19 @@
 #
 # Runs one ACR task and publishes the final Gateway image.
 #
-# Usage:
-#   ./gateway/k8s/build-gateway.sh                    # single ACR build for HEAD
-#   ./gateway/k8s/build-gateway.sh <git_tag>          # explicit image tag
-#   ./gateway/k8s/build-gateway.sh --allow-dirty      # allow dirty tree (-dirty tag; skips :latest)
-#   ./gateway/k8s/build-gateway.sh --rebuild-cache    # build all stages with --no-cache --pull
-#   ./gateway/k8s/build-gateway.sh --local <image>    # push a locally built image
-#   ./gateway/k8s/build-gateway.sh --platform linux/amd64
+# Usage (substitute --namespace uat for UAT):
+#   ./gateway/k8s/build-gateway.sh --namespace dev                    # single ACR build for HEAD
+#   ./gateway/k8s/build-gateway.sh --namespace dev <git_tag>          # explicit image tag
+#   ./gateway/k8s/build-gateway.sh --namespace dev --allow-dirty      # allow dirty tree (-dirty tag; skips :latest)
+#   ./gateway/k8s/build-gateway.sh --namespace dev --rebuild-cache    # build all stages with --no-cache --pull
+#   ./gateway/k8s/build-gateway.sh --namespace dev --local <image>    # push a locally built image
+#   ./gateway/k8s/build-gateway.sh --namespace dev --platform linux/amd64
 #
 # Builds upload a snapshot taken after the worktree check (the resolved commit
 # for clean trees, tracked and non-ignored files for --allow-dirty).
 # --local and --rebuild-cache cannot be combined.
-# Set BUILD_ACR / BUILD_ACR_HOST to publish to another registry. Deployment is a
-# separate action: ./gateway/k8s/deploy-gateway.sh
+# Set BUILD_ACR / BUILD_ACR_HOST to publish to another registry. Use the Jenkins
+# gateway job for migration and deployment.
 # ============================================================
 set -euo pipefail
 
@@ -28,7 +28,7 @@ if [ -z "$REPO_ROOT" ]; then
   exit 2
 fi
 
-# The wrapper captures the exact published reference while keeping progress visible.
+# Jenkins captures the exact published reference while keeping progress visible.
 if [ "${GATEWAY_PRINT_PUBLISHED_IMAGE:-0}" = 1 ]; then
   exec 3>&1 1>&2
 fi
@@ -44,12 +44,17 @@ GATEWAY_DIR="$REPO_ROOT/gateway"
 LOCAL_MODE=0
 LOCAL_IMAGE=""
 GIT_TAG=""
+NAMESPACE=""
 ALLOW_DIRTY=0
 REBUILD_CACHE=0
 PLATFORM="${DOCKER_DEFAULT_PLATFORM:-$BUILD_CACHE_DEFAULT_PLATFORM}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --namespace)
+      [[ -n ${2:-} && $2 != -* ]] || { echo "--namespace needs a value" >&2; exit 2; }
+      NAMESPACE="$2"
+      shift ;;
     --local)
       LOCAL_MODE=1
       shift
@@ -103,12 +108,12 @@ if [ ! -d "$GATEWAY_DIR" ]; then
   echo "build-gateway: missing gateway directory: $GATEWAY_DIR" >&2
   exit 2
 fi
+IMAGE_NAME="$(build_cache_gateway_repository "$NAMESPACE")"
 build_cache_validate_inputs "$REPO_ROOT"
 
 build_cache_validate_platform "$PLATFORM" || exit $?
 
 ACR_NAME="${BUILD_ACR:-$BUILD_CACHE_ACR_NAME_DEFAULT}"
-IMAGE_NAME="$BUILD_CACHE_APP_REPO"
 
 # ------------------------------------------------------------
 # Resolve source state and the immutable tag before touching ACR.
@@ -126,14 +131,21 @@ else
   WORKTREE_STATE="$(build_cache_check_worktree "$REPO_ROOT" "$ALLOW_DIRTY")"
 fi
 
+if [[ -n "${SOURCE_SHA:-}" && ( "$SOURCE_COMMIT" != "$SOURCE_SHA" || "$WORKTREE_STATE" != clean ) ]]; then
+  echo "build-gateway: source does not match the selected clean SOURCE_SHA" >&2
+  exit 2
+fi
+
 if [ -z "$GIT_TAG" ]; then
-  GIT_TAG="$SOURCE_COMMIT"
+  if [ "$LOCAL_MODE" -eq 1 ]; then
+    GIT_TAG="$SOURCE_COMMIT"
+  else
+    GIT_TAG="$(git -C "$REPO_ROOT" rev-parse --short=7 "$SOURCE_COMMIT")"
+  fi
   if [ "$WORKTREE_STATE" = dirty ]; then GIT_TAG="$GIT_TAG-dirty"; fi
 fi
 build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
 
-PUSH_LATEST=1
-if [ "$WORKTREE_STATE" = dirty ] || [ "$GIT_TAG" = latest ]; then PUSH_LATEST=0; fi
 
 BUILD_TMP="$(mktemp -d)"
 CONTEXT_DIR=""
@@ -177,9 +189,6 @@ if [ "$LOCAL_MODE" -eq 1 ]; then
   echo " image    : $IMAGE_NAME:$GIT_TAG"
   echo " local    : $LOCAL_IMAGE"
   echo " commit   : $SOURCE_COMMIT ($WORKTREE_STATE)"
-  if [ "$PUSH_LATEST" -eq 0 ]; then
-    echo " latest   : skipped"
-  fi
   echo "============================================"
 
   az acr login --name "$ACR_NAME"
@@ -197,16 +206,12 @@ if [ "$LOCAL_MODE" -eq 1 ]; then
     exit 1
   fi
   tags=(--tag "$ACR_IMAGE")
-  if [ "$PUSH_LATEST" -eq 1 ]; then tags+=(--tag "$ACR_HOST/$IMAGE_NAME:latest"); fi
   docker buildx imagetools create --prefer-index=false "${tags[@]}" "$ACR_HOST/$IMAGE_NAME@$PUBLISHED_DIGEST"
 else
   task=(bash "$SCRIPT_DIR/lib/acr-run.sh" "$ACR_NAME" "$IMAGE_NAME" "$GIT_TAG" --platform "$PLATFORM"
     --file k8s/build-app.yaml --timeout 3600
     --set "revision=$SOURCE_COMMIT" --set "image=$ACR_IMAGE")
   if [ "$REBUILD_CACHE" -eq 1 ]; then task+=(--set refresh=force); fi
-  if [ "$PUSH_LATEST" -eq 1 ]; then
-    task+=(--set "latestImage=$ACR_HOST/$IMAGE_NAME:latest")
-  fi
   echo "Building $ACR_IMAGE"
   (cd "$CONTEXT_DIR" && exec "${task[@]}" .) > "$BUILD_TMP/acr.digest"
   PUBLISHED_DIGEST="$(cat "$BUILD_TMP/acr.digest")"

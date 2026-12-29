@@ -28,7 +28,13 @@
 # while an application image still references it.
 BUILD_CACHE_ACR_NAME_DEFAULT="FBRDevAcr"
 BUILD_CACHE_ACR_HOST_DEFAULT="fbrdevacr.azurecr.io"
-BUILD_CACHE_APP_REPO="app/publish-task-gateway-web-api"
+build_cache_gateway_repository() {
+  case "$1" in
+    dev) echo "app/publish-task-gateway-web-api" ;;
+    uat) echo "uat/app/publish-task-gateway-web-api" ;;
+    *) echo "Specify --namespace dev or --namespace uat." >&2; return 2 ;;
+  esac
+}
 
 BUILD_CACHE_LOCAL_APP_REPO="publish-task-gateway-candidate"
 BUILD_CACHE_LOCAL_DEPS_REPO="publish-task-gateway-deps"
@@ -39,11 +45,12 @@ BUILD_CACHE_GATEWAY_SUBDIR="gateway"
 # Required repository files for the Gateway build pipeline.
 BUILD_CACHE_REQUIRED_INPUTS=(
   gateway/pyproject.toml
+  gateway/requirements.lock
   gateway/.dockerignore
   gateway/sau_gateway/__init__.py
   gateway/sau_gateway/__main__.py
   gateway/sau_gateway/app.py
-  gateway/sau_gateway/provision.py
+  gateway/sau_gateway/database.py
   gateway/sau_gateway/alembic/env.py
   gateway/sau_gateway/alembic/script.py.mako
   gateway/k8s/Dockerfile
@@ -212,15 +219,17 @@ _build_cache_digest_before_stage() {
 build_cache_deps_hash() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local gateway="$repo_root/$BUILD_CACHE_GATEWAY_SUBDIR"
-  local pin pyproject dockerfile dockerignore payload digest
+  local pin pyproject lock dockerfile dockerignore payload digest
   pin="$(build_cache_python_pin "$repo_root")" || return 1
   pyproject="$(build_cache_sha256_file "$gateway/pyproject.toml")" || return 1
+  lock="$(build_cache_sha256_file "$gateway/requirements.lock")" || return 1
   dockerfile="$(_build_cache_digest_before_stage "$gateway/k8s/Dockerfile" package)" || return 1
   dockerignore="$(build_cache_sha256_file "$gateway/.dockerignore")" || return 1
   payload="gateway-deps-v1
 builder=classic
 python=$pin
 pyproject=$pyproject
+lock=$lock
 dockerfile=$dockerfile
 dockerignore=$dockerignore"
   digest="$(build_cache_sha256_string "$payload")" || return 1
@@ -431,13 +440,13 @@ build_cache_check_worktree() {
   printf 'dirty\n'
 }
 
-# Print the default immutable image tag: the full HEAD commit, with -dirty
+# Print the short source tag, with -dirty
 # appended when the worktree is dirty.
 build_cache_default_tag() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local allow_dirty="${2:-0}"
   local commit state tag
-  commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null)" || {
+  commit="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null)" || {
     echo "build-cache: not inside a git work tree: $repo_root" >&2
     return 2
   }
