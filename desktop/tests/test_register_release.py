@@ -17,7 +17,8 @@ import time
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "desktop/register-desktop-release.sh"
+# Run the same public contract through the operator's Home entry point too.
+SCRIPT = Path(os.environ.get("REGISTER_RELEASE_SCRIPT", ROOT / "desktop/register-desktop-release.sh"))
 RELEASE_ID = "11111111-2222-4333-8444-555555555555"
 
 pytestmark = pytest.mark.skipif(
@@ -121,7 +122,8 @@ def _start_gateway(sha: str, *, ready: bool = True, version: str = "0.1.0"):
     return server, requests_log
 
 
-def _fake_kubectl_server(case_dir: Path, pid_file: Path, log_file: Path, sha: str, *, ready_status: bool = True) -> str:
+def _fake_kubectl_server(case_dir: Path, pid_file: Path, log_file: Path, sha: str, *,
+                         ready_status: bool = True, release_id: str = RELEASE_ID) -> str:
     """Return a kubectl stub that serves a loopback Gateway on the forwarded port."""
     server_path = case_dir / "stub_gateway.py"
     server_path.write_text(
@@ -131,7 +133,7 @@ def _fake_kubectl_server(case_dir: Path, pid_file: Path, log_file: Path, sha: st
 
             port = int(sys.argv[1])
             sha = {sha!r}
-            release_id = {RELEASE_ID!r}
+            release_id = {release_id!r}
             log_path = {str(log_file)!r}
             ready_status = {ready_status!r}
 
@@ -194,18 +196,54 @@ def _fake_kubectl_server(case_dir: Path, pid_file: Path, log_file: Path, sha: st
     """
 
 
-def _run(bin_dir: Path, evidence: Path, *args: str) -> subprocess.CompletedProcess[str]:
+TARGET = ("--context", "fixture-dev", "--namespace", "dev")
+
+
+def _run(bin_dir: Path, evidence: Path, *args: str, target=TARGET) -> subprocess.CompletedProcess[str]:
     env = {
         "HOME": str(evidence.parent),
         "PATH": str(bin_dir),
     }
     return subprocess.run(
-        [str(bin_dir / "bash"), str(SCRIPT), "--sau", str(ROOT), "--ref", "HEAD", "--allow-unpushed", "--evidence", str(evidence), *args],
+        [str(bin_dir / "bash"), str(SCRIPT), "--sau", str(ROOT), "--ref", "HEAD", "--allow-unpushed", "--evidence", str(evidence), *target, *args],
         env=env,
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize("target", [(), ("--context", "fixture-uat"), ("--namespace", "uat")])
+def test_registration_never_infers_a_target(tmp_path, target):
+    called = tmp_path / "kubectl-called"
+    bin_dir = _make_bin(tmp_path, kubectl_body=f": > {shlex.quote(str(called))}\nexit 1\n")
+    result = _run(bin_dir, tmp_path / "evidence", "--watch", target=target)
+    assert result.returncode != 0 and not called.exists()
+    assert "--context" in result.stderr and "--namespace" in result.stderr
+
+
+def test_registration_retains_both_environment_receipts_even_for_the_same_revision(tmp_path):
+    evidence = tmp_path / "shared operator archive"
+    sha = _head_sha()
+    expected = []
+    for namespace, release_id in (("dev", RELEASE_ID), ("uat", "22222222-2222-4333-8444-555555555555")):
+        case = tmp_path / namespace
+        case.mkdir()
+        port, context = _free_port(), "fixture-" + namespace
+        # This simulated cluster routes only to its own private listener.
+        tunnel = _fake_kubectl_server(case, case / "pid", case / "requests", sha, release_id=release_id)
+        bin_dir = _make_bin(case, kubectl_body=f"""
+            [[ $2 == {context} && $4 == {namespace} && ${{@: -1}} == {port}:8081 ]] || exit 1
+            {tunnel}
+        """)
+        result = _run(bin_dir, evidence, "--port", str(port), "--close-forward",
+                      target=("--context", context, "--namespace", namespace))
+        assert result.returncode == 0, result.stderr
+        assert release_id in result.stdout and sha in result.stdout
+        expected.append({"context": context, "namespace": namespace, "releaseId": release_id,
+                         "revision": sha, "version": "0.1.0"})
+    records = [json.loads(line) for line in (evidence / "registrations.jsonl").read_text().splitlines()]
+    assert records == expected
 
 
 @pytest.mark.parametrize("flag", ["--sau", "--ref", "--context", "--namespace", "--port", "--evidence", "--timeout"])
@@ -233,8 +271,8 @@ def test_registration_refuses_a_listener_owned_by_another_process(tmp_path):
         trap 'exit 1' TERM
         wait "$listener"
     """)
-    res = _run(bin_dir, tmp_path / "evidence", "--namespace", "uat", "--context", "fixture-uat",
-               "--port", str(_free_port()), "--close-forward")
+    res = _run(bin_dir, tmp_path / "evidence", "--port", str(_free_port()), "--close-forward",
+               target=("--namespace", "uat", "--context", "fixture-uat"))
     assert res.returncode != 0
     assert "does not own the registration connection" in res.stderr
     assert "GET /health-check" in requests.read_text()
@@ -424,6 +462,7 @@ def test_watch_closes_owned_tunnel_on_sigint(tmp_path):
             "--ref",
             "HEAD",
             "--allow-unpushed",
+            *TARGET,
             "--evidence",
             str(evidence),
             "--port",

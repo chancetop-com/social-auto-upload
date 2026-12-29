@@ -169,7 +169,10 @@ def candidate_for(db, presence):
     if presence is None:  # Local mode
         join = ""
         seen = "m.last_seen"
-        eligible = seen
+        # A first install has no Worker yet. Once paired, both independent
+        # contact clocks must still be current, as in the Redis path below.
+        eligible = """CASE WHEN m.worker_session IS NULL THEN m.last_seen
+                           WHEN s.last_contact_at IS NOT NULL THEN least(m.last_seen, s.last_contact_at) END"""
         args = {}
     else:
         join = '''
@@ -468,7 +471,8 @@ def release_details(db, release_id, snapshot):
             node.update(online=False, workerOnline=False)
     online = [node for node in release["nodes"] if node["online"]]
     release["onlineReady"] = bool(
-        trusted and online and not release["pauseReason"] and all(n["ready"] for n in online)
+        trusted and online and not release["pauseReason"]
+        and all(n["ready"] and n["workerOnline"] for n in online)
     )
     return release
 

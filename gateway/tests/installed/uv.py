@@ -37,10 +37,12 @@ elif args[:2] == ["pip", "install"]:
             # Interrupt only this synthetic Supervisor at filesystem boundaries.
             (site / "switch_fault.pth").write_text("import switch_fault\n")
             shutil.copy(source / "cli/switch_fault.py", site)
+        version_file = source / "fixture-version"
+        version = version_file.read_text() if version_file.exists() else "0.1.0"
         for name in ("social-auto-upload", "social-media-worker"):
-            info = site / (name.replace("-", "_") + "-0.1.0.dist-info")
+            info = site / (name.replace("-", "_") + f"-{version}.dist-info")
             info.mkdir()
-            (info / "METADATA").write_text(f"Name: {name}\nVersion: 0.1.0\n")
+            (info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
         with (Path.home() / "installs").open("a") as f:
             print((source / "label").read_text(), file=f)
     else:

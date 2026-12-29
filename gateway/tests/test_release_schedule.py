@@ -1,5 +1,6 @@
 """Observe scheduling through two Gateway listeners and signed desktop requests."""
 from concurrent.futures import ThreadPoolExecutor
+import time
 from uuid import uuid4
 
 from gateway_fixture import MACHINES, desktop_auth, live_gateway, loopback_tls
@@ -58,6 +59,25 @@ def test_first_report_and_ready_drive_rollout_to_last_busy_machine(gateway):
     assert ready["phase"] == "ready"
     assert second["machineId"] == busy and second["phase"] == "assigned"
     assert second["target"] == "windows-x86_64"
+
+
+def test_next_batch_needs_a_new_worker_report_after_supervisor_only_reconnect(gateway, monkeypatch):
+    monkeypatch.setenv("GATEWAY_RELEASE_ONLINE_SECONDS", "1")
+    first, next_machine = MACHINES[:2]
+    worker(gateway, first)
+    release = register(gateway, manifest())
+    trial = {**release, **release["batches"][0]}
+    report = worker(gateway, next_machine)
+    time.sleep(1.1)
+    poll(gateway, next_machine, revision="0" * 40)
+    for phase in ("draining", "staging", "switched"):
+        assert progress(gateway, first, trial, phase)["active"]
+    sid = session(gateway, first, trial, "worker", releaseCheckConfigured=False)
+    assert progress(gateway, first, trial, "ready", sessionId=sid)["confirmed"]
+    assert [batch["phase"] for batch in batches(gateway, release)] == ["ready"]
+    post(gateway, "/session/report", report, next_machine)
+    _, second = batches(gateway, release)
+    assert second["machineId"] == next_machine and second["phase"] == "assigned"
 
 
 def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkeypatch):

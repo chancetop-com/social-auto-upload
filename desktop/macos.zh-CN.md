@@ -1,6 +1,6 @@
 # macOS 桌面发布节点
 
-使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的开发环境 Gateway 和共享的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的 Git 提交（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`），在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`，见下节。
+使用平时打开浏览器的 macOS 普通用户安装。桌面节点通过出站 HTTPS 连接 Gateway，登录桌面后才能接单。准备可写目录、可访问的目标环境 Gateway 和共享的客户端 ID、签名密钥。默认引导按本机芯片取得 Gateway 批准的 Git 提交（Apple 芯片为 `macos-arm64`，Intel 为 `macos-x86_64`），在本机用 `uv` 建立隔离 Python 环境并安装 worker 和配套 CLI，因此需预先安装 `git` 与 `uv`，见下节。
 
 ## 准备 git 与 uv
 
@@ -25,30 +25,57 @@ uv --version
 
 安装器先用 macOS 自带的 Perl 加载本安装的配置，再调用 uv 创建运行时。首次安装还需要联网，解释器从 GitHub 下载，依赖从 PyPI 取得（内网镜像用 `SAU_PIP_INDEX_URL` 指定，引导脚本会把它当作 `--default-index`）。需要离线预装时，在选定安装路径后执行 `UV_PYTHON_INSTALL_DIR="$INSTALL_ROOT/state/uv-python" uv python install --no-bin 3.11`。
 
+本次在 macOS 上使用隔离目录和本地网关演练，真实桌面与平台登录待现场核对。
+
+## 发布人登记桌面版本
+
+桌面发版独立于四个 Jenkins 任务。网关换镜像保留本环境的登记记录与已安装版本。以下是发布人在具备 Bash、Git、Python 3、kubectl、lsof、jq、curl 和转发权限的 **macOS 发布终端**执行的操作。桌面用户无需取得集群权限。选定一组，先核实集群别名、凭据和命名空间，再将相应变量设为正式仓库中已审核、桌面可拉取的 40 位完整提交号。两条命令都从当前工具版的 social-auto-upload 根目录运行。
+
+### 登记 DEV
+
+```bash
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace dev --ref "${DEV_SHA:?}" --watch
+```
+
+### 登记 UAT
+
+```bash
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --watch
+```
+
+记录输出的完整 `revision`、`version` 和 `releaseId`。DEV 记录见 `.release-evidence/registrations.jsonl`，UAT 记录见 `.release-evidence/uat/registrations.jsonl`。分别用回环端口 18081、18082 转发至本环境网关内部 8081。`--watch` 先校验就绪状态和登记连接的进程归属，随后观察批次并在退出时关闭隧道。只登记可改用 `--close-forward`。普通运行或 `--reuse-forward` 依赖操作者自备并核实的转发。遇到端口占用、隧道归属不符或环境不明时停止。Ctrl+C 只结束观察。隧道关闭后按[内网查询步骤](../gateway/README.md#observe-pause-and-recover)重新转发，用原 `releaseId` 查询，勿以变化中的分支名重新登记。
+
 ## 准备浏览器、窗口和安装包
 
 1. 用该用户安装比特浏览器或 AdsPower，打开 Local API 和 Token 鉴权。比特浏览器使用“复制 ID”取得窗口 ID，AdsPower 使用 Profile 的用户 ID。打开目标窗口，登录平台，核对头像、账号标识及商家归属，再关闭窗口。平台可选 `rednote`、`xiaohongshu`、`tiktok`、`instagram`。
 2. 从发布负责人取得引导脚本所属的完整 Git SHA（下面的 `REVISION`）。通过有读取权限的账号获取仓库脚本，例如 `git clone git@github.com:chancetop-com/social-auto-upload.git`，在该仓库执行 `git checkout --detach "$REVISION"`。也可以取得负责人分发的同一提交的 `desktop` 目录。
-3. 在浏览器用户的终端设置安装参数。以下示例使用 zsh；替换示例值。省略安装根目录参数时默认使用 `~/Library/Application Support/social-auto-upload`。
+3. 下列示例用于新装。已有安装沿用原根目录。每个环境单独准备安装目录、设备身份、测试账号和窗口，禁止复制另一套的 `state`。先在对应安装目录的 `state/.env` 私下配置同一个 `SAU_GATEWAY_URL`、本环境 `SAU_CLIENT_ID` 与 `SAU_CLIENT_SECRET`、只读 Git 访问（`SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`）、浏览器设置与自检目标。限制文件仅当前用户可读写，开启自动校时。终端覆盖配置文件，但登录任务不会继承全部终端变量。安装器只读取配置，缺少必填项会报错，安装和重启均不保存设置。
+4. 示例使用 `SAU_PROVIDERS=bitbrowser` 和 `BITBROWSER_API_KEY`。设 `SAU_RELEASE_CHECK_PROVIDER=bitbrowser`、`SAU_RELEASE_CHECK_PLATFORM=tiktok` 和对应窗口的 `SAU_RELEASE_CHECK_PROFILE`。使用 AdsPower 时相应改为 `adspower`、`ADSPOWER_API_KEY` 和其用户 ID。回环地址可用 `BITBROWSER_API_BASE` 或 `ADSPOWER_API_BASE` 指定。容量默认 1，可用 `WORKER_MAX_CONCURRENCY` 调整。
+5. 在仓库根目录选择下列一组。先设置该环境的窗口 ID 变量。省略网关可能默认连 DEV，两边都要显式设置。运行自检前按下节核对状态。
+
+### 安装 DEV
 
 ```zsh
-REVISION='替换为40位提交SHA'
-INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload"
-export SAU_PROVIDERS=bitbrowser
-export SAU_CLIENT_ID='替换为共享客户端小写 UUID'
-read -rs 'SAU_CLIENT_SECRET?共享 Base64 签名密钥：'; echo
-export SAU_CLIENT_SECRET
-# 同时使用两个浏览器时设置 SAU_PROVIDERS=bitbrowser,adspower
-export SAU_RELEASE_CHECK_PROVIDER=bitbrowser SAU_RELEASE_CHECK_PLATFORM=tiktok
-export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-dev"
+export SAU_GATEWAY_URL='https://publish-task-gateway-web-api.connexup-dev.net'
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+ctl="$INSTALL_ROOT/cli-service"
+"$ctl" status
+"$ctl" check --provider bitbrowser --profile-id "${DEV_WINDOW_ID:?}" --platform tiktok
 ```
 
-首次安装前请向负责人取得共享的 `SAU_CLIENT_ID` 和 Base64 签名密钥，开启系统自动校时。每台机器会自动持久化唯一 `state/machine-id` 和后端签发的 `state/session-token`。密钥轮换时由负责人更新登记，在本机导出新的 `SAU_CLIENT_SECRET` 后执行 `"$INSTALL_ROOT/cli-service" restart`。若本机此前安装过无 `x-session-token` 的旧版本，保留 `state` 目录重跑 `./desktop/bootstrap.sh --approved "$INSTALL_ROOT"`（或显式加 `--migrate`）即可排空旧 worker 并迁移。
+### 安装 UAT
 
-省略全部命令行参数使用默认目录从 Gateway 安装（需预先安装 `git` 与 `uv`，并配置只读 GitHub 凭据 `SAU_GIT_SSH_KEY` 或 `SAU_GITHUB_TOKEN`；仅配置 `SAU_GITHUB_TOKEN` 时自动使用 HTTPS 地址拉取）。发布负责人核验指定提交时，可执行 `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"`。
+```zsh
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-uat"
+export SAU_GATEWAY_URL='https://publish-task-gateway-web-api.connexup-uat.net'
+./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+ctl="$INSTALL_ROOT/cli-service"
+"$ctl" status
+"$ctl" check --provider bitbrowser --profile-id "${UAT_WINDOW_ID:?}" --platform tiktok
+```
 
-缺少选定提供方的 API Key 时，安装器在终端隐式输入。可预先导出 `BITBROWSER_API_KEY` 或 `ADSPOWER_API_KEY`。默认 Gateway 为 `https://publish-task-gateway-web-api.connexup-dev.net`；需要覆盖时在安装或重启前导出 `SAU_GATEWAY_URL`。两个 Local API 默认分别为本机 54345、50325 端口，可用 `BITBROWSER_API_BASE`、`ADSPOWER_API_BASE` 指定回环地址。容量默认 1，按机器实际能力设置 `WORKER_MAX_CONCURRENCY`。应用位于非标准位置时，把 `BITBROWSER_APP_PATH` 或 `ADSPOWER_APP_PATH` 设置为对应的绝对 `.app` 路径。
+每个安装自动维护独立设备和会话标识。全新隔离目录验证指定提交时用 `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"`，`REVISION` 必须为 40 位小写十六进制提交号。旧安装确需迁移时先保留状态，再用 `./desktop/bootstrap.sh --migrate --approved "$INSTALL_ROOT"`。日常升级使用托管批次。
 
 每次领取任务时，worker 默认从 25–30 秒中随机选取一个整秒数作为等待上限，也可固定为 1–30 秒。心跳间隔默认 30 秒（可设 1–59 秒），各浏览器独立刷新窗口清单，默认间隔 60 秒。可按[轮询与重试配置](README.md#worker-polling)在安装目录的 `state/.env` 中调整，重启 worker 后生效。执行 `restart` 时由终端传入的六项时间参数只覆盖本次启动，不写入配置文件。
 
@@ -56,20 +83,18 @@ export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
 
 安装命令验证提交并打印根目录和监督进程 PID。相同提交重复安装沿用同一服务。启动项位于 `~/Library/LaunchAgents/net.connexup.social-auto-upload.*.plist`，绑定当前图形登录会话。锁屏后节点继续工作；睡眠期间暂停，唤醒、联网后重新枚举窗口、上报容量，进程持续运行时沿用原会话。某个提供方晚启动时，其他已就绪的提供方可以先接单。
 
-```zsh
-ctl="$INSTALL_ROOT/cli-service"
-"$ctl" status
-"$ctl" check --provider bitbrowser --profile-id '复制的窗口ID' --platform tiktok
-```
+### 核对实际连接和回执
 
-`status` 输出 `release`、`revision`、`running`、`claimReady`、`activeCount`、`capacity`、`sessionId`、`lastExit` 和 `nextAttempt`。时间为 Unix 秒。自检调用配套 CLI 检查现有登录态，无素材和发布步骤。回执中确认 `cloudConnected=true`、`profileVisible=true`、`cliInvoked=true`、`platformLogin="valid"`。更换 AdsPower 时使用 `--provider adspower`。若 Local API 不可用，检查客户端、回环端口和 Key；若窗口不可见，核对所复制的 ID；若为 `verification-required`，打开目标窗口完成平台验证。`login-or-verification-required` 表示需按平台提示登录或完成验证，完成后重新自检。
+1. 在启动后和下次图形登录后各运行一次 `status`。比对 `gatewayOrigin` 与本环境完整 HTTPS 地址，该值来自正在运行的 worker。确认 `running=true`，空闲时 `claimReady=true`，`revision` 与登记的完整 SHA 一致，`release` 和 `cliRelease` 均为目标版本。目标或版本为空时先检查启动状态。旧版没有这些字段时通过网关报告核实。
+2. 请发布人通过选定环境的私网查询 `GET /internal/sessions/{sessionId}`。确认是该进程的 `mode=worker`、`online=true`、`preparedStarts=true`，比对安装目标、提交号、两项版本、更新时间及 `providers` 中可见的提供方与窗口 ID。到同环境 Postiz 核对商户工作区、绑定和平台，另一环境不能绑定同一窗口。两个网关不共享窗口租约。若两个安装能看到同一批窗口，请隔离浏览器用户或提供方配置后再开通。
+3. 只在允许自检的窗口运行 `check`。它使用独立会话，返回原 `workflowId` 和 `receipt`，不上传、不发帖。核对 `state=succeeded`、`cloudConnected=true`、`profileVisible=true`、`cliInvoked=true`、`platformLogin="valid"`。窗口不可见时核对 Local API、提供方及 ID，登录失效或需验证时先恢复该账号。回执不明时查原工作流，不能用发帖测试连通性。证据不得包含凭据、窗口详情或账号资料。
 
 ## 维护、升级和异常恢复
 
 ```zsh
 "$ctl" stop           # 排空并退出；下次图形登录自动启动
 "$ctl" start          # 在本次已登录会话启动
-"$ctl" restart        # 排空，保存本次配置，开启新会话
+"$ctl" restart        # 排空，重新读取配置，开启新会话
 "$ctl" disable        # 排空，持续禁用登录启动
 "$ctl" enable         # 恢复登录启动并立即启动
 "$ctl" restart --force
@@ -84,10 +109,11 @@ ctl="$INSTALL_ROOT/cli-service"
 
 ### macOS 启动应用与可移动卷
 
-在浏览器用户的图形桌面运行安装器。新装 QA 时，将安装根目录设置为外盘上的固定绝对路径：
+在浏览器用户的图形桌面运行安装器。新装 UAT 且已准备独立配置时，将安装根目录设置为外盘上的固定绝对路径：
 
 ```zsh
-INSTALL_ROOT="/Volumes/disk/social-media-auto-upload/qa/social-auto-upload"
+INSTALL_ROOT="/Volumes/disk/social-media-auto-upload/uat/social-auto-upload"
+export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
 "$INSTALL_ROOT/cli-service" status
 ```
@@ -102,38 +128,11 @@ INSTALL_ROOT="/Volumes/disk/social-media-auto-upload/qa/social-auto-upload"
 
 旧版外盘安装遇到 `xpcproxy ... file-write-create ... worker.log` 时，先确认 Gateway 已批准含本修复的桌面提交，再从该版本的源码目录执行 `./desktop/bootstrap.sh --migrate --approved "$INSTALL_ROOT"`。原安装已停用时，用 `"$INSTALL_ROOT/cli-service" enable` 恢复。若曾把同一安装的设备身份迁移到内置盘，切换回外盘前先停用内置盘副本。
 
-### 从 Gateway 首装和滚动升级
+### 分批升级、暂停和恢复
 
-升级时的浏览器登录态检查可选。worker 会用上次成功执行 `check` 保存的目标补全未设置的提供方、窗口 ID 和平台。能确定完整目标时，Gateway 要求该窗口的成功回执。如果仍缺少任一项，worker 会跳过浏览器检查，Gateway 仍会核实新会话、目标提交、配套 CLI 版本和发布能力。此时发布进度显示 `phase=ready`、`checkSkipped=true`、`checkWorkflowId=null`。
+- **首批**。全新目标可由首台参与验证。已有安装按网关指派逐台执行 `assigned → draining → staging → switched → ready`。先停止领取，等已有命令退出并尝试提交原回执，再校验配套程序、切换并开启新会话。目标完整时要求该窗口的自检回执。若缺少设置，worker 会尝试使用上次自检目标。`checkSkipped=true`、`checkWorkflowId=null` 表示未验证浏览器，需另跑自检。
+- **放行**。批次自动推进。要人工控制范围，在登记前先排空并停用后续组。放行前确认 `presenceStatus=ready`、本机 `online=true`、`workerOnline=true`、`lastContactAt` 和 `workerLastContactAt` 新鲜，核对新会话、实际版本和 `checkWorkflowId` 对应的成功回执。最终核对 `onlineReady=true` 和 `upgrade` 为空，离线机返场后单独复核。
+- **暂停**。在线状态未知或重建中、worker 心跳超过在线窗口（默认 90 秒）、环境不符、检查失败或 `pauseReason` 非空时，暂停后续登记、启用和相关派单。监督进程单独重连不足以放行。等新的完整报告和可靠索引恢复后再核对。检查 `validationDeadline`、`replacementFor` 和 `superseded`。切换中断时保留 `.versions` 与 `state`，原用户重新登录后查看 `status` 和 worker 日志。确认缺陷后网关暂停该版本，启动探测失败时启动器可恢复仍保留的上一套程序。
+- **已完成批次的人工恢复**。确认旧版兼容当前网关协议、任务和本地状态，先按原 `workflowId` 对账。已确认切换会清理旧副本。由发布人把上一版已验证的桌面源码、项目清单和依赖锁恢复为经审核的新提交，确认可拉取后按本页同一环境重新登记。记录原版、故障版、恢复版各自的完整 SHA 与 `releaseId`。直接重登旧 SHA 只返回已被取代的记录，无法激活旧版。按原批次方法验证恢复后的网关地址、两个版本、新会话、绑定和自检回执。首装无旧版或兼容性不明时保留现场并停止回退。不要覆盖安装目录、改网关、降库或重发结果未知的任务。
 
-如需在升级时确认登录态，首次安装前可按下例指定一个已登录、允许运维自检的窗口。
-
-```zsh
-export SAU_RELEASE_CHECK_PROVIDER=bitbrowser SAU_RELEASE_CHECK_PLATFORM=tiktok
-export SAU_RELEASE_CHECK_PROFILE='复制的窗口ID'
-./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
-"$INSTALL_ROOT/cli-service" status
-```
-
-首次安装直接从 GitHub 拉取所连 Gateway 已批准的 commit 并在本地 `uv` 虚拟环境中安装。全新环境首台可取得验证批次。根目录的 `state/machine-id` 与 `state/session-token` 保存本机自动生成的设备标识和后端签发的长期 `x-session-token`，关机返场、重启和升级沿用同一标识。不要把这两个文件复制到另一台桌面。以后每次登录或网络恢复会重新查询；收到批次后停止领新工作，等子进程退出并尝试原会话回执，然后核验提交、切换安装目录。新 worker 会话上报实际安装的提交。Gateway 确认该批次后继续下一台。
-
-发布负责人推荐用仓库脚本一条命令登记：它自动把网关内部端口 8081 转发到本机回环、等待 `/health-check` 就绪、登记提交并输出 `releaseId`，`--watch` 会盯着发布进度直到完成、暂停或被取代，然后自动关闭隧道（Ctrl+C 中断同样关闭）：
-
-```zsh
-bash desktop/register-desktop-release.sh --ref main --watch
-```
-
-脚本把 `RELEASE_ID` 和隧道地址写入 `.release-evidence/release.env`，之后在任意终端 `source .release-evidence/release.env` 即可复用。只登记不盯进度时，把 `--watch` 换成 `--close-forward`（自动开隧道、登记、自动关）。**不带任何开关时脚本不会自己开隧道**：它要求 `18081` 端口已有你自己开的转发（如 `kubectl --context FBRDevAKSCluster --namespace dev port-forward --address 127.0.0.1 service/publish-task-gateway-web-api 18081:8081`），只登记、不碰你的隧道。
-
-手动等价做法（隧道由自己转发并维护）：
-
-```zsh
-export SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081
-python3 desktop/release.py worker --ref main --watch
-RELEASE_ID='第一条输出中的 releaseId'
-python3 desktop/release.py status --release-id "$RELEASE_ID" --watch
-```
-
-无论哪条路径，最后都能查到目标 `revision`、各节点实际 SHA、`batches[].phase`、`validationDeadline` 和 `replacementFor`（脚本 `--watch` 结束后隧道已关，事后复查需重新转发并用 `release.py status` 查询，或先 `source .release-evidence/release.env` 再以 `--ref "$SAU_SHA" --watch` 重查原提交；不要在 `main` 推进后重跑 `--ref main`，否则会登记新版本）。失联超过期限后，即使只剩一台忙机，也先排空再接替。迟到回执进入原批次。包内 CLI 不能运行时，查看 `pauseReason`，修复并发布新的提交。`onlineReady=true` 表示当前在线节点全部通过。
-
-下载断网时保留现有程序并重试。切换遇断电，恢复后用原用户登录，稳定登录脚本会根据 `.versions` 中的提交记录启动完整镜像；已切换镜像不能启动时，恢复上一套并报告失败。等 `status` 的 `revision` 与目标一致、`upgrade` 为空并核对 Gateway 批次状态；确认后会删除 `.versions` 和旧程序。切换中请保留这些文件。若窗口登录失效，先在选定窗口恢复账号，若无回执请按既有工作流核对原发布结果。
+控制后续机器时，先执行 `"$ctl" disable`。确认没有在途任务且已离线后再登记。轮到该组时执行 `"$ctl" enable`，复查 `"$ctl" status` 和本环境的 `check`。

@@ -184,7 +184,10 @@ class Worker:
 
     def save_status(self):
         if self.generation and not self.self_check:
+            # Report the running process' origin, never a path or the status caller's settings.
+            address = urlsplit(self.settings.gateway)
             write(self.state / "worker.json", {"sessionId": self.session_id, "pid": os.getpid(),
+                  "gatewayOrigin": f"{address.scheme}://{address.netloc}", "cliRelease": self.cli_release,
                   "claimReady": bool(self.ready), "capacity": self.settings.capacity,
                   "active": len(self.active), "updatedAt": self.confirmed_at.wall if self.confirmed_at else 0})
 

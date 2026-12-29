@@ -28,50 +28,75 @@ Neither PATH edit is required. The bootstraps resolve `uv` from `SAU_UV_BIN`, th
 
 macOS loads the installation’s settings with the system Perl before invoking uv. Windows uses `uv run --no-project --script bootstrap_env.py` to load them. A fresh install downloads Python from GitHub and dependencies from PyPI or the configured `SAU_PIP_INDEX_URL`. To preinstall macOS Python for offline use, set `UV_PYTHON_INSTALL_DIR` to the same directory the installation will use and run `uv python install --no-bin 3.11`.
 
-```sh
-./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
-# or pin an explicit 40-char commit SHA:
-./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"
+## DEV and UAT releases
+
+The desktop consists of one matched `sau` and `social-media-worker` pair. Register it separately from the four Web and gateway Jenkins jobs. A gateway image rollout preserves registration and the installed revision. Use the [registration and observation procedure](../gateway/README.md#managed-desktop-releases) from the repository root on the authorized release workstation. Use Bash with lsof and a verified cluster context. Supply the reviewed full 40-character SHA. Run only the command for this release.
+
+```bash
+# DEV
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace dev --ref "${DEV_SHA:?}" --watch
+# UAT
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --watch
 ```
 
-```powershell
-& .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
-# or pin an explicit 40-char commit SHA:
-& .\desktop\bootstrap.ps1 -Revision $Revision -InstallRoot $InstallRoot
-```
-
-The stable launcher runs `program/runtime/bin/python` (macOS) or `program\runtime\Scripts\python.exe` (Windows) inside an isolated `uv` virtual environment and invokes `sau_worker.desktop`. Git credentials (`SAU_GITHUB_TOKEN`, `SAU_GIT_SSH_KEY`, `SAU_REPO_URL`) are stripped before launching browser/CLI child processes.
+Save `revision`, `version`, `releaseId`, context and namespace from the matching `registrations.jsonl`. DEV uses `.release-evidence/` and port 18081. UAT uses `.release-evidence/uat/` and port 18082. Only `--watch` or `--close-forward` creates a verified tunnel to port 8081 and closes it on exit. A caller-owned tunnel needs independent destination verification.
 
 ## Bootstrap and check
 
-Set `SAU_CLIENT_ID` (shared client UUID) and `SAU_CLIENT_SECRET` (shared Base64 signing key) on `cli-service`. Each desktop automatically generates a unique `state/machine-id` UUID and exchanges it at `POST /session` for a non-expiring `x-session-token` stored in `state/session-token`. On every start the worker sends the stored token with `{device_id, version}` so the Gateway refreshes it, replacing the local copy if the Gateway issues a new one. To rotate the shared key, update `GATEWAY_AUTH_SECRET_KEY` and run `cli-service restart` with the new key. The gateway checks signed requests against its clock, so enable automatic time synchronization. Select `SAU_PROVIDERS=bitbrowser`, `adspower`, or `bitbrowser,adspower`. The installer infers selected providers from the supplied keys when this variable is absent and defaults to BitBrowser on a new machine. Set each selected provider's `BITBROWSER_API_KEY` or `ADSPOWER_API_KEY` in the process environment or `<install root>/state/.env`; the installer only reads configuration and never writes it, so a missing key fails bootstrap with the variable name and the expected file. The corresponding `*_API_BASE` variables select a loopback URL. Use `WORKER_MAX_CONCURRENCY` to override the default capacity of one. `SAU_GATEWAY_URL` defaults to `https://publish-task-gateway-web-api.connexup-dev.net`. Configuration is read from `state/.env` and the process environment on every start, and the process environment takes precedence.
+Use [macOS](macos.zh-CN.md) or [Windows](windows.zh-CN.md) instructions for the interactive browser user. Each environment needs its own root, private configuration, machine identity, account and browser profiles. Keep existing roots for already-installed desktops. Never copy state between roots. In each root provision the persistent settings privately under `state/.env` before the first start. The installation reads that file and the environment, with process settings taking precedence. It does not prompt for missing keys or write settings. The native login job does not inherit the terminal's complete environment. A missing gateway setting can fall back to DEV. **Set the exact URL in both the installation configuration and the bootstrap terminal.**
 
-For an explicitly authorized development profile, set `SAU_DEV_CHROME_ALIASES` to the exact comma-separated test account aliases used by Postiz. Set it in the process environment or `<install root>/state/.env`; it is read on every start. A fresh Chrome-only installation can omit managed provider keys. On an existing installation, set `SAU_PROVIDERS` to an empty string to explicitly deselect previously configured managed providers. Set `SAU_DEV_CHROME_ALIASES` to an empty string to retire the aliases.
+- Supply the matching `SAU_CLIENT_ID` and `SAU_CLIENT_SECRET` references and enable clock synchronization. Each installation generates a device UUID and exchanges it at `POST /session` for its own token. Preserve the private state directory during upgrades.
+- Select `SAU_PROVIDERS=bitbrowser`, `adspower` or both separated by a comma. Provision the matching `BITBROWSER_API_KEY` or `ADSPOWER_API_KEY`. Their `*_API_BASE` settings accept loopback endpoints. The default capacity is one, adjustable via `WORKER_MAX_CONCURRENCY`.
+- Select an authorized isolated window for `SAU_RELEASE_CHECK_PROVIDER`, `SAU_RELEASE_CHECK_PROFILE` and `SAU_RELEASE_CHECK_PLATFORM`. Confirm the target merchant, provider, profile ID and platform separately in its own Postiz workspace. Gateways do not share lease data. Two workers with access to the same Local API may see the same profiles. Never bind one window in both environments.
+- On an explicitly authorized development installation, `SAU_DEV_CHROME_ALIASES` accepts exact comma-separated test aliases. An empty `SAU_PROVIDERS` disables managed providers. An empty alias list retires the development aliases.
 
+### DEV
 
 ```sh
+export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-dev.net
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-dev"
 ./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
-# migrate an existing pre-session-token installation while preserving state/:
-./desktop/bootstrap.sh --migrate --approved "$INSTALL_ROOT"
-"$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "$WINDOW_ID" --platform tiktok
+"$INSTALL_ROOT/cli-service" status
+"$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "${DEV_WINDOW_ID:?}" --platform tiktok
 ```
 
 ```powershell
+$env:SAU_GATEWAY_URL = 'https://publish-task-gateway-web-api.connexup-dev.net'
+$InstallRoot = Join-Path $env:LOCALAPPDATA 'social-auto-upload-dev'
 & .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
-# migrate an existing pre-session-token installation while preserving state\:
-& .\desktop\bootstrap.ps1 -Approved -Migrate -InstallRoot $InstallRoot
-& (Join-Path $InstallRoot 'cli-service.cmd') check --provider bitbrowser --profile-id $WindowId --platform tiktok
+$Ctl = Join-Path $InstallRoot 'cli-service.cmd'
+& $Ctl status
+& $Ctl check --provider bitbrowser --profile-id $DevWindowId --platform tiktok
 ```
 
-Omit the installation-root argument for `~/Library/Application Support/social-auto-upload` or `%LOCALAPPDATA%\social-auto-upload`. Both commands accept a root containing spaces. The stable launcher runs `program/runtime/bin/python` or `program\runtime\Scripts\python.exe` and invokes the installed CLI module by its private interpreter. The application writes CLI data under `state/cli`. It keeps operator-installed CLI executables and their data separate. Repeating `--approved` bootstrap for a modern installation reuses its worker, while legacy pre-session-token installs (or explicit `--migrate` / `-Migrate`) drain the old worker, preserve `state/`, exchange `x-session-token`, and switch atomically. Non-migrating pinned bootstrap rejects an occupied root containing a different revision. The managed upgrade flow owns routine release switches.
+### UAT
 
-For QA and UAT on the same desktop, install each worker in its own root and manage it with that root’s launcher. Each root runs one claiming worker. Set `SAU_GATEWAY_URL` for each installation. Two roots can also connect to the same Gateway.
+```sh
+export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net
+INSTALL_ROOT="$HOME/Library/Application Support/social-auto-upload-uat"
+./desktop/bootstrap.sh --approved "$INSTALL_ROOT"
+"$INSTALL_ROOT/cli-service" status
+"$INSTALL_ROOT/cli-service" check --provider bitbrowser --profile-id "${UAT_WINDOW_ID:?}" --platform tiktok
+```
 
-Every macOS installation runs a signed app from its own `launcher/` directory. Its logs, state and default uv downloads stay under the selected root. macOS keeps the login registration in the user’s LaunchAgents directory. On removable volumes grant the app access when prompted. See the [macOS login instructions](macos.zh-CN.md#macos-启动应用与可移动卷) for migration, permission recovery and login verification.
+```powershell
+$env:SAU_GATEWAY_URL = 'https://publish-task-gateway-web-api.connexup-uat.net'
+$InstallRoot = Join-Path $env:LOCALAPPDATA 'social-auto-upload-uat'
+& .\desktop\bootstrap.ps1 -Approved -InstallRoot $InstallRoot
+$Ctl = Join-Path $InstallRoot 'cli-service.cmd'
+& $Ctl status
+& $Ctl check --provider bitbrowser --profile-id $UatWindowId --platform tiktok
+```
 
-Bind QA and UAT to separate browser profiles and test accounts. When both workers use the same browser provider credentials and Local API, they report the same visible profiles. Each Gateway tracks profile leases in its own database, so two environments can assign work to the same profile if both bind it.
+### Verify and restore
 
-A successful bootstrap prints its install root and supervisor PID. See the [Windows](windows.zh-CN.md) and [macOS](macos.zh-CN.md) operator guides for login setup and maintenance. The self-check prints the Gateway occurrence, the selected profile and the receipt. A valid session reports `cloudConnected=true`, `profileVisible=true`, `cliInvoked=true` and `platformLogin="valid"`. An unavailable Local API prints the selected provider name on standard error. A hidden profile reports no CLI invocation. A login challenge reports `platformLogin="login-required"`. The self-check has no publish step.
+The stable launcher runs the installed interpreter in `program/runtime/bin/python` or `program\runtime\Scripts\python.exe`. CLI data stays under `state/cli`. For a separate clean-root pinned check use `./desktop/bootstrap.sh "$REVISION" "$INSTALL_ROOT"` or `& .\desktop\bootstrap.ps1 -Revision $Revision -InstallRoot $InstallRoot`. Normal pinned installation refuses to overwrite a different revision. A modern occupied root reuses its worker on approved bootstrap. Legacy installations may require `--migrate --approved` or `-Migrate -Approved`. Preserve state and use managed batches for normal upgrades.
+
+Compare `status` with the [private gateway lookup](../gateway/README.md#observe-pause-and-recover). The live process reports `gatewayOrigin`, the probed `cliRelease` and `sessionId`. Verify the origin, full `revision`, paired versions, matching `mode=worker` session, fresh contact and visible provider/profile at that exact gateway. Check again after login. The self-check uses a separate session, performs no upload or publish and must return `cloudConnected=true`, `profileVisible=true`, `cliInvoked=true` and `platformLogin="valid"`. Investigate Local API availability, visibility and login challenges before continuing.
+
+The gateway assigns one machine at a time. Drain and `disable` later groups before registering if a manual hold is needed. Check `presenceStatus=ready`, `online=true`, `workerOnline=true`, current reports, new worker session and the ready batch's check receipt before `enable` on the next group. A stale heartbeat, rebuilding index, missing receipt, `pauseReason` or unexpected destination requires a pause. A watcher exit cannot prove all machines are ready. For `checkSkipped=true` run and verify the separate check.
+
+An activation failure can restore the previous local pair. After confirmation, recover a verified compatible prior pair using a **new reviewed commit** with its earlier desktop tree and dependency lock. Register that new SHA in the same environment and save the new `releaseId`. An old superseded SHA only retrieves the original record. Recheck the target, installed pair, fresh session and check receipt. If compatibility is unknown, preserve the installation and stop. Reconcile outstanding receipts by original workflow ID without resubmitting.
 
 ## Worker polling
 
@@ -166,19 +191,29 @@ For a managed switch, wait for `stop` to exit successfully before replacing the 
 `desktop/bindings.py` calls the Postiz admin routes that create and retire browser profile bindings. Only a platform-operator (`isSuperAdmin`) session is accepted, and the organization must be enabled for the merchant first. `--profile` is the provider profile ID the desktop already reports through `POST /session/report`; compare `cli-service status` with the Gateway `GET /internal/sessions/{sessionId}` report, because the admin API accepts an unknown profile and nothing would ever claim it.
 
 ```sh
+# Set POSTIZ_ORIGIN to https://postiz.connexup-dev.net or https://postiz.connexup-uat.net for this installation.
 # session: --session-file, $POSTIZ_SESSION_FILE, or $POSTIZ_SESSION (the JWT)
-python3 desktop/bindings.py bind --org "$ORG" --merchant "$MERCHANT" \
+python3 desktop/bindings.py bind --url "${POSTIZ_ORIGIN:?}" --org "$ORG" --merchant "$MERCHANT" \
  --profile "$WINDOW_ID" --name "品牌运营" --enable-org # prompts for platforms
-python3 desktop/bindings.py bind --org "$ORG" --merchant "$MERCHANT" \
+python3 desktop/bindings.py bind --url "${POSTIZ_ORIGIN:?}" --org "$ORG" --merchant "$MERCHANT" \
  --profile "$WINDOW_ID" --name "品牌运营" --platforms tiktok,instagram
-python3 desktop/bindings.py unbind --org "$ORG" --binding-id "$BINDING_ID"
-python3 desktop/bindings.py disable --org "$ORG" --merchant "$MERCHANT"
+python3 desktop/bindings.py unbind --url "${POSTIZ_ORIGIN:?}" --org "$ORG" --binding-id "$BINDING_ID"
+python3 desktop/bindings.py disable --url "${POSTIZ_ORIGIN:?}" --org "$ORG" --merchant "$MERCHANT"
 ```
 
-The prompt lists `tiktok`, `instagram`, `rednote` and `xiaohongshu`; indices and names are both accepted. A repeated `bind` only renames the binding, a platform omitted from `--platforms` is retired, and `unbind` retires every channel of the binding at once. Occurrences that have not started fail with a revocation reason; an upload already started runs to completion. Use `--dry-run` to print the requests without sending them.
+The command checks the returned organization, provider, profile and active state. If any differ, stop and reconcile the target and binding before retrying. The API may already have applied the request.
+
+The prompt lists `tiktok`, `instagram`, `rednote` and `xiaohongshu`. Indices and names are both accepted. A repeated `bind` only renames the binding, a platform omitted from `--platforms` is retired, and `unbind` retires every channel of the binding at once. Occurrences that have not started fail with a revocation reason. An upload already started runs to completion. Use `--dry-run` to print the requests without sending them.
 
 ## Local verification
 
-Run `PYTHONPATH=cli-service python -m pytest -q desktop/tests cli-service/tests`. Set `SAU_TEST_PWSH` to a portable PowerShell executable if PowerShell is outside PATH. The Windows fixtures run the actual PowerShell Git/uv staging and root selection with synthetic Windows files. A Windows native runtime and interactive user session are required for a field install.
+Run the desktop drills on macOS only. Use isolated loopback PostgreSQL and Redis in each environment. Set `GATEWAY_TEST_DATABASE_URL` and `GATEWAY_TEST_REDIS_URL` for the DEV fixture, and `GATEWAY_TEST_UAT_DATABASE_URL` and `GATEWAY_TEST_UAT_REDIS_URL` for the distinct UAT fixture. With the gateway and worker test dependencies installed, run the following from the repository root.
+
+```sh
+PYTHONPATH=cli-service:gateway:. python3 -m pytest -q -rs desktop/tests/test_register_release.py desktop/tests/test_bindings.py
+PYTHONPATH=cli-service:gateway:. python3 -m pytest -q -rs gateway/tests/test_desktop_environments.py gateway/tests/test_release_presence.py gateway/tests/test_release_schedule.py
+```
+
+Set `REGISTER_RELEASE_SCRIPT` to the Home forwarding script to repeat the registration contract through that entry point. The dual fixture uses the real installer, supervisor, worker and gateway. It substitutes local Git, package installation, native login and browser CLI actions. Review Windows commands and paths statically. Windows execution is outside this macOS check.
 
 On an ARM64 or Intel Mac, set `SAU_TEST_DESKTOP_REVISION` to a 40-character commit SHA and run the Gateway process fixture from [the Gateway README](../gateway/README.md). With `SAU_TEST_PAIRED_CHECK=1`, `python -m pytest -q gateway/tests/test_paired_check.py` exercises two temporary browser users, default and space-containing roots, two installations per root, the actual private CLI, capacity and receipts through PostgreSQL, a local TLS Gateway and an offline provider/browser fixture. The fixture builds the selected revision with the same Git/uv bootstrap used in production. It stubs login registration and browser-app launch at the native command boundary. Its separate account lookup for the browser-sharing lock points to the synthetic user.

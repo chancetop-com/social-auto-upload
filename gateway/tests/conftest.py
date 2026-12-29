@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import os
 from uuid import uuid4
 
@@ -17,8 +18,8 @@ def dispatch_defaults(monkeypatch):
         monkeypatch.delenv("GATEWAY_" + option, raising=False)
 
 
-@pytest.fixture
-def gateway_env(monkeypatch):
+@contextmanager
+def gateway_database(monkeypatch):
     root = os.environ.get("GATEWAY_TEST_DATABASE_URL")
     if not root:
         pytest.skip("set GATEWAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -36,6 +37,17 @@ def gateway_env(monkeypatch):
     finally:
         with psycopg.connect(root, autocommit=True) as conn:
             conn.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+
+
+@pytest.fixture
+def gateway_env(monkeypatch):
+    with gateway_database(monkeypatch) as dsn:
+        yield dsn
+
+
+@pytest.fixture
+def another_gateway_database():
+    return gateway_database
 
 
 @pytest.fixture

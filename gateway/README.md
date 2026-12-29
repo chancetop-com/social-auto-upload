@@ -167,26 +167,57 @@ The paired CLI accepts positive numbers of seconds in `SAU_DOWNLOAD_CONNECT_SECO
 
 ## Managed desktop releases
 
-Run `alembic upgrade head` (automatically executed by `publish-task-gateway-web-api serve` or via `publish-task-gateway-web-api migrate`) to apply the bundled Gateway schema. PostgreSQL stores only release metadata, batches and validation receipts (no binary packages). From the canonical `chancetop-com/social-auto-upload` checkout, push the target commit and register its SHA through the private port (8081). The one-command wrapper validates the commit, waits for `/health-check`, registers it, and prints `releaseId`/`revision`; it saves `RELEASE_ID` and the tunnel URL to `.release-evidence/release.env`:
+Register the paired `sau` and `social-media-worker` from the current, trusted `chancetop-com/social-auto-upload` checkout. A desktop release uses its own full source commit. None of the four Jenkins jobs registers, installs or upgrades a desktop. A gateway image change keeps the installation pins, batch history and receipts in that environment's PostgreSQL database. The [gateway job](k8s/README.md) runs Alembic as `gateway_app` before the image change. `serve` never migrates. A desktop release needs neither an image change nor a database command.
 
-```sh
-bash desktop/register-desktop-release.sh --ref main --watch
+### Register one target
+
+Use a release workstation with Bash, Git, Python 3, jq, curl, kubectl, lsof and permission to forward the private Service port. Confirm the checkout, reviewed reference, environment credentials and cluster alias. Both examples use the shared FBR cluster name. Run just one block, verify the printed SHA before registering and ensure the desktop can fetch it from the official repository. Keep the current tool checkout when selecting an older commit via `--ref`. A legacy CLI requiring `--env dev` cannot register UAT.
+
+**DEV** · Desktop `SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-dev.net`
+
+```bash
+DEV_SHA=$(git rev-parse --verify --end-of-options "${DEV_DESKTOP_REF:?}^{commit}")
+printf '%s\n' "$DEV_SHA"
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace dev --ref "$DEV_SHA" --watch
 ```
 
-The wrapper only opens a tunnel with `--watch` or `--close-forward`. `--watch` watches the rollout until it is ready, paused or superseded, then closes the tunnel it opened (Ctrl+C does the same). `--close-forward` opens the tunnel for registration only and closes it on exit. A plain run (`--ref` alone) opens nothing: it expects a tunnel such as `127.0.0.1:18081 -> service/publish-task-gateway-web-api:8081` to already be listening, registers through it, and leaves it alone. Registration is idempotent — repeating the same revision and version returns the existing release, while the same revision under a different version returns HTTP 409. The target Gateway is whichever one the tunnel reaches (`--context`/`--namespace` select it), not anything in the release payload.
+**UAT** · Desktop `SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net`
 
-The manual equivalent, against a tunnel you opened and own yourself, is:
-
-```sh
-export SAU_RELEASE_GATEWAY_URL=http://127.0.0.1:18081
-python3 desktop/release.py worker --ref main --watch
-RELEASE_ID='<releaseId from the first JSON output>'
-python3 desktop/release.py status --release-id "$RELEASE_ID" --watch
+```bash
+UAT_SHA=$(git rev-parse --verify --end-of-options "${UAT_DESKTOP_REF:?}^{commit}")
+printf '%s\n' "$UAT_SHA"
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "$UAT_SHA" --watch
 ```
 
-Desktops pull the pinned Git commit directly into an isolated `uv` virtual environment using `desktop/requirements.lock` (`--require-hashes`) and `--no-deps` for `social-auto-upload` and `social-media-worker`, then run `_verify` and `release-host` atomic directory switching. `GATEWAY_RELEASE_DISCONNECT_SECONDS` defaults to 300 and `GATEWAY_RELEASE_ONLINE_SECONDS` defaults to 90. A confirmed defect pauses that release revision and fences restarted workers running that revision. Register a fixed commit to start another rollout batch.
+Both flags are required. The payload contains `revision` and `version`. Only the tunnel selects the actual environment. `--watch` opens loopback port 18081 for DEV or 18082 for UAT to `service/publish-task-gateway-web-api:8081`, checks readiness, verifies the registration socket belongs to its kubectl process, registers, then observes until ready, paused or superseded. `--close-forward` opens the tunnel for registration alone. They are mutually exclusive. The wrapper closes its own tunnel on exit, failure or Ctrl+C. Interrupting observation does not cancel an upgrade. Stop on a busy port or wrong owner. Choose a free `--port` after confirming the target.
 
-During validation the worker reports `releaseCheckConfigured` for its batch. A complete target from settings or a saved successful check requires a successful browser receipt. When the worker reports `false`, the Gateway can confirm the new session, revision, paired CLI and capabilities without a browser receipt. Release status then shows `checkSkipped=true` and `checkWorkflowId=null` for the ready batch. Workers that omit the field still require a successful receipt.
+A plain invocation or `--reuse-forward` uses a caller-owned listener. These modes cannot select or authenticate its destination and never stop it. Verify its process, context, namespace, service and port yourself before use. Avoid these modes for registration if in doubt.
+
+Record the full 40-character `revision`, `version`, returned `releaseId`, context and namespace. Each registration appends those fields to `registrations.jsonl` under `.release-evidence/` for DEV or `.release-evidence/uat/` for UAT. Use separate, private directories when overriding `--evidence`. The latest response and shell handle are `worker-release.json` and `release.env`. A saved URL cannot restore a closed tunnel. Keep credentials, raw logs, identities and browser details out of shared evidence. A retry with the exact same SHA and version returns the existing ID. A different version for that SHA returns HTTP 409.
+
+### Observe, pause and recover
+
+After a watch ends, start **one** foreground forward in a separate terminal. Confirm the bind succeeds. Match its port below, use the saved release ID and the running worker's `sessionId`, then Ctrl+C the foreground forward. These are read-only lookups.
+
+```bash
+# DEV
+kubectl --context FBRDevAKSCluster --namespace dev port-forward --address 127.0.0.1 service/publish-task-gateway-web-api 18081:8081
+# UAT
+kubectl --context FBRDevAKSCluster --namespace uat port-forward --address 127.0.0.1 service/publish-task-gateway-web-api 18082:8081
+```
+
+```bash
+# Select 18081 for DEV or 18082 for UAT in the querying shell.
+export SAU_RELEASE_GATEWAY_URL="http://127.0.0.1:${FORWARD_PORT:?}"
+python3 desktop/release.py status --release-id "${RELEASE_ID:?}"
+curl --noproxy '*' -fsS "$SAU_RELEASE_GATEWAY_URL/internal/sessions/${WORKER_SESSION_ID:?}" |
+  jq '{mode,online,reportedAt,lastContactAt,release,cliRelease,preparedStarts,installation}'
+```
+
+1. Use the [desktop guides](../desktop/README.md) for independent roots, persistent configuration and the isolated profile check. A clean first installation can validate the first target. The gateway serializes assignments, preferring idle machines. The supervisor drains work, stages the pinned Git tree with the hashed dependency lock, verifies both packages, switches and validates a new worker session. Track each batch through `assigned`, `draining`, `staging`, `switched` and `ready`. Check `validationDeadline` and `replacementFor` if a node disconnects. The default disconnect window is 300 seconds.
+2. Match `gatewayOrigin`, both versions, `revision`, `target` and worker session with the actual installation, gateway report and selected environment. Check provider and profile IDs locally in the report before binding. For a configured check, require a valid receipt for `checkWorkflowId`. With no configured or saved target, a worker can report `releaseCheckConfigured=false` and reach ready with `checkSkipped=true` and no workflow ID. Run the separate non-posting check in that case.
+3. Require `presenceStatus=ready`, both online flags true and fresh contact for the target pair. Stop expansion on unknown or rebuilding presence, an expired heartbeat, an unexpected target, missing receipt, `pauseReason` or `superseded=true`. The online window defaults to 90 seconds. Wait for fresh reports and check the active session. A supervisor alone cannot prove worker readiness. Verify `onlineReady=true` and recheck offline machines when they return. For manual staging, drain and `disable` later installations before registration, then `enable` the next group only after these checks. There is no pause button in the watcher.
+4. A confirmed defect pauses that revision. The release host can restore the previous pair when activation fails. After a confirmed switch, the previous directory may already be gone. Reposting an old superseded SHA only retrieves its old ID. To recover a verified, compatible pair, restore its desktop code, manifests and dependency lock in a **new reviewed commit**, register that full SHA in this environment and record its **new release ID**. Repeat the staged verification including a fresh session and check receipt. Stop if the previous software cannot resume current work, read local state or speak the gateway protocol. Reconcile uncertain outcomes by the original workflow ID without resubmitting.
 
 ### Release presence and recovery
 
@@ -201,6 +232,8 @@ Redis needs access to server and statistics information for restart and eviction
 If only one Gateway loses Redis while committing a replacement, PostgreSQL immediately denies the previous session new grants. A still-connected peer may acknowledge a cached heartbeat until its next successful shared schedule refresh (normally due after ten seconds and triggered by a request). The refresh checks the durable generation before renewing contact. Inventory, window lists and authorization check the current database binding independently. A heartbeat acknowledgment never grants work or permission to install.
 
 ### Local V3 cutover and rollback
+
+This historical schema drill is confined to disposable local fixtures. DEV and UAT desktop recovery uses the paired release procedure above and leaves the gateway schema unchanged.
 
 Use disposable loopback services, signed synthetic clients, local pinned releases and the recording CLI in the [recovery drill](../.scratch/gateway-release-presence/recovery.md). Keep the old Gateway and desktop sources available offline. Stop introducing releases and new work during each database handoff. Record the active batch, validation deadline, claimant, grant, result deadline and latest acknowledged receipt. Leave time to renew existing leases. If the gap would exceed a confirmed grant, finish or stop the command first.
 

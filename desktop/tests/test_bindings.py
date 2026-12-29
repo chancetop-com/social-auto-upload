@@ -1,3 +1,11 @@
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
 import pytest
 
 from desktop import bindings
@@ -7,6 +15,7 @@ class Recorder:
     """Stand-in for bindings.Postiz that records the routes it is asked for."""
 
     dry_run = False
+    org = "org-1"
 
     def __init__(self, *responses):
         self.admin = "/api/admin/browser-publishing/org-1"
@@ -164,6 +173,49 @@ def test_bind_rejects_a_response_that_describes_another_profile():
     with pytest.raises(ValueError, match="does not match"):
         bindings.bind(client, "window-1", "品牌运营", "bitbrowser", ["tiktok"],
             write=lambda line: None)
+
+
+def test_operator_binds_only_the_expected_workspace_provider_and_window(tmp_path):
+    class Admin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_PUT(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.requests.append((self.path, body["provider"], body["profileId"]))
+            reply = binding_response(organizationId=self.headers["showorg"], **{
+                key: body[key] for key in ("provider", "profileId")
+            })
+            reply.update(self.server.override)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+    def bind_to(admin, namespace):
+        return subprocess.run([
+            sys.executable, "-IB", Path(bindings.__file__), "bind", "--org", namespace + "-org",
+            "--merchant", namespace + "-merchant", "--provider", "bitbrowser",
+            "--profile", namespace + "-window", "--name", "Synthetic", "--platforms", "tiktok",
+            "--url", f"http://127.0.0.1:{admin.server_port}",
+        ], cwd=tmp_path, env={"HOME": str(tmp_path), "POSTIZ_SESSION": "fixture"},
+            capture_output=True, timeout=5, text=True)
+
+    with ExitStack() as stack:
+        admins = {}
+        for namespace in ("dev", "uat"):
+            admin = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Admin))
+            admin.requests, admin.override = [], {}
+            threading.Thread(target=admin.serve_forever, daemon=True).start()
+            stack.callback(admin.shutdown)
+            admins[namespace] = admin
+            assert bind_to(admin, namespace).returncode == 0
+        for namespace, admin in admins.items():
+            assert admin.requests == [(f"/api/admin/browser-publishing/{namespace}-org/bindings",
+                                       "bitbrowser", namespace + "-window")]
+        for mismatch in ({"organizationId": "dev-org"}, {"provider": "adspower"}, {"profileId": "dev-window"}):
+            admins["uat"].override = mismatch
+            result = bind_to(admins["uat"], "uat")
+            assert result.returncode != 0 and "BINDING_ID=" not in result.stdout
 
 
 def test_bind_rejects_a_response_without_the_requested_channel():

@@ -238,11 +238,9 @@ def bind(client, profile, name, provider, platforms, *, enable_org=False, mercha
     binding = client.request("PUT", client.admin + "/bindings", body)
     if client.dry_run:
         return None
-    if not binding.get("active") or binding.get("profileId") != body["profileId"]:
-        raise ValueError(
-            "the service returned a binding that does not match the request: "
-            + json.dumps(binding, ensure_ascii=False)
-        )
+    if (not binding.get("active") or binding.get("organizationId") != client.org
+            or binding.get("provider") != body["provider"] or binding.get("profileId") != body["profileId"]):
+        raise ValueError("the binding does not match the requested organization, provider and profile")
     binding_id = binding.get("id")
     channels = {
         row.get("providerIdentifier"): row.get("id") for row in binding.get("channels") or []

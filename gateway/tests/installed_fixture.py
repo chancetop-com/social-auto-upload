@@ -48,7 +48,8 @@ def build_source(repo):
     git("init", "-q")
     git("config", "user.name", "Rollout Test")
     git("config", "user.email", "rollout@example.test")
-    for name in ("pyproject.toml", "desktop/requirements.lock", "cli-service/pyproject.toml"):
+    for name in ("pyproject.toml", "desktop/requirements.lock", "desktop/release.py",
+                 "desktop/register-desktop-release.sh", "cli-service/pyproject.toml"):
         (repo / name).parent.mkdir(exist_ok=True)
         shutil.copy(ROOT / name, repo / name)
     (repo / "cli").mkdir()
@@ -245,9 +246,9 @@ class Fleet:
     def events(self, endpoint):
         return [row for row in self.trace if row["path"].endswith("/" + endpoint)]
 
-    def install(self, *, approved=False, heartbeat=None, gateway=None, check=True):
+    def install(self, *, approved=False, heartbeat=None, gateway=None, check=True, alias=None):
         index = len(self.nodes)
-        node = Desktop(self, MACHINES[index], f"desktop-{index}", (gateway or self.b).public.base_url)
+        node = Desktop(self, MACHINES[index], alias or f"desktop-{index}", (gateway or self.b).public.base_url)
         if not check:
             for key in ("PROVIDER", "PROFILE", "PLATFORM"):
                 del node.env["SAU_RELEASE_CHECK_" + key]

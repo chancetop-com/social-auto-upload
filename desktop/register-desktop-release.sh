@@ -19,13 +19,13 @@ poll=1
 
 usage() {
   cat >&2 <<USAGE
-Usage: bash desktop/register-desktop-release.sh [options]
+Usage: bash desktop/register-desktop-release.sh --context NAME --namespace NAME [options]
 
 Options:
  --sau PATH social-auto-upload checkout (default: the repository holding this script)
  --ref REF revision to register (default: HEAD)
- --context NAME kubectl context (default: FBRDevAKSCluster)
- --namespace NAME namespace (default: dev)
+ --context NAME kubectl context (required)
+ --namespace NAME namespace (required)
  --port PORT loopback port for the tunnel (default: 18081 for dev, 18082 otherwise)
  --evidence DIR directory for logs and JSON (default: \$sau/.release-evidence for dev, \$sau/.release-evidence/<namespace> otherwise)
  --timeout SECONDS wait for the tunnel and /health-check (default: ${timeout})
@@ -50,8 +50,8 @@ die() {
 
 sau=
 ref=HEAD
-context=FBRDevAKSCluster
-namespace=dev
+context=
+namespace=
 port=
 evidence=
 timeout=30
@@ -85,9 +85,9 @@ while (($#)); do
   shift
 done
 
+[[ -n $context && -n $namespace ]] || die "Specify both --context and --namespace explicitly"
 [[ $namespace =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
   die "Invalid --namespace (expected Kubernetes DNS label): $namespace"
-[[ -n $context ]] || die "--context must not be empty"
 if [[ -z $port ]]; then
   if [[ $namespace == dev ]]; then
     port=18081
@@ -334,13 +334,19 @@ else
   register_worker >"$response"
 fi
 
-jq -e --arg sha "$sha" 'select(.revision == $sha) | {releaseId, revision, version}' "$response" ||
+jq -e --arg sha "$sha" 'select(.revision == $sha) |
+  {releaseId, revision, version, presenceStatus, onlineReady, superseded, paused: (.pauseReason != null)}' "$response" ||
   die "Gateway returned a release whose revision is not $sha; see $response"
 
 release_id=$(jq -er '.releaseId' "$response")
 version=$(jq -er '.version' "$response")
 
 #7. Persist the handle so later steps and reopened shells can find it.
+# Keep the target and complete pin for every registration, even when a later
+# release replaces the convenient latest-response and shell files.
+jq -c --arg context "$context" --arg namespace "$namespace" \
+  '{context: $context, namespace: $namespace, releaseId, revision, version}' \
+  "$response" >>"$evidence/registrations.jsonl"
 {
   printf 'RELEASE_ID=%q\n' "$release_id"
   printf 'SAU_SHA=%q\n' "$sha"
@@ -368,9 +374,11 @@ else
   # already listening on --port belongs to the caller and stays open.
   printf 'Using the tunnel already listening on %s:%s; the caller owns it and it stays open.\n' "127.0.0.1" "$port"
 fi
-printf '\nNo target is approved yet: batches start empty, and each machine validates\n'
-printf 'its own target the first time it contacts the Gateway, so onlineReady\n'
-printf 'stays false until that happens.\n'
+if jq -e '.superseded' "$response" >/dev/null; then
+  printf 'This release was superseded. Looking it up does not restore its revision.\n'
+elif jq -e '.pauseReason' "$response" >/dev/null; then
+  printf 'This release is paused. Check the original batch before scheduling a recovery.\n'
+fi
 
 #8. Optionally watch in-process while the tunnel is still up. SAU_RELEASE_GATEWAY_URL
 # is already exported above. status --watch exits once the release is ready,

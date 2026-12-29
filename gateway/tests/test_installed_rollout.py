@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 import signal
+import subprocess
 import time
 from uuid import uuid4
 
@@ -15,6 +16,24 @@ from test_publish_api import postiz
 from test_release_notifications import summary_clock
 from test_release_schedule import worker
 from test_releases import poll, progress
+
+
+def test_status_matches_the_live_worker_even_in_a_shell_for_another_gateway(fleet):
+    fleet.release("v1")
+    node = fleet.install(approved=True)
+    session = node.await_ready("v1")
+    result = subprocess.check_output(
+        [node.root / "cli-service", "status"], cwd=node.home, text=True, timeout=10,
+        env={**node.env, "SAU_GATEWAY_URL": str(fleet.a.public.base_url)},
+    )
+    status = json.loads(result)
+    assert status["gatewayOrigin"] == str(fleet.b.public.base_url)
+    assert status["sessionId"] == session
+    report = fleet.b.internal.get("/internal/sessions/" + session).raise_for_status().json()
+    assert report["online"] and report["mode"] == "worker"
+    assert status["revision"] == report["installation"]["revision"] == fleet.pins["v1"]
+    assert status["release"] == report["release"] == "0.1.0"
+    assert status["cliRelease"] == report["cliRelease"] == "0.1.0"
 
 
 def test_first_install_without_a_worker_validates_then_stops_discovery(fleet):

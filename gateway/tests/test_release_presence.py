@@ -62,6 +62,12 @@ async def test_fresh_heartbeat_keeps_trial_eligible_beyond_snapshot_window(fast_
     assert status(api, release)["onlineReady"] is True
     await asyncio.sleep(1.05)
     assert status(api, release)["onlineReady"] is False
+    # An upgrade monitor can reconnect while its claiming process stays offline.
+    poll(api, machine, revision=trial["revision"])
+    current = status(api, release)
+    node, = current["nodes"]
+    assert node["online"] and not node["workerOnline"]
+    assert not current["onlineReady"]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("crosses_expiry", [False, True])

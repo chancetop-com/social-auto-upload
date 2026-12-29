@@ -216,6 +216,8 @@ def local_status(root):
     return {"upgrade": {k: upgrade.get(k) for k in ("releaseId","batchId","step","defect")} if upgrade else None,
             "root": str(root), "running": running, "enabled": enabled, "claimReady": bool(ready and active < capacity),
             "release": manifest.get("version"), "revision": manifest.get("revision"),
+            "gatewayOrigin": worker.get("gatewayOrigin") if worker_live else None,
+            "cliRelease": worker.get("cliRelease") if worker_live else None,
             "activeCount": active, "capacity": capacity,
             "pid": supervisor.get("pid") if running else None, "workerPid": supervisor.get("workerPid") if worker_live else None,
             "sessionId": worker.get("sessionId") if worker_live else None,
