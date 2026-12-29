@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import Engine, event
 
 from dispatch_fixture import dispatch
-from gateway_fixture import live_gateway
+from gateway_fixture import isolated_channel, live_gateway
 from test_presence import pulse, report
 from test_publish_api import postiz, video
 from test_release_schedule import register
@@ -73,7 +73,7 @@ async def test_assignment_during_preparation_lookup_wins_even_on_zero_wait(
         # Leave work in the queue so the final admission check needs the hint
         # even when the notification transport drops the event.
         dispatch.api.internal.post("/internal/preparations", json=offer("cache")).raise_for_status()
-        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:silent:" + uuid4().hex)
+        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("silent"))
     with live_gateway(tls=dispatch.tls) as publisher:
         with psycopg.connect(gateway_env) as lock:
             lock.execute("LOCK TABLE media_preparation IN ACCESS EXCLUSIVE MODE")
@@ -96,7 +96,7 @@ async def test_busy_worker_finds_missed_assignment_by_shared_expired_summary(dis
     nodes = [dispatch.worker("busy") for _ in range(5)]
     for node in nodes:
         await node.post("/session/report", report(node, freeSlots=0))
-    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:silent:" + uuid4().hex)
+    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("silent"))
     with live_gateway(tls=dispatch.tls) as silent:
         batch, = register(silent, manifest())["batches"]
     target, = [w for w in nodes if w.installation["machineId"] == batch["machineId"]]
@@ -160,7 +160,7 @@ async def test_resubscribing_gateway_republishes_a_silent_assignment(dispatch, m
         async with waiting(dispatch, claim(worker, 10)) as (poll,):
             disconnect()
             with monkeypatch.context() as isolated:
-                isolated.setenv("GATEWAY_REDIS_CHANNEL", "postiz:silent:" + uuid4().hex)
+                isolated.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("silent"))
                 with live_gateway(tls=dispatch.tls) as offline:
                     batch, = register(offline, manifest())["batches"]
             assert not poll.done()
@@ -202,7 +202,7 @@ async def test_commit_during_refresh_supersedes_an_old_result_or_failure(dispatc
 async def test_failed_refresh_backs_off_but_does_not_cache_an_empty_schedule(dispatch, summary_clock, monkeypatch):
     worker = dispatch.worker("busy")
     await worker.post("/session/report", report(worker, freeSlots=0))
-    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:silent:" + uuid4().hex)
+    monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("silent"))
     with live_gateway(tls=dispatch.tls) as silent:
         batch, = register(silent, manifest())["batches"]
     summary_clock(10)
@@ -233,7 +233,7 @@ async def test_shared_recovery_on_a_peer_reaches_a_silently_missed_poll(dispatch
         await target.post("/session/report", report(target))
         peer.public.post("/session/report", auth=auth, json=report(bystander, freeSlots=0)).raise_for_status()
         async with waiting(dispatch, claim(target, 10)) as (poll,):
-            monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:silent:" + uuid4().hex)
+            monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("silent"))
             with live_gateway(tls=dispatch.tls) as silent:
                 batch, = register(silent, manifest())["batches"]
             assert not poll.done()

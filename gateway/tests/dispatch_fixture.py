@@ -16,7 +16,7 @@ import redis
 from sqlalchemy import Engine, event
 from sqlalchemy.pool import QueuePool
 
-from gateway_fixture import credentials, live_gateway, loopback_tls
+from gateway_fixture import credentials, isolated_channel, live_gateway, loopback_tls
 from sau_worker import __version__
 from sau_worker.worker import Settings, Worker
 
@@ -151,7 +151,7 @@ async def dispatch_lab(monkeypatch, tmp_path):
     url = os.getenv("GATEWAY_TEST_REDIS_URL")
     if not url:
         pytest.skip("set GATEWAY_TEST_REDIS_URL for dispatch tests")
-    channel = "postiz:test:dispatch:" + uuid4().hex
+    channel = isolated_channel("dispatch")
     monkeypatch.setenv("GATEWAY_REDIS_URL", url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
     # Keep commands available when an experiment isolates the notification channel.

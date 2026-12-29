@@ -9,14 +9,13 @@ import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 from psycopg.conninfo import conninfo_to_dict
 import pytest
 import redis
 
 from desktop.tests.native_login_fixture import stub_commands
-from gateway_fixture import MACHINES, credentials, live_gateway, loopback_tls
+from gateway_fixture import MACHINES, credentials, isolated_channel, live_gateway, loopback_tls
 from interrupted_gateway import crash_gateway
 from sau_worker import volume_login
 from sau_worker.supervisor import local_status
@@ -264,6 +263,10 @@ class Fleet:
         postiz[1]["task"] = task
         self.a.internal.post("/internal/occurrences", json=task).raise_for_status()
 
+    def session(self, session_id):
+        response = self.a.internal.get("/internal/sessions/" + session_id)
+        return None if response.status_code == 404 else response.raise_for_status().json()
+
     def receipt(self, workflow):
         return self.a.internal.get("/internal/occurrences/" + workflow).raise_for_status().json()
 
@@ -292,7 +295,7 @@ def local_services():
 def fleet(tmp_path, monkeypatch, request):
     redis_url = local_services()
     request.getfixturevalue("gateway_env")  # Only create the schema after checking both endpoints.
-    channel = "postiz:test:rollout:" + uuid4().hex
+    channel = isolated_channel("rollout")
     monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", channel)
     monkeypatch.setenv("GATEWAY_PRESENCE_NAMESPACE", channel)

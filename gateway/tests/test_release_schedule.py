@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from gateway_fixture import MACHINES, desktop_auth, live_gateway, loopback_tls
+from gateway_fixture import MACHINES, desktop_auth, isolated_channel, live_gateway, loopback_tls
 from test_publish_api import claim, session_report, video
 from test_releases import TARGET, manifest, poll, post, progress, session
 
@@ -93,7 +93,7 @@ def test_ready_status_requires_more_than_discovery_and_claims(gateway_env, monke
         if not (url := os.getenv("GATEWAY_TEST_REDIS_URL")):
             pytest.skip("set GATEWAY_TEST_REDIS_URL for Redis presence")
         monkeypatch.setenv("GATEWAY_REDIS_URL", url)
-        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", "postiz:ready:" + uuid4().hex)
+        monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("ready"))
     with live_gateway() as api:
         machine = MACHINES[0]
         worker(api, machine)

@@ -12,7 +12,7 @@ import subprocess
 import socket
 import threading
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -23,6 +23,10 @@ from sau_worker.auth import GatewayAuth
 MACHINES = tuple(str(UUID(int=i)) for i in range(1, 9))
 SHARED_CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 SHARED_SECRET_KEY = base64.b64encode(b"gateway-fixture-shared-secret-32").decode()
+
+
+def isolated_channel(purpose, identifier=None):
+    return f"postiz:test:{purpose}:{identifier or uuid4().hex}"
 
 
 def credentials(machine=MACHINES[0]):

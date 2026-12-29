@@ -85,7 +85,8 @@ def verify(node, label, version):
     assert status["sessionId"] == session
     assert status["revision"] == node.lab.pins[label]
     assert status["release"] == status["cliRelease"] == version
-    report = node.lab.a.internal.get("/internal/sessions/" + session).raise_for_status().json()
+    report = node.lab.session(session)
+    assert report is not None
     assert report["online"] and report["mode"] == "worker" and report["preparedStarts"]
     assert report["installation"]["revision"] == node.lab.pins[label]
     assert report["release"] == report["cliRelease"] == version
@@ -144,7 +145,7 @@ def test_independent_desktop_rollout_and_compatible_recovery(environments):
         peer, peer_session, peer_release = installed[other]
         node, session, initial = installed[namespace]
         assert lab.a.internal.get("/internal/releases/" + peer_release["releaseId"]).status_code == 404
-        assert lab.a.internal.get("/internal/sessions/" + peer_session).status_code == 404
+        assert lab.session(peer_session) is None
         follower = lab.install(approved=True, alias=namespace + "-second", heartbeat=1)
         verify(follower, "v1", "0.1.0")
         wait_for(lambda: lab.status(initial)["onlineReady"])

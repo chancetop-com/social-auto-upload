@@ -23,6 +23,13 @@ CHANNEL = "postiz:publish-task-gateway-web-api:publish-task"
 SESSION = str(uuid4())
 
 
+def wait_until(condition, failure, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, failure
+        time.sleep(.01)
+
+
 @pytest.mark.parametrize("channel", [CHANNEL.removeprefix("postiz:"), "postiz:" + CHANNEL, "dev:old", ""])
 def test_gateway_rejects_ambiguous_channels_before_subscribing(monkeypatch, channel):
     monkeypatch.setenv("GATEWAY_REDIS_URL", "redis://127.0.0.1:1/0")
@@ -111,10 +118,7 @@ def test_a_missed_wakeup_and_expired_presence_do_not_lose_the_claim_or_receipt(
         assert original["leaseGrantId"] == grant["leaseGrantId"]
         assert original["state"] == "claimed" and original["sessionId"] == session
         assert original["task"] == task
-        deadline = time.monotonic() + 4
-        while server.exists(binding):
-            assert time.monotonic() < deadline
-            time.sleep(.025)
+        wait_until(lambda: not server.exists(binding), "Worker binding did not expire", timeout=4)
         pulse = {"sessionId": session, "snapshotVersion": 1, "heartbeatSeq": 1}
         assert gateway.public.post("/session/heartbeat", json=pulse).status_code == 409
     assert server.get(unrelated) == b"other" and server.ttl(unrelated) == -1
@@ -145,10 +149,7 @@ def test_a_remote_peer_receives_the_precise_wakeup_only_on_its_instance(
     metrics = Metrics()
     with live_gateway() as subscriber, live_gateway() as publisher, ExitStack() as stack:
         session = register(subscriber, actions=["check"])
-        deadline = time.monotonic() + 3
-        while server.pubsub_numsub(CHANNEL)[0][1] < 2:
-            assert time.monotonic() < deadline
-            time.sleep(.01)
+        wait_until(lambda: server.pubsub_numsub(CHANNEL)[0][1] >= 2, "Gateway peers did not subscribe")
         probes = [stack.enter_context(store.pubsub()) for _, store in instances]
         for probe in probes:
             probe.subscribe(CHANNEL, CHANNEL.removeprefix("postiz:"), "postiz:" + CHANNEL)
@@ -158,10 +159,7 @@ def test_a_remote_peer_receives_the_precise_wakeup_only_on_its_instance(
         with metrics.observe(), ThreadPoolExecutor(1) as pool:
             poll = pool.submit(subscriber.public.post, "/publish-task/claim",
                                json={"sessionId": session, "waitSeconds": 8})
-            deadline = time.monotonic() + 3
-            while not metrics.checks:
-                assert time.monotonic() < deadline
-                time.sleep(.01)
+            wait_until(lambda: metrics.checks, "Subscriber did not enter long polling")
             assert not metrics.woken
             task = {"workflowId": "event-" + str(index), "action": "check", "platform": "tiktok",
                     "provider": "local-chrome", "profileId": "operator-approved", "requiredCapability": "tiktok.check"}

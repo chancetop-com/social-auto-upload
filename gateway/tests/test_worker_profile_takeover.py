@@ -12,14 +12,13 @@ import subprocess
 import sys
 import threading
 import time
-from uuid import uuid4
 
 import httpx
 import pytest
 
 from sau_worker.worker import Settings, Worker
 from dispatch_fixture import dispatch
-from gateway_fixture import MACHINES, credentials, live_gateway, loopback_tls
+from gateway_fixture import MACHINES, credentials, isolated_channel, live_gateway, loopback_tls
 from test_profile_leases import enqueue_video
 from test_publish_api import postiz, video
 
@@ -149,7 +148,7 @@ class MobileNetwork(httpx.AsyncHTTPTransport):
 async def test_worker_renews_while_waiting_then_only_next_merchant_transfers(postiz, gateway_env, tmp_path, monkeypatch, refuse):
     if url := os.environ.get('GATEWAY_TEST_REDIS_URL'):
         monkeypatch.setenv('GATEWAY_REDIS_URL', url)
-        monkeypatch.setenv('GATEWAY_REDIS_CHANNEL', 'postiz:test:lease-takeover:' + uuid4().hex)
+        monkeypatch.setenv('GATEWAY_REDIS_CHANNEL', isolated_channel('lease-takeover'))
     monkeypatch.setenv('GATEWAY_PROFILE_RENEW_SECONDS', '1')
     monkeypatch.setenv('GATEWAY_PROFILE_LEASE_SECONDS', '8')
     script = paired_cli(tmp_path)

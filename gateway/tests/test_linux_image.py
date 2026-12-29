@@ -13,7 +13,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
-from gateway_fixture import SHARED_CLIENT_ID, SHARED_SECRET_KEY, desktop_auth, tls_ingress
+from gateway_fixture import SHARED_CLIENT_ID, SHARED_SECRET_KEY, desktop_auth, isolated_channel, tls_ingress
 
 
 @pytest.fixture
@@ -41,7 +41,7 @@ def image_fixture(tmp_path):
     args = ['-e', 'GATEWAY_DATABASE_URL', '-e', 'GATEWAY_AUTH_CLIENT_ID', '-e', 'GATEWAY_AUTH_SECRET_KEY']
     if os.environ.get('GATEWAY_TEST_IMAGE_REDIS_URL'):
         env.update(GATEWAY_REDIS_URL=os.environ['GATEWAY_TEST_IMAGE_REDIS_URL'],
-                   GATEWAY_REDIS_CHANNEL='postiz:test:publish-task-gateway-web-api:' + container)
+                   GATEWAY_REDIS_CHANNEL=isolated_channel('publish-task-gateway-web-api', container))
         args.extend(['-e', 'GATEWAY_REDIS_URL', '-e', 'GATEWAY_REDIS_CHANNEL'])
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}').format(sql.Identifier(owner), sql.Literal(password)))
