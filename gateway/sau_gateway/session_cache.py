@@ -13,12 +13,13 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 from redis.exceptions import RedisError
 
+from .redis_names import redis_channel
+
 
 class SessionCache:
     def __init__(self):
         url = os.environ.get("GATEWAY_REDIS_URL")
-        channel = os.environ.get("GATEWAY_REDIS_CHANNEL", "publish-task-gateway")
-        self.prefix = os.environ.get("GATEWAY_SESSION_CACHE_PREFIX", channel + ":session:")
+        self.prefix = redis_channel() + ":session:"
         self.ttl = int(os.environ.get("GATEWAY_SESSION_CACHE_SECONDS", 1800))
         if self.ttl < 0:
             raise ValueError("GATEWAY_SESSION_CACHE_SECONDS must not be negative")

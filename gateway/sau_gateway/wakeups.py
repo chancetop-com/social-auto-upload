@@ -15,6 +15,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from .deadlines import ExpiryTimers, has_urgent_work, urgent_candidates
+from .redis_names import redis_channel
 from .routing import Registry, UpgradeNotice
 
 
@@ -28,9 +29,7 @@ class Wakeups:
         self.healthy_rechecks = os.environ.get("GATEWAY_HEALTHY_RECHECKS", "0") != "0"
         self.shared = not self.healthy_rechecks and os.environ.get("GATEWAY_SHARED_RECHECKS", "1") == "1"
         url = os.environ.get("GATEWAY_REDIS_URL")
-        self.channel = os.environ.get("GATEWAY_REDIS_CHANNEL")
-        if url and not self.channel:
-            raise ValueError("Set GATEWAY_REDIS_CHANNEL to an environment-specific service channel")
+        self.channel = redis_channel()
         # Redis-py can reconnect inside its failure callback even with zero retries.
         # Surface the disconnect so this listener alone controls retry timing.
         self.redis = Redis.from_url(
