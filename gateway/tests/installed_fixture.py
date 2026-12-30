@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -22,9 +23,9 @@ from sau_worker.supervisor import local_status
 from test_publish_api import video
 from test_release_command import ROOT
 from test_release_schedule import register
-from test_releases import manifest
 
 
+VERSIONS = {"v1": "7.4.1", "v2": "7.5.0"}
 STUBS = Path(__file__).with_name("installed")
 GIT = {"GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
@@ -47,13 +48,13 @@ def build_source(repo):
     git("init", "-q")
     git("config", "user.name", "Rollout Test")
     git("config", "user.email", "rollout@example.test")
-    for name in ("pyproject.toml", "desktop/requirements.lock", "desktop/release.py",
+    for name in ("desktop/requirements.lock", "desktop/release.py",
                  "desktop/register-desktop-release.sh", "cli-service/pyproject.toml"):
         (repo / name).parent.mkdir(exist_ok=True)
         shutil.copy(ROOT / name, repo / name)
     (repo / "cli").mkdir()
     pins = {}
-    for label in ("v1", "v2"):
+    for label, version in VERSIONS.items():
         worker = repo / "cli-service/sau_worker"
         if worker.is_dir():
             shutil.rmtree(worker)
@@ -63,7 +64,14 @@ def build_source(repo):
                 shutil.copy(file, worker)
         shutil.copy(STUBS / "switch_fault.py", repo / "cli")
         (repo / "label").write_text(label)
-        (repo / "cli/sau_cli.py").write_text((STUBS / "cli.py").read_text().replace("__REVISION__", label))
+        (repo / "fixture-version").write_text(version)
+        cli = (STUBS / "cli.py").read_text().replace("__REVISION__", label)
+        (repo / "cli/sau_cli.py").write_text(cli.replace("__VERSION__", version))
+        for name, field in (("pyproject.toml", "version"), ("cli-service/sau_worker/__init__.py", "__version__")):
+            source, updates = re.subn(rf"^{field}\s*=.*$", f'{field} = "{version}"',
+                                     (ROOT / name).read_text(), flags=re.MULTILINE)
+            assert updates == 1, f"expected one {field} declaration in {name}"
+            (repo / name).write_text(source)
         git("add", ".")
         git("commit", "-qm", label)
         pins[label] = git("rev-parse", "HEAD")
@@ -271,7 +279,7 @@ class Fleet:
         return self.a.internal.get("/internal/occurrences/" + workflow).raise_for_status().json()
 
     def release(self, label):
-        return register(self.a, manifest(self.pins[label]))
+        return register(self.a, {"revision": self.pins[label], "version": VERSIONS[label]})
 
     def status(self, release):
         response = self.a.internal.get("/internal/releases/" + release["releaseId"])

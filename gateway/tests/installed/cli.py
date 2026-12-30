@@ -29,7 +29,7 @@ while hold.exists():
     time.sleep(.03)
 
 if action == "--version":
-    print("sau 0.1.0")
+    print("sau __VERSION__")
 elif action == "check":
     print("valid")
 elif action == "upload-video":

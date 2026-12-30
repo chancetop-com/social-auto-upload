@@ -18,10 +18,15 @@ from test_release_schedule import worker
 from test_releases import poll, progress
 
 
-def test_status_matches_the_live_worker_even_in_a_shell_for_another_gateway(fleet):
-    fleet.release("v1")
+@pytest.mark.parametrize("label", ["v1", "v2"])
+def test_status_matches_the_live_worker_even_in_a_shell_for_another_gateway(fleet, label):
+    first = fleet.release("v1")
+    release = first
+    if label == "v2":
+        release = fleet.release("v2")
+        assert release["version"] != first["version"]
     node = fleet.install(approved=True)
-    session = node.await_ready("v1")
+    session = node.await_ready(label)
     result = subprocess.check_output(
         [node.root / "cli-service", "status"], cwd=node.home, text=True, timeout=10,
         env={**node.env, "SAU_GATEWAY_URL": str(fleet.a.public.base_url)},
@@ -31,9 +36,9 @@ def test_status_matches_the_live_worker_even_in_a_shell_for_another_gateway(flee
     assert status["sessionId"] == session
     report = fleet.b.internal.get("/internal/sessions/" + session).raise_for_status().json()
     assert report["online"] and report["mode"] == "worker"
-    assert status["revision"] == report["installation"]["revision"] == fleet.pins["v1"]
-    assert status["release"] == report["release"] == "0.1.0"
-    assert status["cliRelease"] == report["cliRelease"] == "0.1.0"
+    assert status["revision"] == report["installation"]["revision"] == fleet.pins[label]
+    assert status["release"] == report["release"] == release["version"]
+    assert status["cliRelease"] == report["cliRelease"] == release["version"]
 
 
 def test_first_install_without_a_worker_validates_then_stops_discovery(fleet):
