@@ -1,48 +1,55 @@
 """Compatible gateway replacement with disposable storage and signed loopback workers."""
 import asyncio
 from contextlib import asynccontextmanager
+from io import BytesIO
 import json
 import multiprocessing
+import os
+from pathlib import Path
 import signal
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from uuid import uuid4
+from zipfile import ZipFile
 
 import httpx
 import pytest
 
 from dispatch_fixture import dispatch
-from sau_gateway.__main__ import GatewayServer
+from retiring_gateway_process import serve
 from test_profile_leases import enqueue_check
 from test_publish_api import postiz, video
 from test_recovery import wait_until_cutoff
 from test_worker_profile_takeover import paired_cli, provider_api, wait_for_file
 
 
-def serve(public, private, tls):
-    """Inject real SIGTERM at the HTTP boundary, just before admitting a tagged request."""
-    server = GatewayServer(private.getsockname()[1])
-    server.config.ssl_certfile, server.config.ssl_keyfile = map(str, tls)
-    server.config.access_log = False
-    app = server.config.app
+COMPATIBLE_REVISION = "47d6cf5c9b7223d7d46155402a7e4105cf5c5740"
 
-    async def receive_request(scope, receive, send):
-        if (b"x-test-retire", b"1") in scope.get("headers", ()):
-            signal.raise_signal(signal.SIGTERM)
-        await app(scope, receive, send)
 
-    server.config.app = receive_request
-    server.run(sockets=[public, private])
+@pytest.fixture(params=[None, COMPATIBLE_REVISION], ids=["current", "compatible-47d6cf5c"])
+def retiring_source(request, tmp_path):
+    if not request.param:
+        return None
+    # Load only the previously reviewed gateway package, never a live checkout.
+    tree = subprocess.check_output(
+        ["git", "--no-replace-objects", "archive", "--format=zip", request.param,
+         "--", ":(glob)gateway/sau_gateway/**/*.py"],
+        cwd=Path(__file__).resolve().parents[2], env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    with ZipFile(BytesIO(tree)) as source:
+        source.extractall(tmp_path)
+    return tmp_path / "gateway"
 
 
 @asynccontextmanager
-async def retiring_gateway(tls):
+async def retiring_gateway(tls, source=None):
     # Uvicorn installs signal handlers only in the main thread of a process.
     with socket.create_server(("127.0.0.1", 0)) as public, socket.create_server(("127.0.0.1", 0)) as private:
         urls = [f"https://127.0.0.1:{s.getsockname()[1]}" for s in (public, private)]
-        child = multiprocessing.get_context("spawn").Process(target=serve, args=(public, private, tls))
+        child = multiprocessing.get_context("spawn").Process(target=serve, args=(public, private, tls, source))
         child.start()
     try:
         async with httpx.AsyncClient(verify=ssl.create_default_context(cafile=tls[0]), trust_env=False) as client:
@@ -157,7 +164,7 @@ def short_intervals(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_active_command_renews_on_replacement_and_settles_once_after_lost_ack(
-        short_intervals, postiz, dispatch, tmp_path, gateway_env):
+        short_intervals, postiz, dispatch, tmp_path, gateway_env, retiring_source):
     api = dispatch.api.internal
     renewed = asyncio.Event()
     receipts = []
@@ -185,7 +192,7 @@ async def test_active_command_renews_on_replacement_and_settles_once_after_lost_
         owner.settings.cli = (sys.executable, str(paired_cli(tmp_path)), "A")
         running = None
         try:
-            async with retiring_gateway(dispatch.tls) as (retiring, client):
+            async with retiring_gateway(dispatch.tls, retiring_source) as (retiring, client):
                 owner.settings.gateway, owner.client = retiring, client
                 await owner.report()
                 task = dict(video("series/42"), provider="bitbrowser", profileId="shared")
@@ -199,7 +206,12 @@ async def test_active_command_renews_on_replacement_and_settles_once_after_lost_
                 response = await client.post(
                     retiring + "/publish-task/claim", headers={"x-test-retire": "1"},
                     auth=owner.settings.auth, json={"sessionId": owner.session_id, "waitSeconds": 0})
-                assert response.status_code == 503
+                if retiring_source and response.status_code == 200:
+                    # The previous server may finish a poll before its shutdown
+                    # callback runs. It must not assign any new work.
+                    assert response.json()["task"] is None
+                else:
+                    assert response.status_code == 503
 
             await owner.report_session()
             await asyncio.wait_for(renewed.wait(), 5)
