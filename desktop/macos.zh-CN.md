@@ -40,8 +40,10 @@ bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace 
 ### 登记 UAT
 
 ```bash
-bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --watch
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --close-forward
 ```
+
+首台安装先用 `--close-forward` 登记，保存回执后再安装并核实自检与批次。没有在线设备时，`--watch` 会持续等待。已有设备升级可用 `--watch`。登记前先查询网关的 Pod 命名空间，登记和观察时再逐次核对。无法确认或目标不符时停止，同名命名空间仍需人工核实所属集群。
 
 记录输出的完整 `revision`、`version` 和 `releaseId`。DEV 记录见 `.release-evidence/registrations.jsonl`，UAT 记录见 `.release-evidence/uat/registrations.jsonl`。分别用回环端口 18081、18082 转发至本环境网关内部 8081。`--watch` 先校验就绪状态和登记连接的进程归属，随后观察批次并在退出时关闭隧道。只登记可改用 `--close-forward`。普通运行或 `--reuse-forward` 依赖操作者自备并核实的转发。遇到端口占用、隧道归属不符或环境不明时停止。Ctrl+C 只结束观察。隧道关闭后按[内网查询步骤](../gateway/README.md#observe-pause-and-recover)重新转发，用原 `releaseId` 查询，勿以变化中的分支名重新登记。
 
@@ -132,7 +134,7 @@ export SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-uat.net
 
 - **首批**。全新目标可由首台参与验证。已有安装按网关指派逐台执行 `assigned → draining → staging → switched → ready`。先停止领取，等已有命令退出并尝试提交原回执，再校验配套程序、切换并开启新会话。目标完整时要求该窗口的自检回执。若缺少设置，worker 会尝试使用上次自检目标。`checkSkipped=true`、`checkWorkflowId=null` 表示未验证浏览器，需另跑自检。
 - **放行**。批次自动推进。要人工控制范围，在登记前先排空并停用后续组。放行前确认 `presenceStatus=ready`、本机 `online=true`、`workerOnline=true`、`workerConfirmed=true`（新报告或已确认的心跳）、`lastContactAt` 和 `workerLastContactAt` 新鲜，核对新会话、实际版本和 `checkWorkflowId` 对应的成功回执。最终核对 `onlineReady=true` 和 `upgrade` 为空，离线机返场后单独复核。
-- **暂停**。在线状态未知或重建中、worker 心跳超过在线窗口（默认 90 秒）、环境不符、检查失败或 `pauseReason` 非空时，暂停后续登记、启用和相关派单。监督进程单独重连不足以放行。等新的完整报告和可靠索引恢复后再核对。检查 `validationDeadline`、`replacementFor` 和 `superseded`。切换中断时保留 `.versions` 与 `state`，原用户重新登录后查看 `status` 和 worker 日志。确认缺陷后网关暂停该版本，启动探测失败时启动器可恢复仍保留的上一套程序。
+- **暂停**。在线状态未知或重建中、worker 心跳超过在线窗口（默认 90 秒）、环境不符、检查失败或 `pauseReason` 非空时，暂停后续登记、启用和相关派单。撤销后须由新 Worker 会话完整上报，监督进程单独重连不足以放行。已就绪批次在重启后仍须具备配套版本、启动准备状态和同平台的自检、视频及图文能力。等新的完整报告和可靠索引恢复后再核对。检查 `validationDeadline`、`replacementFor` 和 `superseded`。切换中断时保留 `.versions` 与 `state`，原用户重新登录后查看 `status` 和 worker 日志。确认缺陷后网关暂停该版本，启动探测失败时启动器可恢复仍保留的上一套程序。
 - **已完成批次的人工恢复**。确认旧版兼容当前网关协议、任务和本地状态，先按原 `workflowId` 对账。已确认切换会清理旧副本。由发布人把上一版已验证的桌面源码、项目清单和依赖锁恢复为经审核的新提交，确认可拉取后按本页同一环境重新登记。记录原版、故障版、恢复版各自的完整 SHA 与 `releaseId`。直接重登旧 SHA 只返回已被取代的记录，无法激活旧版。按原批次方法验证恢复后的网关地址、两个版本、新会话、绑定和自检回执。首装无旧版或兼容性不明时保留现场并停止回退。不要覆盖安装目录、改网关、降库或重发结果未知的任务。
 
 控制后续机器时，先执行 `"$ctl" disable`。确认没有在途任务且已离线后再登记。轮到该组时执行 `"$ctl" enable`，复查 `"$ctl" status` 和本环境的 `check`。

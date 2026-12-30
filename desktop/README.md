@@ -36,10 +36,10 @@ The desktop consists of one matched `sau` and `social-media-worker` pair. Regist
 # DEV
 bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace dev --ref "${DEV_SHA:?}" --watch
 # UAT
-bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --watch
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "${UAT_SHA:?}" --close-forward
 ```
 
-Save `revision`, `version`, `releaseId`, context and namespace from the matching `registrations.jsonl`. DEV uses `.release-evidence/` and port 18081. UAT uses `.release-evidence/uat/` and port 18082. Only `--watch` or `--close-forward` creates a verified tunnel to port 8081 and closes it on exit. A caller-owned tunnel needs independent destination verification.
+For a first installation register with `--close-forward` before bootstrap. With no online installation, `--watch` cannot finish normally. The current tool checks the gateway Pod namespace before registration and on each scoped request. Verify the cluster and selected forward separately. Save `revision`, `version`, `releaseId`, context and namespace from the matching `registrations.jsonl`. DEV uses `.release-evidence/` and port 18081. UAT uses `.release-evidence/uat/` and port 18082. Only `--watch` or `--close-forward` creates a verified tunnel to port 8081 and closes it on exit. A caller-owned tunnel needs independent destination verification.
 
 ## Bootstrap and check
 

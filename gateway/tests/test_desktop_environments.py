@@ -34,6 +34,7 @@ def prepare_source(lab):
 @pytest.fixture
 def environments(tmp_path, monkeypatch, fleet, another_gateway_database):
     with ExitStack() as cleanup:
+        monkeypatch.setenv("GATEWAY_RELEASE_NAMESPACE", "dev")
         dev_admin = cleanup.enter_context(live_gateway())
         with monkeypatch.context() as other:
             for resource in ("DATABASE", "REDIS"):
@@ -48,6 +49,7 @@ def environments(tmp_path, monkeypatch, fleet, another_gateway_database):
             directory = tmp_path / "uat"
             directory.mkdir()
             uat = Fleet(directory, cleanup, None)
+            other.setenv("GATEWAY_RELEASE_NAMESPACE", "uat")
             uat_admin = cleanup.enter_context(live_gateway())
         yield {"dev": (fleet, dev_admin), "uat": (uat, uat_admin)}
 

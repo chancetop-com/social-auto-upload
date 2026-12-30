@@ -66,10 +66,10 @@ def _make_bin(tmp_path: Path, *, kubectl_body: str | None = None) -> Path:
     return bin_dir
 
 
-def _start_gateway(*, conflict=False):
+def _start_gateway(*, namespace="dev", conflict=False):
     requests_log = []
     server = gateway_server(0, RELEASE_ID, lambda method, path: requests_log.append((method, path)),
-                            conflict=conflict)
+                            namespace=namespace, conflict=conflict)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, requests_log
 
@@ -82,7 +82,7 @@ def _fake_kubectl_server(pid_file, log_file, *, ready_status=True, release_id=RE
         echo "$$" > {shlex.quote(str(pid_file))}
         port_arg="${{@: -1}}"
         local_port="${{port_arg%%:*}}"
-        exec python3 {shlex.quote(str(script))} "$local_port" {args}
+        exec python3 {shlex.quote(str(script))} "$local_port" {args} "$4"
     """
 
 
@@ -110,6 +110,29 @@ def test_registration_never_infers_a_target(tmp_path, target):
     result = _run(bin_dir, tmp_path / "evidence", "--watch", target=target)
     assert result.returncode != 0 and not called.exists()
     assert "--context" in result.stderr and "--namespace" in result.stderr
+
+
+@pytest.mark.parametrize("namespace", ["development", "uatt", "prod"])
+def test_unknown_namespace_never_opens_a_tunnel(tmp_path, namespace):
+    called = tmp_path / "kubectl-called"
+    bin_dir = _make_bin(tmp_path, kubectl_body=f": > {shlex.quote(str(called))}\nexit 1\n")
+    result = _run(bin_dir, tmp_path / "evidence", "--close-forward",
+                  target=("--context", "local", "--namespace", namespace))
+    assert result.returncode != 0 and not called.exists()
+    assert "--namespace" in result.stderr
+
+
+@pytest.mark.parametrize("namespace", ["dev", None])
+def test_mismatched_or_unidentified_listener_receives_no_registration(tmp_path, namespace):
+    gateway, requests = _start_gateway(namespace=namespace)
+    try:
+        result = _run(_make_bin(tmp_path), tmp_path / "evidence", "--port", str(gateway.server_port),
+                      target=("--context", "fixture-uat", "--namespace", "uat"))
+        assert result.returncode != 0
+        assert not any(method == "POST" for method, _ in requests)
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
 
 
 def test_registration_retains_both_environment_receipts_even_for_the_same_revision(tmp_path):
@@ -142,7 +165,7 @@ def test_rejected_registration_keeps_the_last_successful_receipt(tmp_path):
     evidence = tmp_path / "archive"
     bin_dir = _make_bin(tmp_path)
     for namespace in ("dev", "uat"):
-        gateway, _ = _start_gateway(conflict=namespace == "uat")
+        gateway, _ = _start_gateway(namespace=namespace, conflict=namespace == "uat")
         try:
             result = _run(bin_dir, evidence, "--reuse-forward", "--port", str(gateway.server_port),
                           target=("--context", "fixture-" + namespace, "--namespace", namespace))
@@ -233,15 +256,15 @@ def test_plain_run_and_watch_reuse_forward_work_without_kubectl(tmp_path):
 
         plain = _run(bin_dir, evidence, "--port", str(port))
         assert plain.returncode == 0, plain.stderr
-        assert ("POST", "/internal/releases") in reqs
-        assert all(path != f"/internal/releases/{RELEASE_ID}" for _, path in reqs)
+        assert ("POST", "/internal/namespaces/dev/releases") in reqs
+        assert all(path != f"/internal/namespaces/dev/releases/{RELEASE_ID}" for _, path in reqs)
         assert legacy_pid.exists()
 
         reqs.clear()
         reused = _run(bin_dir, evidence, "--port", str(port), "--watch", "--reuse-forward")
         assert reused.returncode == 0, reused.stderr
-        assert ("POST", "/internal/releases") in reqs
-        assert ("GET", f"/internal/releases/{RELEASE_ID}") in reqs
+        assert ("POST", "/internal/namespaces/dev/releases") in reqs
+        assert ("GET", f"/internal/namespaces/dev/releases/{RELEASE_ID}") in reqs
         assert legacy_pid.exists()
     finally:
         server.shutdown()
@@ -324,8 +347,8 @@ def test_watch_and_close_forward_open_use_and_close_tunnel(tmp_path):
         assert not _pid_alive(pid)
 
         logged = req_log.read_text(encoding="utf-8").splitlines()
-        assert "POST /internal/releases" in logged
-        has_status = f"GET /internal/releases/{RELEASE_ID}" in logged
+        assert "POST /internal/namespaces/dev/releases" in logged
+        has_status = f"GET /internal/namespaces/dev/releases/{RELEASE_ID}" in logged
         assert has_status is expect_status_get
 
 
@@ -367,7 +390,7 @@ def test_watch_closes_owned_tunnel_on_sigint(tmp_path):
     try:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if req_log.exists() and f"GET /internal/releases/{RELEASE_ID}" in req_log.read_text(encoding="utf-8"):
+            if req_log.exists() and f"GET /internal/namespaces/dev/releases/{RELEASE_ID}" in req_log.read_text(encoding="utf-8"):
                 break
             assert proc.poll() is None, proc.stderr.read()
             time.sleep(0.05)

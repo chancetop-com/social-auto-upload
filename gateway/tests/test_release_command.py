@@ -39,3 +39,43 @@ def test_selected_commit_registration_and_status_after_terminal_exit(gateway_env
         again = run(env, "status", "--release-id", summary["releaseId"])
         assert again.returncode == 0, again.stderr
         assert json.loads(again.stdout)["revision"] == summary["revision"]
+
+
+def test_registration_checks_the_peer_before_superseding_either_environment(
+        gateway_env, another_gateway_database, monkeypatch, tmp_path):
+    from test_releases import manifest
+
+    script = ROOT / "desktop/register-desktop-release.sh"
+    evidence = tmp_path / "archive"
+
+    def register(api, expected, *flags, ref="HEAD"):
+        return subprocess.run([
+            "/bin/bash", script, "--ref", ref, "--allow-unpushed",
+            "--context", "local-" + expected, "--namespace", expected, *flags,
+            "--port", str(api.internal.base_url.port), "--evidence", evidence,
+        ], env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+            text=True, capture_output=True, timeout=15)
+
+    monkeypatch.setenv("GATEWAY_RELEASE_NAMESPACE", "dev")
+    with live_gateway() as dev, monkeypatch.context() as other:
+        other.setenv("GATEWAY_RELEASE_NAMESPACE", "uat")
+        with another_gateway_database(other), live_gateway() as uat:
+            for name, api in (("dev", dev), ("uat", uat)):
+                result = register(api, name)
+                assert result.returncode == 0, result.stderr
+            archive = evidence / "registrations.jsonl"
+            before = archive.read_text()
+            dev_id, uat_id = [json.loads(line)["releaseId"] for line in before.splitlines()]
+            assert dev_id != uat_id
+            for name, api, own_id, other_id in (("uat", dev, dev_id, uat_id), ("dev", uat, uat_id, dev_id)):
+                for flags in ([], ["--reuse-forward"]):
+                    result = register(api, name, *flags, ref="HEAD~1")
+                    assert result.returncode != 0 and "namespace does not match" in result.stderr
+                # A socket could now reach the wrong Gateway even after the preflight.
+                for path in ("/internal/releases", f"/internal/namespaces/{name}/releases"):
+                    assert api.internal.post(path, json=manifest()).status_code == 409
+                assert api.internal.get(f"/internal/namespaces/{name}/releases/{own_id}").status_code == 409
+                assert api.internal.get("/internal/releases/" + other_id).status_code == 404
+                assert not api.internal.get("/internal/releases/" + own_id).raise_for_status().json()["superseded"]
+            assert register(dev, "uatt").returncode != 0
+            assert archive.read_text() == before

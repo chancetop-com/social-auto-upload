@@ -656,7 +656,36 @@ class Rollout:
 
 
 def register(desktop, internal, store):
+    # Capture the Pod identity once. A new connection can land on a
+    # different listener after preflight, so every scoped request checks it.
+    namespace = os.environ.get("GATEWAY_RELEASE_NAMESPACE")
+
+    @internal.get("/internal/release-target")
+    def release_target():
+        if namespace not in ("dev", "uat"):
+            raise HTTPException(503, "Gateway release namespace is unavailable")
+        return {"namespace": namespace}
+
+    def check_target(expected):
+        if release_target()["namespace"] != expected:
+            raise HTTPException(409, "Unexpected gateway release namespace")
+
+    @internal.post("/internal/namespaces/{expected}/releases")
+    def register_target(expected: str, release: NewRelease):
+        check_target(expected)
+        return {**create(release), "namespace": namespace}
+
+    @internal.get("/internal/namespaces/{expected}/releases/{release_id}")
+    def target_status(expected: str, release_id: UUID):
+        check_target(expected)
+        return {**details(store, release_id), "namespace": namespace}
+
     @internal.post("/internal/releases")
+    def register_standalone(release: NewRelease):
+        if namespace is not None:
+            raise HTTPException(409, "Select the gateway release namespace")
+        return create(release)
+
     def create(release: NewRelease):
         with store.connect() as db:
             current_lock(db)

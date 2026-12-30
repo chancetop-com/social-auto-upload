@@ -175,7 +175,7 @@ Register the paired `sau` and `social-media-worker` from the current, trusted `c
 
 ### Register one target
 
-Use a release workstation with Bash, Git, Python 3, jq, curl, kubectl, lsof and permission to forward the private Service port. Confirm the checkout, reviewed reference, environment credentials and cluster alias. Both examples use the shared FBR cluster name. Run just one block, verify the printed SHA before registering and ensure the desktop can fetch it from the official repository. Keep the current tool checkout when selecting an older commit via `--ref`. A legacy CLI requiring `--env dev` cannot register UAT.
+Use a release workstation with Bash, Git, Python 3, jq, curl, kubectl, lsof and permission to forward the private Service port. Confirm the checkout, reviewed reference, environment credentials and cluster alias. Both examples use the shared FBR cluster name. Run just one block, verify the printed SHA before registering and ensure the desktop can fetch it from the official repository. Keep the current tool checkout when selecting an older commit via `--ref`. Use the updated gateway and registration tool together. A previous gateway has no namespaced registration API.
 
 **DEV** · Desktop `SAU_GATEWAY_URL=https://publish-task-gateway-web-api.connexup-dev.net`
 
@@ -190,12 +190,14 @@ bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace 
 ```bash
 UAT_SHA=$(git rev-parse --verify --end-of-options "${UAT_DESKTOP_REF:?}^{commit}")
 printf '%s\n' "$UAT_SHA"
-bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "$UAT_SHA" --watch
+bash desktop/register-desktop-release.sh --context FBRDevAKSCluster --namespace uat --ref "$UAT_SHA" --close-forward
 ```
 
-Both flags are required. The payload contains `revision` and `version`. Only the tunnel selects the actual environment. `--watch` opens loopback port 18081 for DEV or 18082 for UAT to `service/publish-task-gateway-web-api:8081`, checks readiness, verifies the registration socket belongs to its kubectl process, registers, then observes until ready, paused or superseded. `--close-forward` opens the tunnel for registration alone. They are mutually exclusive. The wrapper closes its own tunnel on exit, failure or Ctrl+C. Interrupting observation does not cancel an upgrade. Stop on a busy port or wrong owner. Choose a free `--port` after confirming the target.
+For the first desktop, use `--close-forward`, save the receipt and install the first machine before observing. With zero machines, `onlineReady` stays false. Use `--watch` for subsequent rollouts.
 
-A plain invocation or `--reuse-forward` uses a caller-owned listener. These modes cannot select or authenticate its destination and never stop it. Verify its process, context, namespace, service and port yourself before use. Avoid these modes for registration if in doubt.
+Specify both context and namespace. The gateway takes `GATEWAY_RELEASE_NAMESPACE` from Pod `metadata.namespace`. The tool checks `GET /internal/release-target` before registration and uses `/internal/namespaces/{namespace}/releases` for registration and observation. Each request checks the namespace again. The payload contains `revision` and `version`. A missing or wrong identity stops registration. Unscoped registration is available only for standalone gateways without this setting. `--watch` opens loopback port 18081 for DEV or 18082 for UAT to `service/publish-task-gateway-web-api:8081`, checks readiness, verifies the registration socket belongs to its kubectl process, registers, then observes until ready, paused or superseded. `--close-forward` opens the tunnel for registration alone. They are mutually exclusive. The wrapper closes its own tunnel on exit, failure or Ctrl+C. Interrupting observation does not cancel an upgrade. Stop on a busy port or wrong owner. Choose a free `--port` after confirming the target.
+
+A plain invocation or `--reuse-forward` uses a caller-owned listener. They check the namespace and never stop the tunnel. The namespace alone cannot prove cluster identity. Verify the process, context, namespace, service and port yourself before use. Avoid these modes for registration if in doubt.
 
 Record the full 40-character `revision`, `version`, returned `releaseId`, context and namespace. Each registration appends those fields to `registrations.jsonl` under `.release-evidence/` for DEV or `.release-evidence/uat/` for UAT. Use separate, private directories when overriding `--evidence`. The latest response and shell handle are `worker-release.json` and `release.env`. A saved URL cannot restore a closed tunnel. Keep credentials, raw logs, identities and browser details out of shared evidence. A retry with the exact same SHA and version returns the existing ID. A different version for that SHA returns HTTP 409.
 
@@ -211,9 +213,9 @@ kubectl --context FBRDevAKSCluster --namespace uat port-forward --address 127.0.
 ```
 
 ```bash
-# Select 18081 for DEV or 18082 for UAT in the querying shell.
+# Set SAU_RELEASE_NAMESPACE=dev and FORWARD_PORT=18081, or uat and 18082.
 export SAU_RELEASE_GATEWAY_URL="http://127.0.0.1:${FORWARD_PORT:?}"
-python3 desktop/release.py status --release-id "${RELEASE_ID:?}"
+python3 desktop/release.py status --namespace "${SAU_RELEASE_NAMESPACE:?}" --release-id "${RELEASE_ID:?}"
 curl --noproxy '*' -fsS "$SAU_RELEASE_GATEWAY_URL/internal/sessions/${WORKER_SESSION_ID:?}" |
   jq '{mode,online,reportedAt,lastContactAt,release,cliRelease,preparedStarts,installation}'
 ```

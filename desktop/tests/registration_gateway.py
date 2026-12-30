@@ -7,8 +7,9 @@ import signal
 import sys
 
 
-def gateway_server(port, release_id, record, *, online_ready=True, conflict=False):
+def gateway_server(port, release_id, record, *, namespace="dev", online_ready=True, conflict=False):
     release = {}
+    releases = f"/internal/namespaces/{namespace}/releases"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -26,14 +27,16 @@ def gateway_server(port, release_id, record, *, online_ready=True, conflict=Fals
             record("GET", self.path)
             if self.path == "/health-check":
                 self.reply(200, {"status": "ready"})
-            elif release and self.path == f"/internal/releases/{release_id}":
+            elif self.path == "/internal/release-target":
+                self.reply(200, {"namespace": namespace})
+            elif release and self.path == f"{releases}/{release_id}":
                 self.reply(200, {**release, "onlineReady": online_ready})
             else:
                 self.reply(404, {})
 
         def do_POST(self):
             record("POST", self.path)
-            if self.path != "/internal/releases":
+            if self.path != releases:
                 return self.reply(404, {})
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -47,7 +50,7 @@ def gateway_server(port, release_id, record, *, online_ready=True, conflict=Fals
                 return self.reply(422, {})
             if conflict or (release and release["revision"] == revision and release["version"] != version):
                 return self.reply(409, {"detail": "Revision already pinned to another manifest"})
-            release.update(releaseId=release_id, revision=revision, version=version,
+            release.update(namespace=namespace, releaseId=release_id, revision=revision, version=version,
                            presenceStatus="ready", onlineReady=False, pauseReason=None, superseded=False)
             self.reply(200, release)
 
@@ -55,13 +58,13 @@ def gateway_server(port, release_id, record, *, online_ready=True, conflict=Fals
 
 
 if __name__ == "__main__":
-    port, release_id, log, ready = sys.argv[1:]
+    port, release_id, log, ready, namespace = sys.argv[1:]
 
     def record(method, path):
         with Path(log).open("a", encoding="utf-8") as output:
             print(method, path, file=output)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    with gateway_server(int(port), release_id, record, online_ready=ready == "1") as server:
+    with gateway_server(int(port), release_id, record, namespace=namespace, online_ready=ready == "1") as server:
         print(f"Forwarding from 127.0.0.1:{port} -> 8081", flush=True)
         server.serve_forever()

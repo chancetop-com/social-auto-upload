@@ -97,12 +97,19 @@ def main():
     worker = commands.add_parser("worker")
     status = commands.add_parser("status")
     for command in (worker, status):
+        command.add_argument("--namespace", choices=("dev", "uat"), help="expected FBR Gateway namespace")
         command.add_argument("--watch", action="store_true", help="print changed progress until validated or paused")
     worker.add_argument("--ref", default="main")
     status.add_argument("--release-id", type=UUID, required=True)
     args = parser.parse_args()
     try:
         gateway = Gateway()
+        releases = "/internal/releases"
+        if args.namespace:
+            target = gateway.request("GET", "/internal/release-target")
+            if target != {"namespace": args.namespace}:
+                raise ValueError("Gateway namespace does not match the selected release target")
+            releases = f"/internal/namespaces/{args.namespace}/releases"
         if args.command == "worker":
             revision = commit(args.ref)
             version = release_version(revision)
@@ -110,20 +117,22 @@ def main():
                 "revision": revision,
                 "version": version,
             }
-            info = gateway.request("POST", "/internal/releases", body=json.dumps(manifest).encode())
+            info = gateway.request("POST", releases, body=json.dumps(manifest).encode())
             release_id = info["releaseId"]
         else:
             release_id = str(args.release_id)
-            info = gateway.request("GET", "/internal/releases/" + release_id)
+            info = gateway.request("GET", releases + "/" + release_id)
         last = None
         while True:
+            if info.get("releaseId") != release_id or (args.namespace and info.get("namespace") != args.namespace):
+                raise ValueError("Unexpected Gateway release identity")
             if info != last:
                 print(json.dumps(info, ensure_ascii=False), flush=True)
                 last = info
             if not args.watch or info["onlineReady"] or info["pauseReason"] or info["superseded"]:
                 return
             time.sleep(3)
-            info = gateway.request("GET", "/internal/releases/" + release_id)
+            info = gateway.request("GET", releases + "/" + release_id)
     except (OSError, ValueError, subprocess.CalledProcessError, http.client.HTTPException) as exc:
         parser.exit(1, str(exc) + "\n")
 

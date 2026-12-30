@@ -25,8 +25,8 @@ Options:
  --sau PATH social-auto-upload checkout (default: the repository holding this script)
  --ref REF revision to register (default: HEAD)
  --context NAME kubectl context (required)
- --namespace NAME namespace (required)
- --port PORT loopback port for the tunnel (default: 18081 for dev, 18082 otherwise)
+ --namespace NAME dev or uat (required)
+ --port PORT loopback port for the tunnel (default: 18081 for dev, 18082 for uat)
  --evidence DIR directory for logs and JSON (default: \$sau/.release-evidence for dev, \$sau/.release-evidence/<namespace> otherwise)
  --timeout SECONDS wait for the tunnel and /health-check (default: ${timeout})
  --close-forward open the tunnel for registration and stop it on exit (incompatible with --watch/--reuse-forward)
@@ -86,11 +86,10 @@ while (($#)); do
 done
 
 [[ -n $context && -n $namespace ]] || die "Specify both --context and --namespace explicitly"
-[[ $namespace =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
-  die "Invalid --namespace (expected Kubernetes DNS label): $namespace"
 case "$namespace" in
   dev) port=${port:-18081}; evidence_dir=.release-evidence ;;
-  *) port=${port:-18082}; evidence_dir=.release-evidence/$namespace ;;
+  uat) port=${port:-18082}; evidence_dir=.release-evidence/uat ;;
+  *) die "Invalid --namespace (expected dev or uat)" ;;
 esac
 
 # The checkout is the parent of desktop/, matching ROOT in desktop/release.py.
@@ -261,24 +260,14 @@ if (( open_tunnel )) && ! kill -0 "$forward_pid" &>/dev/null; then
   die "kubectl port-forward exited unexpectedly; refusing to use an unowned listener on port $port."
 fi
 
-#6. Register. Comparing the revision catches a stale record from an earlier
-# release masquerading as success. A checkout that predates the environment
-# removal still requires --env, so ask the CLI that --sau points at rather than
-# assuming which side of that change it is on.
-env_args=
-if (cd "$sau" && python3 desktop/release.py worker --help) 2>/dev/null | grep -q -- '--env'; then
-  if [[ $namespace != dev ]]; then
-    die "Commit/checkout $sau still requires --env (dev-only) and cannot register releases for namespace $namespace"
-  fi
-  env_args='--env dev'
-fi
-# Run the checkout's release CLI, including older versions that require --env.
-register_worker() (
+#6. Check the Gateway namespace before registration. The scoped API checks
+# it again on every connection, including a watch after a listener change.
+release_cli() (
   cd "$sau"
   if [[ -z $forward_pid ]]; then
-    exec python3 desktop/release.py worker "$@" --ref "$sha"
+    exec python3 desktop/release.py "$@" --namespace "$namespace"
   fi
-  python3 - "$forward_pid" desktop/release.py worker "$@" --ref "$sha" <<'PYTHON'
+  python3 - "$forward_pid" desktop/release.py "$@" --namespace "$namespace" <<'PYTHON'
 import runpy
 import subprocess
 import sys
@@ -319,11 +308,7 @@ sys.addaudithook(verify_forward)
 runpy.run_path(sys.argv[0], run_name="__main__")
 PYTHON
 )
-if [[ -n $env_args ]]; then
-  registration=$(register_worker --env dev)
-else
-  registration=$(register_worker)
-fi
+registration=$(release_cli worker --ref "$sha")
 
 # Keep this call's reply private until validated. Another run may share the
 # archive, and a failed registration must leave the last good reply intact.
@@ -384,6 +369,5 @@ if (( watch )); then
   else
     printf '\nWatching release %s (Ctrl+C stops the watch; the caller'\''s tunnel stays open):\n' "$release_id"
   fi
-  # shellcheck disable=SC2086 # The value is the fixed literal above, split on purpose.
-  (cd "$sau" && python3 desktop/release.py status $env_args --release-id "$release_id" --watch)
+  release_cli status --release-id "$release_id" --watch
 fi
