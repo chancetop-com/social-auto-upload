@@ -195,7 +195,11 @@ def test_intact_revisions_can_upgrade_through_the_release_gate(monkeypatch, clus
 
 @pytest.mark.parametrize(("revision", "ddl"), [
     ("0001_initial_schema", "ALTER TABLE desktop_release DROP COLUMN environment"),
+    ("0001_initial_schema", "DROP INDEX desktop_release_current; "
+     "CREATE UNIQUE INDEX desktop_release_current ON desktop_release (environment) WHERE superseded"),
     ("0003_desktop_session_reported_at", "ALTER TABLE desktop_session DROP COLUMN reported_at"),
+    ("0004_live_session_commands", "DROP INDEX desktop_one_active_batch; "
+     "CREATE UNIQUE INDEX desktop_one_active_batch ON desktop_release_batch (release_id) WHERE phase = 'assigned'"),
     ("0004_live_session_commands", "DROP TABLE media_preparation"),
     ("0005_release_schedule", "ALTER TABLE desktop_release_schedule DROP COLUMN pending"),
     ("0006_presence_epoch", "ALTER TABLE occurrence DROP COLUMN receipt_history"),
@@ -242,6 +246,13 @@ def test_release_requires_the_migrated_schedule_row(monkeypatch, cluster, revisi
     "ALTER TABLE desktop_release DROP CONSTRAINT desktop_release_revision_key",
     "DROP INDEX desktop_global_batch",
     "DROP INDEX desktop_one_active_batch",
+    "DROP INDEX desktop_global_batch; "
+    "CREATE UNIQUE INDEX desktop_global_batch ON desktop_release_batch ((1)) WHERE phase = 'assigned'",
+    "DROP INDEX desktop_global_batch; "
+    "CREATE UNIQUE INDEX desktop_global_batch ON desktop_release_batch ((length(phase))) "
+    "WHERE phase IN ('assigned', 'draining', 'staging', 'switched')",
+    "DROP INDEX desktop_release_current; "
+    "CREATE UNIQUE INDEX desktop_release_current ON desktop_release (superseded) WHERE superseded",
 ])
 def test_missing_receipt_lease_or_release_guarantees_stop_migration(monkeypatch, cluster, ddl):
     migrate(monkeypatch)

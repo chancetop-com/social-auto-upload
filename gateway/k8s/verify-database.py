@@ -12,6 +12,14 @@ from sqlalchemy.dialects.postgresql import dialect
 from sau_gateway.database import MIGRATION_DIRECTORY
 from sau_gateway.schema import Base
 
+# pg_get_expr deparses the migrations' text IN list as a typed ANY array.
+ACTIVE_BATCH = "(phase = ANY (ARRAY['assigned'::text, 'draining'::text, 'staging'::text, 'switched'::text]))"
+RELEASE_PREDICATES = {
+    "desktop_release_current": "(NOT superseded)",
+    "desktop_one_active_batch": ACTIVE_BATCH,
+    "desktop_global_batch": ACTIVE_BATCH,
+}
+
 
 def required_columns(pending: set[str]) -> dict[str, dict[str, Column]]:
     """Start at the candidate and undo just the changes not yet applied."""
@@ -51,15 +59,16 @@ def check_keys(db, required):
     # Missing primary keys lose lease exclusion. A missing partial unique
     # index allows multiple active desktop releases or batches.
     keys = set()
-    for table, index, primary, partial, fields in db.execute("""
-        SELECT t.relname, i.relname, k.indisprimary, k.indpred IS NOT NULL,
-               ARRAY(SELECT a.attname::text FROM unnest(k.indkey) WITH ORDINALITY f(num, pos)
-                     LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = f.num
-                     WHERE f.pos <= k.indnkeyatts ORDER BY f.pos)
+    for table, index, primary, predicate, fields in db.execute("""
+        SELECT t.relname, i.relname, k.indisprimary, pg_get_expr(k.indpred, k.indrelid),
+               ARRAY(SELECT pg_get_indexdef(k.indexrelid, pos, false)
+                     FROM generate_series(1, k.indnkeyatts) pos ORDER BY pos)
         FROM pg_index k JOIN pg_class t ON k.indrelid = t.oid JOIN pg_class i ON k.indexrelid = i.oid
         WHERE t.relnamespace = 'public'::regnamespace AND k.indisunique AND k.indisvalid AND k.indisready
     """):
-        keys.add((table, index if partial else None, primary, tuple(fields)))
+        if predicate is not None and predicate != RELEASE_PREDICATES.get(index):
+            continue
+        keys.add((table, index if predicate is not None else None, primary, tuple(fields)))
     legacy = "environment" in required["desktop_release"]
     for name in required:
         table = Base.metadata.tables[name]
@@ -75,7 +84,7 @@ def check_keys(db, required):
         for index in table.indexes:
             if not index.unique or (index.name == "desktop_global_batch" and "desktop_release_schedule" not in required):
                 continue
-            fields = tuple(getattr(expr, "name", None) for expr in index.expressions)
+            fields = tuple(expr.name if isinstance(expr, Column) else str(expr) for expr in index.expressions)
             if legacy and name == "desktop_release":
                 fields = ("environment",)
             if (name, index.name, False, fields) not in keys:
