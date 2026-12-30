@@ -697,7 +697,9 @@ def register(desktop, internal, store):
             previous = lock_installation(db, body.machineId)
             # Discovery can never transfer a Worker binding. Only accepted reports
             # can install a new session, including during a switch.
-            if previous and previous["target"] != body.target:
+            # A revoked binding has no session, just like a first install.
+            # Only a new Worker's full report can clear that revocation.
+            if previous and (previous["binding_revoked"] or previous["target"] != body.target):
                 return {"assignment": None, "approved": None}
             if (body.sessionId and previous
                     and (body.sessionId != previous["worker_session"] or body.revision != previous["revision"])):

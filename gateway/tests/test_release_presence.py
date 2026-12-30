@@ -312,25 +312,6 @@ async def test_no_release_registration_does_not_depend_on_fleet_scan(dispatch, m
 
 
 @pytest.mark.asyncio
-async def test_revoked_installation_requires_new_supervisor_contact(dispatch):
-    api = dispatch.api
-    worker = dispatch.worker("operator-approved")
-    auth = worker.settings.auth
-    api.public.post("/session/report", auth=auth, json=report(worker)).raise_for_status()
-    api.internal.post(f"/internal/sessions/{worker.session_id}/revoke").raise_for_status()
-    release = register(api, manifest())
-    assert not release["batches"]
-    assert not release["nodes"][0]["online"]
-    discovery = "/session/release/discover"
-    stale = dict(worker.installation, sessionId=worker.session_id)
-    assert not api.public.post(discovery, auth=auth, json=stale).raise_for_status().json()["assignment"]
-    assert not status(api, release)["batches"]
-    fresh = api.public.post(discovery, auth=auth, json=worker.installation).raise_for_status().json()
-    assert fresh["assignment"]["releaseId"] == release["releaseId"]
-    assert status(api, release)["nodes"][0]["online"]
-
-
-@pytest.mark.asyncio
 async def test_discovery_and_poll_do_not_replace_expired_worker_confirmation(fast_expiry, dispatch):
     api = dispatch.api
     worker = dispatch.worker("operator-approved")

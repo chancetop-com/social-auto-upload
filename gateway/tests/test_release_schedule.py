@@ -86,33 +86,59 @@ def test_next_batch_needs_a_new_worker_report_after_reconnect(gateway, monkeypat
     assert second["machineId"] == next_machine and second["phase"] == "assigned"
 
 
-@pytest.mark.parametrize("use_redis", [False, True])
-def test_ready_status_requires_more_than_discovery_and_claims(gateway_env, monkeypatch, use_redis):
-    monkeypatch.setenv("GATEWAY_RELEASE_ONLINE_SECONDS", "1")
+@pytest.fixture(params=[False, True], ids=["database", "redis"])
+def release_api(gateway_env, monkeypatch, request):
+    use_redis = request.param
     if use_redis:
         if not (url := os.getenv("GATEWAY_TEST_REDIS_URL")):
             pytest.skip("set GATEWAY_TEST_REDIS_URL for Redis presence")
         monkeypatch.setenv("GATEWAY_REDIS_URL", url)
         monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", isolated_channel("ready"))
     with live_gateway() as api:
-        machine = MACHINES[0]
-        worker(api, machine)
-        release = register(api, manifest())
-        trial = {**release, **release["batches"][0]}
-        for phase in ("draining", "staging", "switched"):
-            assert progress(api, machine, trial, phase)["active"]
-        sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
-        assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
-        assert register(api, manifest())["onlineReady"]
+        yield api
 
-        time.sleep(1.1)
-        poll(api, machine, revision=trial["revision"])
-        assert claim(api, sid, machine) is None
-        release = register(api, manifest())
-        node, = release["nodes"]
-        assert node["online"] and node["workerOnline"]
-        assert not release["onlineReady"]
-        assert node["workerConfirmed"] is False
+
+def test_revoked_installation_needs_a_new_worker_before_the_next_batch(release_api):
+    api = release_api
+    first, second = MACHINES[:2]
+    worker(api, first)
+    release = register(api, manifest())
+    trial = {**release, **release["batches"][0]}
+    revoked = worker(api, second)["sessionId"]
+    api.internal.post(f"/internal/sessions/{revoked}/revoke").raise_for_status()
+    for phase in ("draining", "staging", "switched"):
+        assert progress(api, first, trial, phase)["active"]
+    sid = session(api, first, trial, "worker", releaseCheckConfigured=False)
+    assert progress(api, first, trial, "ready", sessionId=sid)["confirmed"]
+    for extra in ({"sessionId": revoked}, {}):
+        assert not poll(api, second, revision="0" * 40, **extra)["assignment"]
+        assert [b["phase"] for b in batches(api, release)] == ["ready"]
+    worker(api, second)
+    _, admitted = batches(api, release)
+    assert admitted["machineId"] == second and admitted["phase"] == "assigned"
+
+
+def test_ready_status_requires_more_than_discovery_and_claims(release_api, monkeypatch):
+    monkeypatch.setenv("GATEWAY_RELEASE_ONLINE_SECONDS", "1")
+    api = release_api
+    machine = MACHINES[0]
+    worker(api, machine)
+    release = register(api, manifest())
+    trial = {**release, **release["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        assert progress(api, machine, trial, phase)["active"]
+    sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
+    assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
+    assert register(api, manifest())["onlineReady"]
+
+    time.sleep(1.1)
+    poll(api, machine, revision=trial["revision"])
+    assert claim(api, sid, machine) is None
+    release = register(api, manifest())
+    node, = release["nodes"]
+    assert node["online"] and node["workerOnline"]
+    assert not release["onlineReady"]
+    assert node["workerConfirmed"] is False
 
 
 def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkeypatch):
