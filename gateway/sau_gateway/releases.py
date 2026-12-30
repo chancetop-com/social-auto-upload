@@ -283,6 +283,18 @@ def assign(db, candidate):
     )
 
 
+# Apply the same pairing requirements during trial and after process restarts.
+READY_PAIR = """
+    worker.report->>'mode' = 'worker'
+    AND worker.report->>'release' = :version AND worker.report->>'cliRelease' = :version
+    AND worker.report @> jsonb_build_object('preparedStarts', true)
+    AND cap->>'action' = 'check'
+    AND worker.report->'capabilities' @> jsonb_build_array(
+        jsonb_build_object('platform', cap->'platform', 'action', 'upload-video'),
+        jsonb_build_object('platform', cap->'platform', 'action', 'upload-note'))
+"""
+
+
 def evidence(db, batch, release, body, contact):
     expected = {
         "machineId": str(batch["machine_id"]),
@@ -294,7 +306,7 @@ def evidence(db, batch, release, body, contact):
     # from that session can waive the batch-bound browser receipt.
     return db.execute(
         text(
-            """
+            f"""
             SELECT worker.session_id FROM desktop_session worker
             CROSS JOIN LATERAL jsonb_array_elements(worker.report->'capabilities') cap
             WHERE worker.session_id = :worker_session_id
@@ -302,16 +314,10 @@ def evidence(db, batch, release, body, contact):
               AND worker.first_seen_at >= :batch_created_at
               AND coalesce(CAST(:contact AS timestamptz), worker.reported_at) >
                   clock_timestamp() - make_interval(secs => :online_seconds)
-              AND worker.client_id = :machine_id AND worker.report->>'mode' = 'worker'
-              AND worker.report->'installation' = :expected
-              AND worker.report->>'release' = :version AND worker.report->>'cliRelease' = :version
+              AND worker.client_id = :machine_id AND worker.report->'installation' = :expected
+              AND {READY_PAIR}
               AND EXISTS (SELECT 1 FROM desktop_installation m
                           WHERE m.machine_id = :machine_id AND m.worker_session = worker.session_id)
-              AND worker.report @> jsonb_build_object('preparedStarts', true)
-              AND cap->>'action' = 'check'
-              AND worker.report->'capabilities' @> jsonb_build_array(
-                  jsonb_build_object('platform', cap->'platform', 'action', 'upload-video'),
-                  jsonb_build_object('platform', cap->'platform', 'action', 'upload-note'))
               AND ((:skip_requested AND worker.report @> jsonb_build_object('releaseCheckConfigured', false))
                    OR EXISTS (
                        SELECT 1 FROM occurrence o
@@ -430,19 +436,27 @@ def release_details(db, release_id, snapshot):
         dict(row)
         for row in db.execute(
             text(
-                """
+                f"""
                 SELECT m.machine_id AS "machineId", m.target, m.revision, m.binding_revoked,
                     m.last_seen AS "lastContactAt", m.worker_session AS "workerSessionId",
-                    s.last_contact_at AS "workerLastContactAt",
-                    coalesce(s.last_contact_at > clock_timestamp() -
+                    worker.last_contact_at AS "workerLastContactAt",
+                    coalesce(worker.last_contact_at > clock_timestamp() -
                              make_interval(secs => :online_seconds), false) AS "workerOnline",
-                    coalesce(s.reported_at > clock_timestamp() -
+                    coalesce(worker.reported_at > clock_timestamp() -
                              make_interval(secs => :online_seconds), false) AS "workerConfirmed",
                     m.last_seen > clock_timestamp() - make_interval(secs => :online_seconds) AS online,
-                    s.report->'capabilities' AS capabilities, s.report->>'release' AS version,
-                    coalesce(m.revision = :revision AND b.phase = 'ready', false) AS ready
+                    worker.report->'capabilities' AS capabilities, worker.report->>'release' AS version,
+                    worker.report->>'cliRelease' AS "cliRelease",
+                    coalesce(m.revision = :revision AND b.phase = 'ready'
+                        AND worker.client_id = m.machine_id
+                        AND worker.report->'installation'->>'revision' = :revision
+                        AND worker.report->'installation'->>'target' = m.target
+                        AND EXISTS (
+                            SELECT FROM jsonb_array_elements(worker.report->'capabilities') cap
+                            WHERE {READY_PAIR}
+                        ), false) AS ready
                 FROM desktop_installation m
-                LEFT JOIN desktop_session s ON s.session_id = m.worker_session
+                LEFT JOIN desktop_session worker ON worker.session_id = m.worker_session
                 LEFT JOIN LATERAL (
                     SELECT phase FROM desktop_release_batch
                     WHERE release_id = :release_id AND machine_id = m.machine_id
@@ -454,6 +468,7 @@ def release_details(db, release_id, snapshot):
             {
                 "online_seconds": online_seconds(),
                 "revision": release["revision"],
+                "version": release["version"],
                 "release_id": release_id,
             },
         ).mappings()

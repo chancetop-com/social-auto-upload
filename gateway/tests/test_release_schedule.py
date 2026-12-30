@@ -141,6 +141,32 @@ def test_ready_status_requires_more_than_discovery_and_claims(release_api, monke
     assert node["workerConfirmed"] is False
 
 
+def test_online_ready_follows_the_current_pair_after_a_completed_rollout(release_api):
+    api, machine = release_api, MACHINES[0]
+    worker(api, machine)
+    release = register(api, manifest())
+    trial = {**release, **release["batches"][0]}
+    for phase in ("draining", "staging", "switched"):
+        assert progress(api, machine, trial, phase)["active"]
+    sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
+    assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
+    path = "/internal/releases/" + release["releaseId"]
+    assert api.internal.get(path).raise_for_status().json()["onlineReady"]
+
+    installation = {"machineId": machine, "revision": trial["revision"], "target": TARGET}
+    for change in ({"cliRelease": None, "preparedStarts": False, "capabilities": []},
+                   {"release": "old"}, {"cliRelease": "old"}, {"preparedStarts": False},
+                   {"capabilities": [{"platform": "tiktok", "action": "check"}]}):
+        session(api, machine, trial, "worker", installation=installation, **change)
+        status = api.internal.get(path).raise_for_status().json()
+        node, = status["nodes"]
+        assert node["workerOnline"] and node["workerConfirmed"]
+        assert not status["onlineReady"] and not node["ready"]
+        assert [b["phase"] for b in status["batches"]] == ["ready"]
+    session(api, machine, trial, "worker", installation=installation)
+    assert api.internal.get(path).raise_for_status().json()["onlineReady"]
+
+
 def test_only_current_explicit_contact_renews_across_restart(gateway_env, monkeypatch):
     from datetime import datetime
 
