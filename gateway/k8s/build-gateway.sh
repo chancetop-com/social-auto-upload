@@ -41,69 +41,7 @@ fi
 . "$SCRIPT_DIR/lib/build-cache.sh"
 
 GATEWAY_DIR="$REPO_ROOT/gateway"
-LOCAL_MODE=0
-LOCAL_IMAGE=""
-GIT_TAG=""
-NAMESPACE=""
-ALLOW_DIRTY=0
-REBUILD_CACHE=0
-PLATFORM="${DOCKER_DEFAULT_PLATFORM:-$BUILD_CACHE_DEFAULT_PLATFORM}"
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --namespace)
-      [[ -n ${2:-} && $2 != -* ]] || { echo "--namespace needs a value" >&2; exit 2; }
-      NAMESPACE="$2"
-      shift ;;
-    --local)
-      LOCAL_MODE=1
-      shift
-      if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
-        LOCAL_IMAGE="$1"
-        shift
-      fi
-      # The optional value was consumed above; skip the loop's own shift so
-      # `--local <image>` as the last argument does not shift past the end.
-      continue
-      ;;
-    --allow-dirty)
-      ALLOW_DIRTY=1
-      ;;
-    --rebuild-cache)
-      REBUILD_CACHE=1
-      ;;
-    --platform)
-      shift
-      [ $# -gt 0 ] || { echo "build-gateway: --platform needs a value" >&2; exit 2; }
-      PLATFORM="$1"
-      ;;
-    -h|--help)
-      sed -n '2,${/^#/!q;p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-      exit 0
-      ;;
-    -*)
-      echo "build-gateway: unknown argument: $1" >&2
-      exit 2
-      ;;
-    *)
-      if [ -n "$GIT_TAG" ]; then
-        echo "build-gateway: multiple image tags specified ($GIT_TAG and $1)" >&2
-        exit 2
-      fi
-      GIT_TAG="$1"
-      ;;
-  esac
-  shift
-done
-
-if [ "$LOCAL_MODE" -eq 1 ] && [ -z "$LOCAL_IMAGE" ]; then
-  echo "build-gateway: --local needs an image name" >&2
-  exit 2
-fi
-if [ "$LOCAL_MODE" -eq 1 ] && [ "$REBUILD_CACHE" -eq 1 ]; then
-  echo "build-gateway: --rebuild-cache has no effect with --local; rebuild with build-local.sh --rebuild-cache" >&2
-  exit 2
-fi
+build_cache_publish_options "${BASH_SOURCE[0]}" "$@"
 if [ ! -d "$GATEWAY_DIR" ]; then
   echo "build-gateway: missing gateway directory: $GATEWAY_DIR" >&2
   exit 2

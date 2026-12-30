@@ -53,6 +53,11 @@ def progress(client, machine, assignment, phase, **extra):
     )
 
 
+def advance_to_switch(client, machine, assignment):
+    for phase in ("draining", "staging", "switched"):
+        assert progress(client, machine, assignment, phase)["active"]
+
+
 def session(client, machine, assignment, mode, **changes):
     sid = str(uuid4())
     report = {
@@ -110,8 +115,7 @@ def test_one_at_a_time_requires_new_observed_worker_and_check_receipt(gateway):
     first = poll(gateway, a, **old)["assignment"]
     assert first["revision"] == body["revision"]
     assert poll(gateway, b, **old)["assignment"] is None
-    for phase in ("draining", "staging", "switched"):
-        assert progress(gateway, a, first, phase)["active"]
+    advance_to_switch(gateway, a, first)
     for report in ({}, {"releaseCheckConfigured": True}, {"releaseCheckConfigured": False, "cliRelease": None},
                    {"releaseCheckConfigured": False, "capabilities": []}):
         sid = session(gateway, a, first, "worker", **report)
@@ -183,8 +187,7 @@ def test_first_install_online_completion_and_returning_offline_node(gateway, mon
     assert discovery["approved"] is None
     old = {"revision": "0" * 40}
     assert poll(gateway, offline, **old)["assignment"] is None
-    for phase in ("draining", "staging", "switched"):
-        progress(gateway, a, first, phase)
+    advance_to_switch(gateway, a, first)
     time.sleep(1.05)
     evidence = validate(gateway, a, first)
     assert progress(gateway, a, first, "ready", **evidence)["confirmed"]
@@ -257,8 +260,7 @@ def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(
     good = manifest()
     gateway.internal.post("/internal/releases", json=good).raise_for_status()
     first = poll(gateway, canary, **old)["assignment"]
-    for phase in ("draining", "staging", "switched"):
-        progress(gateway, canary, first, phase)
+    advance_to_switch(gateway, canary, first)
     assert progress(gateway, canary, first, "ready", **validate(gateway, canary, first))["confirmed"]
     good_pins = {"revision": first["revision"]}
 
@@ -281,8 +283,7 @@ def test_paused_rollout_allows_one_returning_installation_at_a_time_to_catch_up(
     catchup = poll(gateway, a, **old)["assignment"]
     assert catchup and catchup["revision"] == first["revision"]
     assert poll(gateway, b, **old)["assignment"] is None
-    for phase in ("draining", "staging", "switched"):
-        progress(gateway, a, catchup, phase)
+    advance_to_switch(gateway, a, catchup)
     assert progress(gateway, a, catchup, "ready", **validate(gateway, a, catchup))["confirmed"]
     second = poll(gateway, b, **old)["assignment"]
     assert second and second["releaseId"] == first["releaseId"] and second["batchId"] != catchup["batchId"]

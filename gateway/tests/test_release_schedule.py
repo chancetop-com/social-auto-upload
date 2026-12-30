@@ -8,7 +8,7 @@ import pytest
 
 from gateway_fixture import MACHINES, desktop_auth, isolated_channel, live_gateway, loopback_tls
 from test_publish_api import claim, session_report, video
-from test_releases import TARGET, manifest, poll, post, progress, session
+from test_releases import advance_to_switch, TARGET, manifest, poll, post, progress, session
 
 
 def worker(gateway, machine, *, slots=1, target=TARGET):
@@ -54,8 +54,7 @@ def test_first_report_and_ready_drive_rollout_to_last_busy_machine(gateway):
     assert first["machineId"] == idle
     worker(gateway, busy, slots=0, target="windows-x86_64")
     assignment = {**release, **first}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(gateway, idle, assignment, phase)["active"]
+    advance_to_switch(gateway, idle, assignment)
     sid = session(gateway, idle, assignment, "worker", releaseCheckConfigured=False)
     assert progress(gateway, idle, assignment, "ready", sessionId=sid)["confirmed"]
     ready, second = batches(gateway, release)
@@ -76,8 +75,7 @@ def test_next_batch_needs_a_new_worker_report_after_reconnect(gateway, monkeypat
     poll(gateway, next_machine, revision="0" * 40)
     if worker_polls:
         assert claim(gateway, report["sessionId"], next_machine) is None
-    for phase in ("draining", "staging", "switched"):
-        assert progress(gateway, first, trial, phase)["active"]
+    advance_to_switch(gateway, first, trial)
     sid = session(gateway, first, trial, "worker", releaseCheckConfigured=False)
     assert progress(gateway, first, trial, "ready", sessionId=sid)["confirmed"]
     assert [batch["phase"] for batch in batches(gateway, release)] == ["ready"]
@@ -106,8 +104,7 @@ def test_revoked_installation_needs_a_new_worker_before_the_next_batch(release_a
     trial = {**release, **release["batches"][0]}
     revoked = worker(api, second)["sessionId"]
     api.internal.post(f"/internal/sessions/{revoked}/revoke").raise_for_status()
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, first, trial, phase)["active"]
+    advance_to_switch(api, first, trial)
     sid = session(api, first, trial, "worker", releaseCheckConfigured=False)
     assert progress(api, first, trial, "ready", sessionId=sid)["confirmed"]
     for extra in ({"sessionId": revoked}, {}):
@@ -125,8 +122,7 @@ def test_ready_status_requires_more_than_discovery_and_claims(release_api, monke
     worker(api, machine)
     release = register(api, manifest())
     trial = {**release, **release["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, machine, trial, phase)["active"]
+    advance_to_switch(api, machine, trial)
     sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
     assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
     assert register(api, manifest())["onlineReady"]
@@ -146,8 +142,7 @@ def test_online_ready_follows_the_current_pair_after_a_completed_rollout(release
     worker(api, machine)
     release = register(api, manifest())
     trial = {**release, **release["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, machine, trial, phase)["active"]
+    advance_to_switch(api, machine, trial)
     sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
     assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
     path = "/internal/releases/" + release["releaseId"]
@@ -235,15 +230,13 @@ def test_late_defect_immediately_rechecks_available_approved_catchup(gateway):
     worker(gateway, a)
     good = register(gateway, manifest())
     initial = {**good, **good["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        progress(gateway, a, initial, phase)
+    advance_to_switch(gateway, a, initial)
     sid = session(gateway, a, initial, "worker", releaseCheckConfigured=False)
     assert progress(gateway, a, initial, "ready", sessionId=sid)["confirmed"]
 
     bad = register(gateway, manifest("2" * 40))
     trial = {**bad, **bad["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        progress(gateway, a, trial, phase)
+    advance_to_switch(gateway, a, trial)
     sid = session(gateway, a, trial, "worker", releaseCheckConfigured=False)
     assert progress(gateway, a, trial, "ready", sessionId=sid)["confirmed"]
     worker(gateway, b)

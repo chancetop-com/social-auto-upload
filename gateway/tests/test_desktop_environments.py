@@ -1,12 +1,13 @@
 """Independent DEV and UAT release drills. Every endpoint and Git fetch is local."""
 from contextlib import ExitStack
+from dataclasses import dataclass
 import json
 import os
 import subprocess
 
 import pytest
 
-from gateway_fixture import independent_redis_servers, live_gateway
+from gateway_fixture import GatewayClients, independent_redis_servers, live_gateway
 from installed_fixture import Fleet, GIT, ROOT, VERSIONS, fleet, local_services, wait_for
 
 
@@ -51,29 +52,38 @@ def environments(tmp_path, monkeypatch, request, another_gateway_database):
             other.setenv("GATEWAY_RELEASE_NAMESPACE", "uat")
             uat = Fleet(directory, cleanup, None)
             uat_admin = cleanup.enter_context(live_gateway())
-        yield {"dev": (dev, dev_admin), "uat": (uat, uat_admin)}
+        yield {
+            "dev": Environment("dev", dev, dev_admin),
+            "uat": Environment("uat", uat, uat_admin),
+        }
 
 
-def register(lab, admin, namespace, label, *, superseded=False):
-    # A caller-owned loopback tunnel. The dedicated registration suite also
-    # exercises kubectl ownership, listener replacement and signal cleanup.
-    receipt = lab.tmp / "archive"
-    script = os.environ.get("REGISTER_RELEASE_SCRIPT", ROOT / "desktop/register-desktop-release.sh")
-    result = subprocess.run([
-        "/bin/bash", script, "--sau", lab.repo, "--ref", lab.pins[label],
-        "--context", "local-" + namespace, "--namespace", namespace, "--reuse-forward",
-        "--port", str(admin.internal.base_url.port), "--evidence", receipt, "--allow-unpushed",
-    ], capture_output=True, text=True, timeout=15, cwd=lab.tmp,
-        env={**GIT, "HOME": str(lab.tmp), "PATH": os.environ["PATH"]})
-    assert result.returncode == 0, result.stderr
-    record = json.loads((receipt / "registrations.jsonl").read_text().splitlines()[-1])
-    assert record["namespace"] == namespace and record["revision"] == lab.pins[label]
-    release = lab.status(record)
-    assert release["revision"] == record["revision"] and release["superseded"] is superseded
-    assert release["version"] == record["version"]
-    if superseded:
-        assert json.JSONDecoder().raw_decode(result.stdout)[0]["superseded"] is True
-    return release
+@dataclass(frozen=True)
+class Environment:
+    namespace: str
+    lab: Fleet
+    admin: GatewayClients
+
+    def register(self, label, *, superseded=False):
+        # A caller-owned loopback tunnel. The dedicated registration suite also
+        # exercises kubectl ownership, listener replacement and signal cleanup.
+        receipt = self.lab.tmp / "archive"
+        script = os.environ.get("REGISTER_RELEASE_SCRIPT", ROOT / "desktop/register-desktop-release.sh")
+        result = subprocess.run([
+            "/bin/bash", script, "--sau", self.lab.repo, "--ref", self.lab.pins[label],
+            "--context", "local-" + self.namespace, "--namespace", self.namespace, "--reuse-forward",
+            "--port", str(self.admin.internal.base_url.port), "--evidence", receipt, "--allow-unpushed",
+        ], capture_output=True, text=True, timeout=15, cwd=self.lab.tmp,
+            env={**GIT, "HOME": str(self.lab.tmp), "PATH": os.environ["PATH"]})
+        assert result.returncode == 0, result.stderr
+        record = json.loads((receipt / "registrations.jsonl").read_text().splitlines()[-1])
+        assert record["namespace"] == self.namespace and record["revision"] == self.lab.pins[label]
+        release = self.lab.status(record)
+        assert release["revision"] == record["revision"] and release["superseded"] is superseded
+        assert release["version"] == record["version"]
+        if superseded:
+            assert json.JSONDecoder().raw_decode(result.stdout)[0]["superseded"] is True
+        return release
 
 
 def control(node, *args):
@@ -116,9 +126,10 @@ def test_new_gateway_reads_the_active_desktop_release_and_session(fleet):
 
 def test_independent_desktop_rollout_and_compatible_recovery(environments):
     installed = {}
-    for namespace, (lab, admin) in environments.items():
+    for namespace, environment in environments.items():
+        lab = environment.lab
         prepare_source(lab)
-        release = register(lab, admin, namespace, "v1")
+        release = environment.register("v1")
         node = lab.install(approved=True, alias=namespace + "-trial", heartbeat=1)
         session = verify(node, "v1", VERSIONS["v1"])
         check = control(node, "check", "--provider", "local-chrome", "--profile-id", node.home.name,
@@ -127,7 +138,8 @@ def test_independent_desktop_rollout_and_compatible_recovery(environments):
         assert receipt["cloudConnected"] and receipt["profileVisible"] and receipt["cliInvoked"]
         assert receipt["platformLogin"] == "valid"
         installed[namespace] = node, session, release
-    for namespace, (lab, admin) in environments.items():
+    for namespace, environment in environments.items():
+        lab = environment.lab
         other = "uat" if namespace == "dev" else "dev"
         peer, peer_session, peer_release = installed[other]
         node, session, initial = installed[namespace]
@@ -139,7 +151,7 @@ def test_independent_desktop_rollout_and_compatible_recovery(environments):
         nodes = [node, follower]
         for machine in nodes:
             machine.hold("check")
-        upgrade = register(lab, admin, namespace, "v2")
+        upgrade = environment.register("v2")
         batch, = upgrade["batches"]
         first, second = sorted(nodes, key=lambda m: m.machine != batch["machineId"])
         wait_for(lambda: "v2" in first.calls("check"))
@@ -152,9 +164,9 @@ def test_independent_desktop_rollout_and_compatible_recovery(environments):
             verify(machine, "v2", VERSIONS["v2"])
         # A replay is a lookup. Only a new, reviewed recovery commit can
         # replace the active pin, even if its paired sources exactly match v1.
-        lookup = register(lab, admin, namespace, "v1", superseded=True)
+        lookup = environment.register("v1", superseded=True)
         assert lookup["releaseId"] == initial["releaseId"] and lab.status(upgrade)["onlineReady"]
-        recovery = register(lab, admin, namespace, "recovery")
+        recovery = environment.register("recovery")
         assert recovery["releaseId"] not in {upgrade["releaseId"], initial["releaseId"]}
         for machine in nodes:
             fresh = verify(machine, "recovery", VERSIONS["v1"])

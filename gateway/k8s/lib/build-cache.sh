@@ -440,6 +440,69 @@ build_cache_check_worktree() {
   printf 'dirty\n'
 }
 
+# Both entry points consume these same options. Only the preview wrapper
+# accepts --dry-run, and it always delegates publication to build-gateway.
+build_cache_publish_options() {
+  local script=$1 command=${1##*/}
+  command=${command%.sh}
+  shift
+  DRY_RUN=0
+  ALLOW_DIRTY=0
+  REBUILD_CACHE=0
+  LOCAL_MODE=0
+  LOCAL_IMAGE=""
+  GIT_TAG=""
+  NAMESPACE=""
+  EXPLICIT_TAG=0
+  PLATFORM="${DOCKER_DEFAULT_PLATFORM:-$BUILD_CACHE_DEFAULT_PLATFORM}"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --namespace|--local|--platform)
+        [[ -n ${2:-} && $2 != -* ]] || { echo "$command: $1 needs a value" >&2; return 2; }
+        case "$1" in
+          --namespace) NAMESPACE="$2" ;;
+          --local) LOCAL_MODE=1; LOCAL_IMAGE="$2" ;;
+          --platform) PLATFORM="$2" ;;
+        esac
+        shift ;;
+      --allow-dirty) ALLOW_DIRTY=1 ;;
+      --rebuild-cache) REBUILD_CACHE=1 ;;
+      --dry-run)
+        if [ "$command" != publish-and-deploy ]; then
+          echo "$command: unknown argument: $1" >&2
+          return 2
+        fi
+        DRY_RUN=1 ;;
+      --deploy|--context|--container|--timeout)
+        echo "Deployment now requires the Jenkins gateway job and its database stage." >&2
+        return 2 ;;
+      -h|--help)
+        sed -n '2,${/^#/!q;p;}' "$script" | sed 's/^# \{0,1\}//'
+        exit 0 ;;
+      -*)
+        echo "$command: unknown argument: $1" >&2
+        return 2 ;;
+      *)
+        if [ "$EXPLICIT_TAG" = 1 ]; then
+          echo "$command: multiple image tags specified ($GIT_TAG and $1)" >&2
+          return 2
+        fi
+        GIT_TAG="$1"
+        EXPLICIT_TAG=1 ;;
+    esac
+    shift
+  done
+  if [ "$LOCAL_MODE" = 1 ] && [ "$REBUILD_CACHE" = 1 ]; then
+    echo "$command: --rebuild-cache has no effect with --local; rebuild with build-local.sh --rebuild-cache" >&2
+    return 2
+  fi
+  if [ "$command" = publish-and-deploy ] && [ "$LOCAL_MODE" = 1 ] && [ "$EXPLICIT_TAG" = 1 ]; then
+    echo "$command: an explicit tag cannot be combined with --local" >&2
+    return 2
+  fi
+}
+
 # A local image may have been built outside this checkout. Keep its full
 # recorded commit. For a checkout, let Git disambiguate the short tag.
 build_cache_source_tag() {

@@ -6,7 +6,7 @@ import pytest
 from dispatch_fixture import dispatch
 from test_presence import details, fast_expiry, pulse, report
 from test_release_schedule import register
-from test_releases import manifest, poll, progress, session
+from test_releases import advance_to_switch, manifest, poll, progress, session
 
 
 def status(api, release):
@@ -52,8 +52,7 @@ async def test_fresh_heartbeat_keeps_trial_eligible_beyond_snapshot_window(fast_
     release = register(api, manifest())
     batch, = release["batches"]
     trial = {**release, **batch}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, machine, trial, phase)["active"]
+    advance_to_switch(api, machine, trial)
     sid = session(api, machine, trial, "worker", releaseCheckConfigured=False, reportSequence=1)
     await asyncio.sleep(.6)
     api.public.post("/session/heartbeat", auth=auth,
@@ -78,8 +77,7 @@ async def test_poll_cannot_confirm_a_trial_after_its_report_expires(fast_expiry,
     await worker.post("/session/report", report(worker))
     release = register(api, manifest())
     trial = {**release, **release["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, machine, trial, phase)["active"]
+    advance_to_switch(api, machine, trial)
     sid = session(api, machine, trial, "worker", releaseCheckConfigured=False, reportSequence=1)
     await asyncio.sleep(1.1)
     poll(api, machine, revision=trial["revision"])
@@ -279,8 +277,7 @@ async def test_stale_installation_scores_cannot_hide_an_unready_device(dispatch)
     api.public.post("/session/report", auth=node.settings.auth, json=report(node)).raise_for_status()
     release = register(api, manifest())
     trial = {**release, **release["batches"][0]}
-    for phase in ("draining", "staging", "switched"):
-        assert progress(api, machine, trial, phase)["active"]
+    advance_to_switch(api, machine, trial)
     sid = session(api, machine, trial, "worker", releaseCheckConfigured=False)
     assert progress(api, machine, trial, "ready", sessionId=sid)["confirmed"]
     assert status(api, release)["onlineReady"]
