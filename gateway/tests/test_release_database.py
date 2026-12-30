@@ -75,6 +75,7 @@ def cluster(monkeypatch, request):
 
 @pytest.mark.parametrize("cluster", ["dev"], indirect=True)
 def test_dev_must_not_initialize_an_empty_replacement_volume(monkeypatch, cluster):
+    monkeypatch.setenv("MODE", "DATABASE_ONLY")
     with pytest.raises(SystemExit) as failed:
         check(monkeypatch, "dev")
     assert failed.value.code == 1
@@ -116,6 +117,17 @@ def test_rejects_wrong_owner_without_repairing_it(monkeypatch, cluster):
     assert admin.execute("SELECT pg_get_userbyid(datdba) = CURRENT_USER FROM pg_database WHERE datname='gateway'").fetchone() == (True,)
 
 
+@pytest.mark.parametrize("mode", ["DEPLOY", "BUILD_ONLY", None])
+def test_empty_uat_volume_stops_outside_the_first_install_database_stage(monkeypatch, cluster, mode):
+    if mode is None:
+        monkeypatch.delenv("MODE", raising=False)
+    else:
+        monkeypatch.setenv("MODE", mode)
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "uat")
+    assert failed.value.code == 1
+
+
 def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monkeypatch, cluster):
     from sau_gateway.__main__ import main
 
@@ -124,7 +136,8 @@ def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monke
         check(monkeypatch, "uat", "after")
     assert uncertain.value.code == 1
 
-    for _ in range(2):
+    for mode in ("DATABASE_ONLY", "DEPLOY"):
+        monkeypatch.setenv("MODE", mode)
         check(monkeypatch, "uat")
         monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
         main()
