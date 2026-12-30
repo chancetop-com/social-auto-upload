@@ -9,7 +9,7 @@ import psycopg
 import pytest
 from alembic.script import ScriptDirectory
 
-from sau_gateway.database import MIGRATION_DIRECTORY
+from sau_gateway.database import MIGRATION_DIRECTORY, downgrade
 
 CHECK = Path(__file__).parents[1] / "k8s" / "verify-database.py"
 
@@ -17,6 +17,13 @@ CHECK = Path(__file__).parents[1] / "k8s" / "verify-database.py"
 def check(monkeypatch, namespace, phase="before"):
     monkeypatch.setattr(sys, "argv", [str(CHECK), namespace, phase])
     runpy.run_path(str(CHECK), run_name="__main__")
+
+
+def migrate(monkeypatch):
+    from sau_gateway.__main__ import main
+
+    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
+    main()
 
 
 @pytest.mark.parametrize("change", [
@@ -83,13 +90,7 @@ def test_dev_must_not_initialize_an_empty_replacement_volume(monkeypatch, cluste
 
 @pytest.mark.parametrize("cluster", ["dev"], indirect=True)
 def test_dev_reuses_the_history_and_desktop_registration(monkeypatch, cluster):
-    from sau_gateway.__main__ import main
-
-    def migrate():
-        monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
-        main()
-
-    migrate()  # Model the already initialized DEV volume.
+    migrate(monkeypatch)  # Model the already initialized DEV volume.
     release_id = uuid4()
     dsn = os.environ["GATEWAY_DATABASE_URL"]
     with psycopg.connect(dsn) as db:
@@ -99,7 +100,7 @@ def test_dev_reuses_the_history_and_desktop_registration(monkeypatch, cluster):
                       VALUES ('original', '{}', 'succeeded', '[{"exitCode":0}]')""")
 
     check(monkeypatch, "dev")
-    migrate()
+    migrate(monkeypatch)
     check(monkeypatch, "dev", "after")
     with psycopg.connect(dsn) as db:
         assert db.execute("SELECT revision FROM desktop_release WHERE release_id = %s",
@@ -128,9 +129,22 @@ def test_empty_uat_volume_stops_outside_the_first_install_database_stage(monkeyp
     assert failed.value.code == 1
 
 
-def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monkeypatch, cluster):
-    from sau_gateway.__main__ import main
+@pytest.mark.parametrize("ddl", [
+    "CREATE SEQUENCE interrupted",
+    "CREATE VIEW interrupted AS SELECT 1 AS id",
+    "CREATE TYPE interrupted AS ENUM ('unfinished')",
+    "CREATE FUNCTION interrupted() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+])
+def test_very_first_uat_migration_requires_an_empty_schema(monkeypatch, cluster, ddl):
+    monkeypatch.setenv("MODE", "DATABASE_ONLY")
+    with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:
+        db.execute(ddl)
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "uat")
+    assert failed.value.code == 1
 
+
+def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monkeypatch, cluster):
     candidate = ScriptDirectory(MIGRATION_DIRECTORY).get_current_head()
     with pytest.raises(SystemExit) as uncertain:
         check(monkeypatch, "uat", "after")
@@ -139,8 +153,7 @@ def test_empty_database_is_not_success_until_the_cli_commits_the_candidate(monke
     for mode in ("DATABASE_ONLY", "DEPLOY"):
         monkeypatch.setenv("MODE", mode)
         check(monkeypatch, "uat")
-        monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
-        main()
+        migrate(monkeypatch)
         check(monkeypatch, "uat", "after")
         with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:
             assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(candidate,)]
@@ -162,12 +175,78 @@ def test_unknown_or_incomplete_schema_blocks_the_candidate(monkeypatch, cluster,
 
 
 def test_matching_revision_with_a_missing_receipt_column_still_blocks_release(monkeypatch, cluster):
-    from sau_gateway.__main__ import main
-
-    monkeypatch.setattr(sys, "argv", ["publish-task-gateway-web-api", "migrate"])
-    main()
+    migrate(monkeypatch)
     with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:
         db.execute("ALTER TABLE occurrence DROP COLUMN receipt_history")
     with pytest.raises(SystemExit) as failed:
         check(monkeypatch, "uat", "after")
+    assert failed.value.code == 1
+
+
+@pytest.mark.parametrize("revision", [step.revision for step in ScriptDirectory(MIGRATION_DIRECTORY).walk_revisions()])
+def test_intact_revisions_can_upgrade_through_the_release_gate(monkeypatch, cluster, revision):
+    migrate(monkeypatch)
+    downgrade(os.environ["GATEWAY_DATABASE_URL"], revision)
+    monkeypatch.setenv("MODE", "DEPLOY")
+    check(monkeypatch, "uat")
+    migrate(monkeypatch)
+    check(monkeypatch, "uat", "after")
+
+
+@pytest.mark.parametrize(("revision", "ddl"), [
+    ("0001_initial_schema", "ALTER TABLE desktop_release DROP COLUMN environment"),
+    ("0003_desktop_session_reported_at", "ALTER TABLE desktop_session DROP COLUMN reported_at"),
+    ("0004_live_session_commands", "DROP TABLE media_preparation"),
+    ("0005_release_schedule", "ALTER TABLE desktop_release_schedule DROP COLUMN pending"),
+    ("0006_presence_epoch", "ALTER TABLE occurrence DROP COLUMN receipt_history"),
+    ("0006_presence_epoch", "ALTER TABLE desktop_installation DROP COLUMN presence_due_at"),
+])
+def test_partial_old_revision_stops_before_the_upgrade(monkeypatch, cluster, revision, ddl):
+    migrate(monkeypatch)
+    dsn = os.environ["GATEWAY_DATABASE_URL"]
+    downgrade(dsn, revision)
+    with psycopg.connect(dsn) as db:
+        db.execute(ddl)
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "uat")
+    assert failed.value.code == 1
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(revision,)]
+
+
+@pytest.mark.parametrize(("revision", "phase"), [
+    ("0005_release_schedule", "before"),
+    ("0006_presence_epoch", "before"),
+    ("0007_retire_bindings", "before"),
+    ("0007_retire_bindings", "after"),
+])
+def test_release_requires_the_migrated_schedule_row(monkeypatch, cluster, revision, phase):
+    migrate(monkeypatch)
+    dsn = os.environ["GATEWAY_DATABASE_URL"]
+    downgrade(dsn, revision)
+    with psycopg.connect(dsn) as db:
+        db.execute("DELETE FROM desktop_release_schedule")
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "uat", phase)
+    assert failed.value.code == 1
+
+
+@pytest.mark.parametrize("ddl", [
+    "ALTER TABLE occurrence ALTER COLUMN receipt_history DROP DEFAULT",
+    "ALTER TABLE occurrence ALTER COLUMN receipt_history TYPE text",
+    "ALTER TABLE desktop_release_schedule ALTER COLUMN presence_epoch DROP NOT NULL; "
+    "UPDATE desktop_release_schedule SET presence_epoch = NULL",
+    "ALTER TABLE occurrence DROP CONSTRAINT occurrence_pkey CASCADE",
+    "ALTER TABLE profile_lease DROP CONSTRAINT profile_lease_pkey",
+    "ALTER TABLE profile_lease DROP CONSTRAINT profile_lease_grant_id_key",
+    "ALTER TABLE desktop_release DROP CONSTRAINT desktop_release_revision_key",
+    "DROP INDEX desktop_global_batch",
+    "DROP INDEX desktop_one_active_batch",
+])
+def test_missing_receipt_lease_or_release_guarantees_stop_migration(monkeypatch, cluster, ddl):
+    migrate(monkeypatch)
+    with psycopg.connect(os.environ["GATEWAY_DATABASE_URL"]) as db:
+        db.execute(ddl)
+    with pytest.raises(SystemExit) as failed:
+        check(monkeypatch, "uat")
     assert failed.value.code == 1
