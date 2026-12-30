@@ -10,10 +10,9 @@ import time
 from uuid import uuid4
 
 import pytest
-import redis
 
 from dispatch_fixture import Metrics
-from gateway_fixture import live_gateway
+from gateway_fixture import independent_redis_servers, live_gateway
 from test_publish_api import claim, register, session_report
 from sau_gateway.session_cache import SessionCache
 from sau_gateway.wakeups import Wakeups
@@ -48,10 +47,7 @@ def instances(monkeypatch):
     monkeypatch.setenv("GATEWAY_REDIS_CHANNEL", CHANNEL)
     monkeypatch.delenv("GATEWAY_PRESENCE_NAMESPACE", raising=False)
     monkeypatch.delenv("GATEWAY_SESSION_CACHE_SECONDS", raising=False)
-    with ExitStack() as stack:
-        servers = [stack.enter_context(redis.Redis.from_url(url)) for url in urls]
-        if len({server.info("server")["run_id"] for server in servers}) != 2:
-            pytest.fail("DEV and UAT must use separate Redis servers")
+    with independent_redis_servers(urls) as servers:
         yield list(zip(urls, servers))
 
 

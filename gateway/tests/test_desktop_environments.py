@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from gateway_fixture import live_gateway
+from gateway_fixture import independent_redis_servers, live_gateway
 from installed_fixture import Fleet, GIT, ROOT, fleet, local_services, wait_for
 
 
@@ -32,26 +32,33 @@ def prepare_source(lab):
 
 
 @pytest.fixture
-def environments(tmp_path, monkeypatch, fleet, another_gateway_database):
-    with ExitStack() as cleanup:
+def environments(tmp_path, monkeypatch, request, another_gateway_database):
+    dev_redis = local_services()
+    uat_db = os.getenv("GATEWAY_TEST_UAT_DATABASE_URL")
+    uat_redis = os.getenv("GATEWAY_TEST_UAT_REDIS_URL")
+    if not uat_db or not uat_redis:
+        pytest.skip("supply separate disposable loopback UAT PostgreSQL and Redis")
+    if uat_db == os.environ["GATEWAY_TEST_DATABASE_URL"]:
+        pytest.fail("DEV and UAT must use separate PostgreSQL databases")
+    with monkeypatch.context() as other:
+        other.setenv("GATEWAY_TEST_DATABASE_URL", uat_db)
+        other.setenv("GATEWAY_TEST_REDIS_URL", uat_redis)
+        local_services()
+    with independent_redis_servers((dev_redis, uat_redis)), ExitStack() as cleanup:
         monkeypatch.setenv("GATEWAY_RELEASE_NAMESPACE", "dev")
+        dev = request.getfixturevalue("fleet")
         dev_admin = cleanup.enter_context(live_gateway())
         with monkeypatch.context() as other:
-            for resource in ("DATABASE", "REDIS"):
-                key = "GATEWAY_TEST_" + resource + "_URL"
-                endpoint = os.getenv("GATEWAY_TEST_UAT_" + resource + "_URL")
-                if not endpoint or endpoint == os.environ[key]:
-                    pytest.skip("supply separate disposable loopback UAT PostgreSQL and Redis")
-                other.setenv(key, endpoint)
-            redis = local_services()
+            other.setenv("GATEWAY_TEST_DATABASE_URL", uat_db)
+            other.setenv("GATEWAY_TEST_REDIS_URL", uat_redis)
             cleanup.enter_context(another_gateway_database(other))
-            other.setenv("GATEWAY_REDIS_URL", redis)
+            other.setenv("GATEWAY_REDIS_URL", uat_redis)
             directory = tmp_path / "uat"
             directory.mkdir()
-            uat = Fleet(directory, cleanup, None)
             other.setenv("GATEWAY_RELEASE_NAMESPACE", "uat")
+            uat = Fleet(directory, cleanup, None)
             uat_admin = cleanup.enter_context(live_gateway())
-        yield {"dev": (fleet, dev_admin), "uat": (uat, uat_admin)}
+        yield {"dev": (dev, dev_admin), "uat": (uat, uat_admin)}
 
 
 def register(lab, admin, namespace, label, *, superseded=False):

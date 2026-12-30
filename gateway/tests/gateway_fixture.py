@@ -15,6 +15,8 @@ import time
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
+import redis
 
 from sau_gateway.__main__ import GatewayServer
 from sau_worker.auth import GatewayAuth
@@ -23,6 +25,16 @@ from sau_worker.auth import GatewayAuth
 MACHINES = tuple(str(UUID(int=i)) for i in range(1, 9))
 SHARED_CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 SHARED_SECRET_KEY = base64.b64encode(b"gateway-fixture-shared-secret-32").decode()
+
+
+@contextmanager
+def independent_redis_servers(urls):
+    """Call after validating both loopback URLs. Logical DBs share Pub/Sub."""
+    with ExitStack() as stack:
+        servers = [stack.enter_context(redis.Redis.from_url(url)) for url in urls]
+        if len({server.info("server")["run_id"] for server in servers}) != 2:
+            pytest.fail("DEV and UAT must use separate Redis servers")
+        yield servers
 
 
 def isolated_channel(purpose, identifier=None):
