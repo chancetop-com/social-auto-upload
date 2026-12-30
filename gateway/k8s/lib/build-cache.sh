@@ -276,7 +276,7 @@ build_cache_acr_host() {
   printf '%s\n' "$host"
 }
 
-# Print "<revision> <worktree-state>" from a locally built candidate image's
+# Print "<revision> <worktree-state> <image-id>" from a locally built candidate image's
 # OCI labels. Fails when the image is missing, or when either label is absent
 # or invalid (for example an image built outside build-local.sh): an unknown
 # worktree state must never be treated as clean, because publishing a dirty
@@ -309,7 +309,7 @@ build_cache_local_image_meta() {
     echo "build-cache: $image carries no worktree label; build it with build-local.sh" >&2
     return 2
   fi
-  printf '%s %s\n' "$revision" "$state"
+  printf '%s %s %s\n' "$revision" "$state" "$image_id"
 }
 
 build_cache_validate_tag_syntax() {
@@ -450,6 +450,34 @@ build_cache_source_tag() {
   fi
   if [ "$state" = dirty ]; then tag="$tag-dirty"; fi
   printf '%s\n' "$tag"
+}
+
+# Preview and publish use the same checkout or local image and the same selected
+# source constraint. Print commit, state, publish tag and optional local image ID.
+build_cache_publish_source() {
+  local repo="$1" image="$2" allow_dirty="$3" tag="$4"
+  local commit state meta image_id="" local_mode=0
+  if [ -n "$image" ]; then
+    local_mode=1
+    meta="$(build_cache_local_image_meta "$image")" || return $?
+    read -r commit state image_id <<< "$meta"
+    if [ "$state" = dirty ] && [ "$allow_dirty" != 1 ]; then
+      echo "build-cache: publishing a dirty candidate requires --allow-dirty" >&2
+      return 2
+    fi
+  else
+    commit="$(git -C "$repo" rev-parse HEAD)" || return 2
+    state="$(build_cache_check_worktree "$repo" "$allow_dirty")" || return $?
+  fi
+  if [[ -n "${SOURCE_SHA:-}" && ( "$commit" != "$SOURCE_SHA" || "$state" != clean ) ]]; then
+    echo "build-cache: source does not match the selected clean SOURCE_SHA" >&2
+    return 2
+  fi
+  if [ -z "$tag" ]; then
+    tag="$(build_cache_source_tag "$repo" "$commit" "$state" "$local_mode")" || return $?
+  fi
+  build_cache_validate_publish_tag "$tag" "$state" || return $?
+  printf '%s %s %s %s\n' "$commit" "$state" "$tag" "$image_id"
 }
 
 build_cache_default_tag() {

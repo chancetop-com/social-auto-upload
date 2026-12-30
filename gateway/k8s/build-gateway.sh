@@ -118,29 +118,8 @@ ACR_NAME="${BUILD_ACR:-$BUILD_CACHE_ACR_NAME_DEFAULT}"
 # ------------------------------------------------------------
 # Resolve source state and the immutable tag before touching ACR.
 # ------------------------------------------------------------
-if [ "$LOCAL_MODE" -eq 1 ]; then
-  local_meta="$(build_cache_local_image_meta "$LOCAL_IMAGE")" || exit $?
-  read -r SOURCE_COMMIT WORKTREE_STATE <<< "$local_meta"
-  LOCAL_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")" || exit $?
-  if [ "$WORKTREE_STATE" = dirty ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
-    echo "build-gateway: publishing a dirty candidate requires --allow-dirty" >&2
-    exit 2
-  fi
-else
-  SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-  WORKTREE_STATE="$(build_cache_check_worktree "$REPO_ROOT" "$ALLOW_DIRTY")"
-fi
-
-if [[ -n "${SOURCE_SHA:-}" && ( "$SOURCE_COMMIT" != "$SOURCE_SHA" || "$WORKTREE_STATE" != clean ) ]]; then
-  echo "build-gateway: source does not match the selected clean SOURCE_SHA" >&2
-  exit 2
-fi
-
-if [ -z "$GIT_TAG" ]; then
-  GIT_TAG="$(build_cache_source_tag "$REPO_ROOT" "$SOURCE_COMMIT" "$WORKTREE_STATE" "$LOCAL_MODE")"
-fi
-build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
-
+publish_source="$(build_cache_publish_source "$REPO_ROOT" "$LOCAL_IMAGE" "$ALLOW_DIRTY" "$GIT_TAG")" || exit $?
+read -r SOURCE_COMMIT WORKTREE_STATE GIT_TAG LOCAL_IMAGE_ID <<< "$publish_source"
 
 BUILD_TMP="$(mktemp -d)"
 CONTEXT_DIR=""

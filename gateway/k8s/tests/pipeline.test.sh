@@ -224,6 +224,24 @@ SOURCE_SHA="$(printf '%040d' 1)" run "$FIXTURE_K8S/build-gateway.sh" --namespace
 assert_eq "checkout moved after source selection" "$?" 2
 assert_eq "no publish after source mismatch" "$(acr_build_count)" 0
 
+for mode in checkout candidate; do
+  source_args=(--platform linux/amd64)
+  if [ "$mode" = candidate ]; then source_args=(--local "publish-task-gateway-candidate:$HEAD"); fi
+  reset_calls
+  SOURCE_SHA="$(printf '%040d' 1)" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace uat --dry-run \
+    "${source_args[@]}" >"$WORK/stale-preview.log" 2>&1
+  assert_eq "$mode preview rejects a mismatched selected source" "$?" 2
+  assert_contains "$mode explains the source mismatch" "$WORK/stale-preview.log" "SOURCE_SHA"
+  assert_not_contains "$mode offers no stale publish plan" "$WORK/stale-preview.log" "would run"
+  assert_not_regex "$mode preview makes no external calls" "$CALLS" '^(az|kubectl|docker push) '
+done
+reset_calls
+SOURCE_SHA="$HEAD" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace uat --dry-run \
+  >"$WORK/matching-preview.log" 2>&1
+assert_eq "matching checkout can be previewed" "$?" 0
+assert_contains "checkout preview uses the exact publish tag" "$WORK/matching-preview.log" "publish      : $ref"
+assert_eq "preview remains offline" "$(cat "$CALLS")" ""
+
 echo "build-gateway.sh: platform and rebuild"
 reset_calls
 run "$FIXTURE_K8S/build-gateway.sh" --namespace dev --platform linux/arm64 --rebuild-cache >"$WORK/acr-rebuild.log" 2>&1
@@ -308,6 +326,10 @@ assert_eq "publishing a dirty candidate needs --allow-dirty" "$?" "2"
 assert_contains "the dirty rejection explains itself" "$WORK/acr-local-dirty.log" \
   "publishing a dirty candidate requires --allow-dirty"
 reset_calls
+SOURCE_SHA="$HEAD" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace dev --dry-run \
+  --local "publish-task-gateway-candidate:$HEAD-dirty" --allow-dirty >"$WORK/dirty-preview.log" 2>&1
+assert_eq "matching SHA still rejects a dirty candidate preview" "$?" 2
+assert_contains "a dirty candidate cannot satisfy SOURCE_SHA" "$WORK/dirty-preview.log" "SOURCE_SHA"
 run "$FIXTURE_K8S/build-gateway.sh" --namespace dev --local "publish-task-gateway-candidate:$HEAD-dirty" \
   --allow-dirty >"$WORK/acr-local-dirty-allowed.log" 2>&1
 assert_eq "a dirty candidate publishes with --allow-dirty" "$?" "0"

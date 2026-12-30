@@ -124,23 +124,10 @@ fi
 PUBLISH_CMD+=(--platform "$PLATFORM")
 
 if [ "$DRY_RUN" -eq 1 ]; then
+  publish_source="$(build_cache_publish_source "$REPO_ROOT" "$LOCAL_IMAGE" "$ALLOW_DIRTY" "$GIT_TAG")" || exit $?
+  read -r _ _ GIT_TAG _ <<< "$publish_source"
+  if [ "$LOCAL_MODE" -eq 0 ]; then build_cache_python_pin "$REPO_ROOT" >/dev/null; fi
   ACR_HOST="$(build_cache_acr_host --offline)" || exit $?
-  if [ "$LOCAL_MODE" -eq 1 ]; then
-    local_meta="$(build_cache_local_image_meta "$LOCAL_IMAGE")" || exit $?
-    read -r LOCAL_REV WORKTREE_STATE <<< "$local_meta"
-    if [ "$WORKTREE_STATE" = dirty ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
-      echo "publish-and-deploy: publishing a dirty candidate requires --allow-dirty" >&2
-      exit 2
-    fi
-    GIT_TAG="$LOCAL_REV"
-    if [ "$WORKTREE_STATE" = dirty ]; then GIT_TAG="$GIT_TAG-dirty"; fi
-    build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
-  else
-    WORKTREE_STATE="$(build_cache_check_worktree "$REPO_ROOT" "$ALLOW_DIRTY")"
-    build_cache_python_pin "$REPO_ROOT" >/dev/null
-    if [ -z "$GIT_TAG" ]; then GIT_TAG="$(build_cache_default_tag "$REPO_ROOT" "$ALLOW_DIRTY")"; fi
-    build_cache_validate_publish_tag "$GIT_TAG" "$WORKTREE_STATE"
-  fi
   IMAGE_REF="$ACR_HOST/$IMAGE_NAME:$GIT_TAG"
   echo " publish      : $IMAGE_REF"
   if [ "$LOCAL_MODE" -eq 0 ]; then echo " build        : one ACR task (k8s/Dockerfile), classic Docker builder"; fi
