@@ -9,7 +9,7 @@
 | DEV | `postiz-publish-task-gateway-web-api-dev` | `main` | `dev` | `fbrdevacr.azurecr.io/app/publish-task-gateway-web-api` |
 | UAT | `postiz-publish-task-gateway-web-api-uat` | `master` | `uat` | `fbrdevacr.azurecr.io/uat/app/publish-task-gateway-web-api` |
 
-按 FBR 环境仓库的 `azure/dev/build/gateway-jobs.md` 注册。Pipeline SCM 使用 `build-env` 读取 FBR 的 `main`，脚本路径为 `azure/<环境>/build/job-templates/publish-task-gateway-web-api.groovy`。任务用独立 SSH 凭据 `build-postiz-gateway` 检出 `social-auto-upload`。发布前确认目标分支已准备好，尤其是 UAT 的 `master`。缺分支时任务失败。
+按 FBR 环境仓库的 `azure/dev/build/gateway-jobs.md` 注册。Pipeline SCM 使用 `build-env` 读取 FBR 的 `main`，脚本路径为 `azure/<环境>/build/job-templates/postiz-publish-task-gateway-web-api.groovy`。任务用独立 SSH 凭据 `build-postiz-gateway` 检出 `social-auto-upload`。发布前确认目标分支已准备好，尤其是 UAT 的 `master`。缺分支时任务失败。
 
 ## 发布前
 
