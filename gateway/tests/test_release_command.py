@@ -67,15 +67,31 @@ def test_registration_checks_the_peer_before_superseding_either_environment(
             before = archive.read_text()
             dev_id, uat_id = [json.loads(line)["releaseId"] for line in before.splitlines()]
             assert dev_id != uat_id
-            for name, api, own_id, other_id in (("uat", dev, dev_id, uat_id), ("dev", uat, uat_id, dev_id)):
+            for own, name, api, own_id, other_id in (
+                ("dev", "uat", dev, dev_id, uat_id), ("uat", "dev", uat, uat_id, dev_id),
+            ):
                 for flags in ([], ["--reuse-forward"]):
                     result = register(api, name, *flags, ref="HEAD~1")
                     assert result.returncode != 0 and "namespace does not match" in result.stderr
                 # A socket could now reach the wrong Gateway even after the preflight.
                 for path in ("/internal/releases", f"/internal/namespaces/{name}/releases"):
                     assert api.internal.post(path, json=manifest()).status_code == 409
-                assert api.internal.get(f"/internal/namespaces/{name}/releases/{own_id}").status_code == 409
-                assert api.internal.get("/internal/releases/" + other_id).status_code == 404
-                assert not api.internal.get("/internal/releases/" + own_id).raise_for_status().json()["superseded"]
+                    assert api.internal.get(f"{path}/{own_id}").status_code == 409
+                path = f"/internal/namespaces/{own}/releases"
+                assert api.internal.get(f"{path}/{other_id}").status_code == 404
+                status = api.internal.get(f"{path}/{own_id}").raise_for_status().json()
+                assert status["namespace"] == own and not status["superseded"]
             assert register(dev, "uatt").returncode != 0
             assert archive.read_text() == before
+
+
+def test_unknown_gateway_namespace_cannot_fall_back_to_standalone(gateway_env, monkeypatch):
+    from test_releases import manifest
+
+    with live_gateway() as standalone:
+        release = standalone.internal.post("/internal/releases", json=manifest()).raise_for_status().json()
+        release_id = release["releaseId"]
+    monkeypatch.setenv("GATEWAY_RELEASE_NAMESPACE", "unknown")
+    with live_gateway() as gateway:
+        assert gateway.internal.get(f"/internal/releases/{release_id}").status_code == 409
+        assert gateway.internal.get(f"/internal/namespaces/dev/releases/{release_id}").status_code == 503

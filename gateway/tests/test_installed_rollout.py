@@ -236,7 +236,7 @@ def test_lost_gateway_is_recovered_by_busy_worker_without_admin_requests(postiz,
     assert draining["batchId"] == recovered["hint"] and node.status()["activeCount"] == 1
     node.release("upload-video")
     assert node.await_ready("v2") != session
-    record = fleet.b.internal.get("/internal/releases/" + draining["releaseId"]).raise_for_status().json()
+    record = fleet.b.internal.get(fleet.releases + "/" + draining["releaseId"]).raise_for_status().json()
     batch, = record["batches"]
     assert batch["batchId"] == draining["batchId"] and batch["phase"] == "ready"
     assert node.installs() == ["v1", "v2"] and node.calls("upload-video") == ["v1"]
@@ -265,7 +265,7 @@ def test_ready_commit_survives_sender_death_and_advances_peer_without_admin_quer
     trial.env["SAU_GATEWAY_URL"] = str(fleet.b.public.base_url)
     trial.start()
     trial.await_ready("v2")
-    result = fleet.b.internal.get("/internal/releases/" + release["releaseId"]).raise_for_status().json()
+    result = fleet.b.internal.get(fleet.releases + "/" + release["releaseId"]).raise_for_status().json()
     assert result["onlineReady"]
     assert [(b["machineId"], b["phase"]) for b in result["batches"]] == [
         (trial.machine, "ready"), (next_node.machine, "ready"),

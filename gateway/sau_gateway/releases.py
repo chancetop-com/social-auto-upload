@@ -169,10 +169,7 @@ def candidate_for(db, presence):
     if presence is None:  # Local mode
         join = ""
         seen = "m.last_seen"
-        # A first install has no Worker yet. Once paired,
-        # supervisor contact and a Worker report must both be current.
-        eligible = """CASE WHEN m.worker_session IS NULL THEN m.last_seen
-                           WHEN s.reported_at IS NOT NULL THEN least(m.last_seen, s.reported_at) END"""
+        confirmed = "s.reported_at"
         args = {}
     else:
         join = '''
@@ -182,10 +179,14 @@ def candidate_for(db, presence):
                 AS worker(session_id, seen) ON worker.session_id = m.worker_session
         '''
         seen = "device.contact"
-        eligible = '''CASE WHEN m.worker_session IS NULL THEN device.contact
-                            WHEN worker.seen IS NOT NULL THEN least(device.contact, worker.seen) END'''
+        confirmed = "worker.seen"
         args = {"machines": list(presence.installations), "contact": list(presence.installations.values()),
                 "sessions": list(presence.confirmed), "seen": list(presence.confirmed.values())}
+
+    # A first install has no Worker yet. Once paired, supervisor contact
+    # and Worker confirmation must both be current.
+    eligible = f"""CASE WHEN m.worker_session IS NULL THEN {seen}
+                        WHEN {confirmed} IS NOT NULL THEN least({seen}, {confirmed}) END"""
 
     # Rank in the database, returning just one row to the dispatcher. Approved
     # pins apply per platform only when the current rollout is unavailable.
@@ -680,10 +681,13 @@ def register(desktop, internal, store):
         check_target(expected)
         return {**details(store, release_id), "namespace": namespace}
 
-    @internal.post("/internal/releases")
-    def register_standalone(release: NewRelease):
+    def require_standalone():
         if namespace is not None:
             raise HTTPException(409, "Select the gateway release namespace")
+
+    @internal.post("/internal/releases")
+    def register_standalone(release: NewRelease):
+        require_standalone()
         return create(release)
 
     def create(release: NewRelease):
@@ -729,6 +733,7 @@ def register(desktop, internal, store):
 
     @internal.get("/internal/releases/{release_id}")
     def status(release_id: UUID):
+        require_standalone()
         return details(store, release_id)
 
     @desktop.post("/session/release/discover")

@@ -22,7 +22,6 @@ from sau_worker import volume_login
 from sau_worker.supervisor import local_status
 from test_publish_api import video
 from test_release_command import ROOT
-from test_release_schedule import register
 
 
 VERSIONS = {"v1": "7.4.1", "v2": "7.5.0"}
@@ -199,6 +198,9 @@ class Fleet:
         self.uv.chmod(0o700)
         self.trace = []
         self.nodes = []
+        namespace = os.environ.get("GATEWAY_RELEASE_NAMESPACE")
+        self.releases = (f"/internal/namespaces/{namespace}/releases"
+                         if namespace is not None else "/internal/releases")
         self.tls = loopback_tls(tmp)
         self.a = cleanup.enter_context(crash_gateway(self.tls, self.point) if self.point else
                                        live_gateway(tls=self.tls, middleware=self.observe))
@@ -279,10 +281,11 @@ class Fleet:
         return self.a.internal.get("/internal/occurrences/" + workflow).raise_for_status().json()
 
     def release(self, label):
-        return register(self.a, {"revision": self.pins[label], "version": VERSIONS[label]})
+        manifest = {"revision": self.pins[label], "version": VERSIONS[label]}
+        return self.a.internal.post(self.releases, json=manifest).raise_for_status().json()
 
     def status(self, release):
-        response = self.a.internal.get("/internal/releases/" + release["releaseId"])
+        response = self.a.internal.get(self.releases + "/" + release["releaseId"])
         response.raise_for_status()
         return response.json()
 

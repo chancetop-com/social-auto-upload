@@ -115,7 +115,7 @@ def test_new_gateway_reads_the_active_desktop_release_and_session(fleet):
 
     # A fresh listener shares the stores but has never seen this worker.
     with live_gateway() as replacement:
-        status = replacement.internal.get("/internal/releases/" + initial["releaseId"]).raise_for_status().json()
+        status = replacement.internal.get(fleet.releases + "/" + initial["releaseId"]).raise_for_status().json()
         assert status["revision"] == fleet.pins["v1"] and not status["superseded"]
         assert status["onlineReady"] and status["version"] == VERSIONS["v1"]
         worker, = status["nodes"]
@@ -143,7 +143,7 @@ def test_independent_desktop_rollout_and_compatible_recovery(environments):
         other = "uat" if namespace == "dev" else "dev"
         peer, peer_session, peer_release = installed[other]
         node, session, initial = installed[namespace]
-        assert lab.a.internal.get("/internal/releases/" + peer_release["releaseId"]).status_code == 404
+        assert lab.a.internal.get(lab.releases + "/" + peer_release["releaseId"]).status_code == 404
         assert lab.session(peer_session) is None
         follower = lab.install(approved=True, alias=namespace + "-second", heartbeat=1)
         verify(follower, "v1", VERSIONS["v1"])

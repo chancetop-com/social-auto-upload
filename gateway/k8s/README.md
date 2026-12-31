@@ -45,10 +45,20 @@ kubectl --context FBRDevAKSCluster --namespace "$ns" get endpointslices -l kuber
 
 滚动期间允许临时增加 1 副本，保持至少 1 个可用副本。Kubernetes 只用 8080 的 `GET /health-check` 判断就绪，初始延迟、周期和超时均为 10 秒。新 Pod 连续就绪 10 秒后旧 Pod 才开始退出。另从授权内网核实 8081 的相同路径，禁止公网访问 8081。对照[重连和回执验证](worker-recovery.md)检查桌面会话、租约、长轮询和原任务回执。Pod 启动时只运行 `serve`，不建库、不迁移。
 
-出现故障时暂停受影响的发布和派发。核对实际服务版本、迁移结果、在途任务及备份。回执未知时按原期核查，禁止重发。仅在确认本环境曾实际服务过的镜像兼容当前数据库、Redis 和桌面协议后，才可由授权发布人手动恢复。把 `VERIFIED_GATEWAY_IMAGE` 设为已核实的本环境完整镜像引用，沿用上面核对过的上下文和命名空间。
+出现故障时暂停受影响的发布和派发。核对实际服务版本、迁移结果、在途任务及备份。回执未知时按原期核查，禁止重发。仅在确认本环境曾实际服务过的镜像兼容当前数据库、Redis 和桌面协议后，才可由授权发布人手动恢复。
 
-```sh
-kubectl --context FBRDevAKSCluster --namespace "${ns:?}" set image deployment/publish-task-gateway-web-api "publish-task-gateway-web-api=${VERIFIED_GATEWAY_IMAGE:?}"
+核对本环境仓库的应用短提交号标签仍指向已验证的镜像，并确认兼容配置已就位。标签被覆盖或无法核实时停止恢复，禁止使用 `latest`。在新 Bash 中将 `ns` 设为已核实的 `dev` 或 `uat`，将 `previous_tag` 设为该短提交号。
+
+```bash
+set -euo pipefail
+case "${ns:?}" in
+  dev) repo=app ;;
+  uat) repo=uat/app ;;
+  *) exit 2 ;;
+esac
+[[ "${previous_tag:?}" =~ ^[0-9a-f]{7,40}$ ]] || exit 2
+kubectl --context FBRDevAKSCluster --namespace "$ns" set image deployment/publish-task-gateway-web-api \
+  "publish-task-gateway-web-api=fbrdevacr.azurecr.io/$repo/publish-task-gateway-web-api:$previous_tag"
 ```
 
 恢复后重新核对版本、端点、就绪和回执。不自动降级数据库，不切回旧 Redis。首次交付没有验证过的恢复版本时保留现场，先制定修复方案。
