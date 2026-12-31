@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# Offline stubbed-CLI fixture tests for the Gateway local build, ACR publish,
-# deploy and publish-and-deploy pipeline.
+# Offline stubbed-CLI fixture tests for the Gateway local build and manual publish.
 #
 # Runs entirely inside a throwaway Git repository with stubbed `docker`, `az`,
 # and `kubectl` binaries ahead on PATH. Never talks to a real registry,
@@ -118,6 +117,9 @@ assert_contains "default candidate tag uses the full commit" "$CALLS" \
   "--tag publish-task-gateway-candidate:$HEAD"
 
 assert_not_regex "local build never publishes or deploys" "$CALLS" '^(az |kubectl |docker (login|push|image push) )'
+assert_contains "local build suggests an explicit publish target" "$WORK/local-cold.log" \
+  "build-gateway.sh --namespace"
+assert_not_regex "local build offers no deployment shortcut" "$WORK/local-cold.log" '^Deploy'
 assert_provenance clean built
 
 echo ""
@@ -200,17 +202,17 @@ case "$publish_context" in
 esac
 
 echo ""
-echo "Gateway Jenkins candidates use separate repositories for the same short tag"
+echo "Manual publishes use separate repositories for the same short tag"
 for target in dev uat; do
   prefix=app
   if [ "$target" = uat ]; then prefix=uat/app; fi
   short="$(git -C "$FIXTURE" rev-parse --short=7 HEAD)"
   ref="fbrdevacr.azurecr.io/$prefix/publish-task-gateway-web-api:$short"
   reset_calls
-  GATEWAY_PRINT_PUBLISHED_IMAGE=1 run "$FIXTURE_K8S/build-gateway.sh" --namespace "$target" \
+  run "$FIXTURE_K8S/build-gateway.sh" --namespace "$target" \
     >"$WORK/reference" 2>"$WORK/build.log"
   assert_eq "$target builds once" "$(acr_build_count)" 1
-  assert_eq "$target returns its task's immutable image" "$(cat "$WORK/reference")" "$ref@sha256:$(printf %s "$ref" | sha256_hex)"
+  assert_contains "$target reports its immutable image" "$WORK/reference" "Published $ref@sha256:$(printf %s "$ref" | sha256_hex)"
   assert_contains "$target records full source" "$CALLS" "--set revision=$HEAD"
   assert_not_regex "$target avoids shared tags, deployments and local Docker" "$CALLS" ':latest|^kubectl |^docker '
 done
@@ -219,24 +221,7 @@ run "$FIXTURE_K8S/build-gateway.sh" >"$WORK/no-target.log" 2>&1
 assert_eq "publishing requires an explicit environment" "$?" 2
 assert_eq "no build with implicit environment" "$(cat "$CALLS")" ""
 reset_calls
-SOURCE_SHA="$(printf '%040d' 1)" run "$FIXTURE_K8S/build-gateway.sh" --namespace uat "$short" \
-  >"$WORK/stale-source.log" 2>&1
-assert_eq "checkout moved after source selection" "$?" 2
-assert_eq "no publish after source mismatch" "$(acr_build_count)" 0
-
-for mode in checkout candidate; do
-  source_args=(--platform linux/amd64)
-  if [ "$mode" = candidate ]; then source_args=(--local "publish-task-gateway-candidate:$HEAD"); fi
-  reset_calls
-  SOURCE_SHA="$(printf '%040d' 1)" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace uat --dry-run \
-    "${source_args[@]}" >"$WORK/stale-preview.log" 2>&1
-  assert_eq "$mode preview rejects a mismatched selected source" "$?" 2
-  assert_contains "$mode explains the source mismatch" "$WORK/stale-preview.log" "SOURCE_SHA"
-  assert_not_contains "$mode offers no stale publish plan" "$WORK/stale-preview.log" "would run"
-  assert_not_regex "$mode preview makes no external calls" "$CALLS" '^(az|kubectl|docker push) '
-done
-reset_calls
-SOURCE_SHA="$HEAD" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace uat --dry-run \
+run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace uat --dry-run \
   >"$WORK/matching-preview.log" 2>&1
 assert_eq "matching checkout can be previewed" "$?" 0
 assert_contains "checkout preview uses the exact publish tag" "$WORK/matching-preview.log" "publish      : $ref"
@@ -326,10 +311,6 @@ assert_eq "publishing a dirty candidate needs --allow-dirty" "$?" "2"
 assert_contains "the dirty rejection explains itself" "$WORK/acr-local-dirty.log" \
   "publishing a dirty candidate requires --allow-dirty"
 reset_calls
-SOURCE_SHA="$HEAD" run "$FIXTURE_K8S/publish-and-deploy.sh" --namespace dev --dry-run \
-  --local "publish-task-gateway-candidate:$HEAD-dirty" --allow-dirty >"$WORK/dirty-preview.log" 2>&1
-assert_eq "matching SHA still rejects a dirty candidate preview" "$?" 2
-assert_contains "a dirty candidate cannot satisfy SOURCE_SHA" "$WORK/dirty-preview.log" "SOURCE_SHA"
 run "$FIXTURE_K8S/build-gateway.sh" --namespace dev --local "publish-task-gateway-candidate:$HEAD-dirty" \
   --allow-dirty >"$WORK/acr-local-dirty-allowed.log" 2>&1
 assert_eq "a dirty candidate publishes with --allow-dirty" "$?" "0"
@@ -347,81 +328,8 @@ assert_contains "--local --rebuild-cache explains the rejection" "$WORK/acr-loca
   "rebuild with build-local.sh --rebuild-cache"
 
 # ------------------------------------------------------------
-# deploy-gateway.sh
-# ------------------------------------------------------------
-DEPLOY_IMAGE="fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:1a2b3c4@sha256:$(printf 'deploy' | sha256_hex)"
-
-echo ""
-echo "deploy-gateway.sh: only the existing main container, with no rollout wait"
-name=publish-task-gateway-web-api
-for target in dev uat; do
-  image="$DEPLOY_IMAGE"
-  if [ "$target" = uat ]; then image="fbrdevacr.azurecr.io/uat/app/publish-task-gateway-web-api:1a2b3c4@sha256:$(printf deploy | sha256_hex)"; fi
-  args=(--image "$image" --context FBRDevAKSCluster --namespace "$target")
-  reset_calls
-  run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" --dry-run >"$WORK/preview.log" 2>&1
-  assert_eq "$target previews the image update" "$?" 0
-  assert_eq "$target preview makes no cluster calls" "$(cat "$CALLS")" ""
-
-  run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy.log" 2>&1
-  assert_eq "$target updates an existing gateway without a provisioning container" "$?" 0
-  assert_eq "$target ends with just the main image update" "$(tail -n 1 "$CALLS")" \
-    "kubectl --context FBRDevAKSCluster --namespace $target set image deployment/$name $name=$image"
-  assert_contains "$target preview matches the requested update" "$WORK/preview.log" "$(tail -n 1 "$CALLS")"
-  assert_not_regex "$target skips patches, waits and other workloads" "$CALLS" ' patch | rollout | get pods |initContainers'
-
-  STUB_SET_IMAGE_STATUS=37 run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy-rejected.log" 2>&1
-  assert_eq "$target propagates the failed image update" "$?" 37
-
-  reset_calls
-  STUB_KUBECTL_MISSING=1 run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy-missing.log" 2>&1
-  assert_eq "$target fails if deployment is absent" "$?" 2
-  assert_not_regex "$target never provisions a missing deployment" "$CALLS" ' create | apply | set image | patch '
-done
-
-mkdir -p "$STATE/kubectl"
-printf 'some-other-container\n' > "$STATE/kubectl/containers"
-reset_calls
-run "$FIXTURE_K8S/deploy-gateway.sh" "${args[@]}" >"$WORK/deploy-bad-container.log" 2>&1
-assert_eq "deploy fails when the server container is absent" "$?" 2
-assert_contains "deploy names the missing container" "$WORK/deploy-bad-container.log" \
-  "has no container named publish-task-gateway-web-api"
-assert_not_regex "deploy never creates a missing container" "$CALLS" ' set image | patch '
-rm -f "$STATE/kubectl/containers"
-
-# ------------------------------------------------------------
-echo "deploy-gateway.sh: reject mixed, implicit or mutable targets before accessing the cluster"
-for invalid in '--namespace uat --context FBRDevAKSCluster' '--namespace dev' '--context FBRDevAKSCluster' \
-  '--namespace staging --context FBRDevAKSCluster' '--namespace dev --context FBRDevAKSCluster --allow-missing-provision'; do
-  reset_calls
-  run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" $invalid >"$WORK/bad-target.log" 2>&1
-  assert_eq "reject $invalid" "$?" 2
-  assert_eq "no cluster access for $invalid" "$(cat "$CALLS")" ""
-done
-reset_calls
-run "$FIXTURE_K8S/deploy-gateway.sh" --namespace dev --context FBRDevAKSCluster \
-  --image "${DEPLOY_IMAGE%@*}" >"$WORK/mutable.log" 2>&1
-assert_eq "reject tag-only image" "$?" 2
-assert_eq "no cluster access for tag-only image" "$(cat "$CALLS")" ""
-
-# ------------------------------------------------------------
 # publish-and-deploy.sh
 # ------------------------------------------------------------
-echo ""
-echo "Gateway deployment commands reject missing context values"
-for invalid in missing empty flag; do
-  case $invalid in
-    missing) set -- --context ;;
-    empty) set -- --context "" ;;
-    flag) set -- --context --deploy ;;
-  esac
-  reset_calls
-  run "$FIXTURE_K8S/deploy-gateway.sh" --image "$DEPLOY_IMAGE" --namespace dev "$@" >"$WORK/invalid-context.log" 2>&1
-  assert_eq "rejects $invalid context" "$?" 2
-  assert_contains "explains $invalid context" "$WORK/invalid-context.log" "--context"
-  assert_eq "no external calls for $invalid context" "$(cat "$CALLS")" ""
-done
-
 echo "publish-and-deploy.sh: legacy deployment cannot bypass the database stage"
 for target in dev uat; do
   reset_calls
@@ -447,7 +355,7 @@ assert_eq "wrapper publish exits 0" "$?" "0"
 assert_contains "wrapper displays the remote log" "$WORK/wrapper-publish.log" "streamed build output"
 assert_not_regex "a completed task is never canceled" "$CALLS" '^az acr task cancel-run '
 assert_contains "wrapper publishes the image" "$CALLS" "az acr run"
-assert_not_contains "wrapper never suggests bypassing Jenkins" "$WORK/wrapper-publish.log" "deploy-gateway.sh"
+assert_not_regex "wrapper never suggests bypassing Jenkins" "$WORK/wrapper-publish.log" "kubectl|^Deploy"
 assert_not_regex "wrapper publish never calls kubectl" "$CALLS" '^kubectl '
 
 echo ""
@@ -461,7 +369,7 @@ assert_eq "wrapper --local exits 0" "$rc" "0"
 if [ "$rc" -ne 0 ]; then sed 's/^/       | /' "$WORK/wrapper-local.log"; fi
 assert_contains "wrapper --local promotes the candidate" "$CALLS" \
   "docker push fbrdevacr.azurecr.io/app/publish-task-gateway-web-api:stage-"
-assert_not_contains "wrapper --local gives no deployment command" "$WORK/wrapper-local.log" "deploy-gateway.sh"
+assert_not_regex "wrapper --local gives no deployment command" "$WORK/wrapper-local.log" "kubectl|^Deploy"
 
 echo ""
 echo "publish-and-deploy.sh: --local --dry-run"

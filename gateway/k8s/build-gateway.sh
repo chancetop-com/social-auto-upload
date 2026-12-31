@@ -28,11 +28,6 @@ if [ -z "$REPO_ROOT" ]; then
   exit 2
 fi
 
-# Jenkins captures the exact published reference while keeping progress visible.
-if [ "${GATEWAY_PRINT_PUBLISHED_IMAGE:-0}" = 1 ]; then
-  exec 3>&1 1>&2
-fi
-
 if [ ! -f "$SCRIPT_DIR/lib/build-cache.sh" ]; then
   echo "build-gateway: missing helper $SCRIPT_DIR/lib/build-cache.sh" >&2
   exit 2
@@ -134,6 +129,3 @@ if [[ ! "$PUBLISHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 echo "Published ${ACR_IMAGE}@$PUBLISHED_DIGEST"
-if [ "${GATEWAY_PRINT_PUBLISHED_IMAGE:-0}" = 1 ]; then
-  printf '%s@%s\n' "$ACR_IMAGE" "$PUBLISHED_DIGEST" >&3
-fi

@@ -7,8 +7,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
 COPY pyproject.toml requirements.lock ./
 RUN python -m venv /opt/gateway \
- && python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/requirements.txt \
- && /opt/gateway/bin/pip install --no-cache-dir -c requirements.lock -r /tmp/requirements.txt
+ && /opt/gateway/bin/pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.lock
 
 FROM ${DEPS_IMAGE} AS package
 WORKDIR /build

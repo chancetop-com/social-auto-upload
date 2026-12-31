@@ -6,8 +6,8 @@
 
 ## 确认旧实例退出和原会话恢复
 
-1. 查看目标环境 Deployment、Pod 事件和服务端点。常驻 1 个副本，允许临时增加 1 个，不允许可用副本降至 0。在各自允许的网络范围内核对新 Pod 的 8080 和 8081 均对 `GET /health-check` 返回 200。任一检查失败都会中断就绪，恢复后重新计算连续 10 秒。新 Pod 满足条件后旧 Pod 才开始退出。8081 仅在授权内网核对，禁止对公网开放。
-2. 在脱敏请求记录中按 Pod 区分流量。旧网关收到 SIGTERM 后，尚能接到的 `POST /publish-task/claim` 和 `POST /publish-task/start` 返回 503，已受理的响应继续送完。等待中的空轮询分批返回 `{"task":null}`，最多 50 批，批间约 100 毫秒，仍受原请求期限约束。Pod 退出宽限 45 秒，其中 HTTP 关闭预算 20 秒。若旧实例被强制终止或持续发新授权，暂停受影响的升级并核对在途任务。
+1. 查看目标环境 Deployment、Pod 事件和服务端点。常驻 1 个副本，允许临时增加 1 个，不允许可用副本降至 0。Kubernetes 只探测新 Pod 的 8080 `GET /health-check`。核对返回 200、连续就绪 10 秒后旧 Pod 才开始退出。另从授权内网检查 8081 的相同路径是否返回 200，禁止对公网开放。
+2. 在脱敏请求记录中按 Pod 区分流量。旧网关收到 SIGTERM 后，尚能接到的 `POST /publish-task/claim` 和 `POST /publish-task/start` 返回 503，已受理的响应继续送完。等待中的空轮询分批返回 `{"task":null}`，最多 50 批，批间约 100 毫秒，仍受原请求期限约束。Pod 使用 Kubernetes 默认的 30 秒退出宽限期，其中 HTTP 关闭预算 20 秒。若旧实例被强制终止或持续发新授权，暂停受影响的升级并核对在途任务。
 3. 对照新实例收到的轮询和上报，从内网查询 `GET /internal/sessions/{sessionId}`。同一进程换连接保留 `sessionId`，进程重启才使用新会话。核对 `mode=worker`、`online`、`lastContactAt`、`reportedAt`、版本、能力及空闲槽位。确认空闲节点继续长轮询。只有新鲜上报和可靠的在线索引才能作为下一批桌面升级的依据。不要把旧时间戳当作当前在线证明。
 4. 对已有在途任务从内网查询 `GET /internal/occurrences/{workflowId}`，核对原期、会话、provider、profile、`leaseGrantId`、`claimedAt` 和 `resultDeadlineAt`。在已有请求中核对 `POST /publish-task/profile-lease/renew` 仍使用原会话、原期和原租约，返回 200 且 `expiresAt` 前移。领取时的 `leaseExpiresAt` 仅代表初始窗口。默认每 300 秒续期，有效期 900 秒。没有在途任务时记录该项未观察到，不为验证创建发布任务。
 5. 若旧节点续期收到 409 或失去已确认的租约，停止其命令并核对原期。占用释放或到期后，其他合格会话只能按正常规则领取下一期。不得替原期重新领单或申请开始授权。

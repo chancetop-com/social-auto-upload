@@ -335,40 +335,8 @@ case "$tool" in
     ;;
 
   kubectl)
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --context|--namespace) shift 2 ;;
-        *) break ;;
-      esac
-    done
-    kubectl_containers() {
-      if [ -f "$STUB_STATE/kubectl/containers" ]; then
-        cat "$STUB_STATE/kubectl/containers"
-      else
-        printf 'publish-task-gateway-web-api\n'
-      fi
-    }
-    case "${1:-}" in
-      get)
-        if [ "${STUB_KUBECTL_MISSING:-0}" = 1 ]; then
-          echo "Error from server (NotFound): deployments.apps not found" >&2
-          exit 1
-        fi
-        case "$*" in
-          *initContainers*) printf 'wait-for-postgres\nwait-for-redis\n' ;;
-          *jsonpath*) kubectl_containers ;;
-          *) echo "deployment/publish-task-gateway-web-api" ;;
-        esac
-        ;;
-      set)
-        [[ "$2" = image && $# -eq 4 && "$4" = publish-task-gateway-web-api=* ]] || exit 2
-        exit "${STUB_SET_IMAGE_STATUS:-0}"
-        ;;
-      *)
-        echo "stub kubectl: unsupported command: ${1:-}" >&2
-        exit 2
-        ;;
-    esac
+    echo "manual publication must never access a cluster" >&2
+    exit 2
     ;;
 
   *)

@@ -55,7 +55,11 @@ def main():
         downgrade(dsn, args.revision)
         return
     if args.command == "migrate":
-        migrate(dsn)
+        try:
+            migrate(dsn)
+        except Exception as exc:
+            # Driver messages can echo the connection string into the job log.
+            raise SystemExit(f"Gateway migration failed ({type(exc).__name__})") from None
         return
 
     family = socket.AF_INET6 if ":" in args.host else socket.AF_INET

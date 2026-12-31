@@ -64,7 +64,7 @@ async def retiring_gateway(tls, source=None):
                         pass
                     await asyncio.sleep(.03)
             yield urls[0], client
-        await asyncio.to_thread(child.join, 45)
+        await asyncio.to_thread(child.join, 30)
         assert child.exitcode in (0, -signal.SIGTERM)
     finally:
         if child.is_alive():
