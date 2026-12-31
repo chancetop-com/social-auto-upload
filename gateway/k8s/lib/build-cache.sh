@@ -3,13 +3,10 @@
 # Shared build-cache constants, digest, and validation helpers for the
 # publish-task-gateway-web-api image.
 #
-# Sourced as a library by gateway/k8s/build-local.sh,
-# gateway/k8s/build-gateway.sh and gateway/k8s/publish-and-deploy.sh, or
-# executed directly as a CLI:
+# Sourced by gateway/k8s/build-local.sh or executed directly as a CLI:
 #
 #   ./gateway/k8s/lib/build-cache.sh deps-hash [--repo DIR]
 #   ./gateway/k8s/lib/build-cache.sh deps-tag [--repo DIR] [--platform OS/ARCH]
-#   ./gateway/k8s/lib/build-cache.sh acr-host [--offline]
 #   ./gateway/k8s/lib/build-cache.sh python-pin [--repo DIR]
 #   ./gateway/k8s/lib/build-cache.sh python-image [--repo DIR]
 #   ./gateway/k8s/lib/build-cache.sh gateway-version [--repo DIR]
@@ -22,19 +19,6 @@
 #   1  missing required build input or invalid metadata
 #   2  usage error, non-git repository, dirty worktree without --allow-dirty
 # ============================================================
-
-# Centralized ACR and local repository names. The dependency cache lives in a
-# separate ACR repository so per-repository retention policies never evict it
-# while an application image still references it.
-BUILD_CACHE_ACR_NAME_DEFAULT="FBRDevAcr"
-BUILD_CACHE_ACR_HOST_DEFAULT="fbrdevacr.azurecr.io"
-build_cache_gateway_repository() {
-  case "$1" in
-    dev) echo "app/publish-task-gateway-web-api" ;;
-    uat) echo "uat/app/publish-task-gateway-web-api" ;;
-    *) echo "Specify --namespace dev or --namespace uat." >&2; return 2 ;;
-  esac
-}
 
 BUILD_CACHE_LOCAL_APP_REPO="publish-task-gateway-candidate"
 BUILD_CACHE_LOCAL_DEPS_REPO="publish-task-gateway-deps"
@@ -54,7 +38,6 @@ BUILD_CACHE_REQUIRED_INPUTS=(
   gateway/sau_gateway/alembic/env.py
   gateway/sau_gateway/alembic/script.py.mako
   gateway/k8s/Dockerfile
-  gateway/k8s/build-app.yaml
 )
 
 _build_cache_default_repo_root() {
@@ -236,7 +219,7 @@ dockerignore=$dockerignore"
   printf '%s\n' "${digest:0:16}"
 }
 
-# Print the dependency cache tag shared by local builds and ACR publishes:
+# Print the local dependency cache tag:
 # <deps-hash>-<platform>. The platform suffix is part of the tag so a cache
 # image built for one architecture can never be reused for another.
 build_cache_deps_tag() {
@@ -247,84 +230,10 @@ build_cache_deps_tag() {
   printf '%s-%s\n' "$hash" "${platform//\//-}"
 }
 
-# Print the ACR login server: BUILD_ACR_HOST when set, the default host for the
-# default registry, otherwise the registry's own login server. With --offline,
-# a non-default registry without BUILD_ACR_HOST prints a placeholder instead of
-# calling Azure, so --dry-run never reaches the network.
-build_cache_acr_host() {
-  local offline=0 arg name host
-  for arg in "$@"; do
-    case "$arg" in
-      --offline) offline=1 ;;
-      *)
-        echo "build-cache: unknown acr-host argument: $arg" >&2
-        return 2
-        ;;
-    esac
-  done
-  name="${BUILD_ACR:-$BUILD_CACHE_ACR_NAME_DEFAULT}"
-  host="${BUILD_ACR_HOST:-}"
-  if [ -z "$host" ]; then
-    if [ "$name" = "$BUILD_CACHE_ACR_NAME_DEFAULT" ]; then
-      host="$BUILD_CACHE_ACR_HOST_DEFAULT"
-    elif [ "$offline" = 1 ]; then
-      host="<login server for $name>"
-    else
-      host="$(az acr show --name "$name" --query loginServer --output tsv)" || return $?
-    fi
-  fi
-  printf '%s\n' "$host"
-}
-
-# Print "<revision> <worktree-state> <image-id>" from a locally built candidate image's
-# OCI labels. Fails when the image is missing, or when either label is absent
-# or invalid (for example an image built outside build-local.sh): an unknown
-# worktree state must never be treated as clean, because publishing a dirty
-# candidate would overwrite :latest.
-build_cache_local_image_meta() {
-  local image="${1:-}"
-  local image_id revision state
-  if [ -z "$image" ]; then
-    echo "build-cache: no local image given" >&2
-    return 2
-  fi
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
-    echo "build-cache: local image not found: $image" >&2
-    return 2
-  fi
-  image_id="$(docker image inspect --format '{{.Id}}' "$image")"
-  revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
-  state="$(docker image inspect --format '{{index .Config.Labels "io.publish-task-gateway.worktree"}}' "$image")"
-  [ "$revision" = "<no value>" ] && revision=""
-  [ "$state" = "<no value>" ] && state=""
-  if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "build-cache: cannot identify $image by image ID" >&2
-    return 2
-  fi
-  if [[ ! "$revision" =~ ^[0-9a-f]{40}$ && ! "$revision" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "build-cache: $image carries no valid source revision label; build it with build-local.sh" >&2
-    return 2
-  fi
-  if [ "$state" != clean ] && [ "$state" != dirty ]; then
-    echo "build-cache: $image carries no worktree label; build it with build-local.sh" >&2
-    return 2
-  fi
-  printf '%s %s %s\n' "$revision" "$state" "$image_id"
-}
-
 build_cache_validate_tag_syntax() {
   local tag="$1"
   if [[ ! "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
     echo "build-cache: invalid image tag: $tag" >&2
-    return 2
-  fi
-}
-
-build_cache_validate_publish_tag() {
-  local tag="$1" state="$2"
-  build_cache_validate_tag_syntax "$tag" || return $?
-  if [ "$state" = dirty ] && [ "$tag" = latest ]; then
-    echo "build-cache: a dirty build cannot be published as latest" >&2
     return 2
   fi
 }
@@ -440,115 +349,17 @@ build_cache_check_worktree() {
   printf 'dirty\n'
 }
 
-# Both entry points consume these same options. Only the preview wrapper
-# accepts --dry-run, and it always delegates publication to build-gateway.
-build_cache_publish_options() {
-  local script=$1 command=${1##*/}
-  command=${command%.sh}
-  shift
-  DRY_RUN=0
-  ALLOW_DIRTY=0
-  REBUILD_CACHE=0
-  LOCAL_MODE=0
-  LOCAL_IMAGE=""
-  GIT_TAG=""
-  NAMESPACE=""
-  EXPLICIT_TAG=0
-  PLATFORM="${DOCKER_DEFAULT_PLATFORM:-$BUILD_CACHE_DEFAULT_PLATFORM}"
-
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --namespace|--local|--platform)
-        [[ -n ${2:-} && $2 != -* ]] || { echo "$command: $1 needs a value" >&2; return 2; }
-        case "$1" in
-          --namespace) NAMESPACE="$2" ;;
-          --local) LOCAL_MODE=1; LOCAL_IMAGE="$2" ;;
-          --platform) PLATFORM="$2" ;;
-        esac
-        shift ;;
-      --allow-dirty) ALLOW_DIRTY=1 ;;
-      --rebuild-cache) REBUILD_CACHE=1 ;;
-      --dry-run)
-        if [ "$command" != publish-and-deploy ]; then
-          echo "$command: unknown argument: $1" >&2
-          return 2
-        fi
-        DRY_RUN=1 ;;
-      --deploy|--context|--container|--timeout)
-        echo "Deployment now requires the Jenkins gateway job and its database stage." >&2
-        return 2 ;;
-      -h|--help)
-        sed -n '2,${/^#/!q;p;}' "$script" | sed 's/^# \{0,1\}//'
-        exit 0 ;;
-      -*)
-        echo "$command: unknown argument: $1" >&2
-        return 2 ;;
-      *)
-        if [ "$EXPLICIT_TAG" = 1 ]; then
-          echo "$command: multiple image tags specified ($GIT_TAG and $1)" >&2
-          return 2
-        fi
-        GIT_TAG="$1"
-        EXPLICIT_TAG=1 ;;
-    esac
-    shift
-  done
-  if [ "$LOCAL_MODE" = 1 ] && [ "$REBUILD_CACHE" = 1 ]; then
-    echo "$command: --rebuild-cache has no effect with --local; rebuild with build-local.sh --rebuild-cache" >&2
-    return 2
-  fi
-  if [ "$command" = publish-and-deploy ] && [ "$LOCAL_MODE" = 1 ] && [ "$EXPLICIT_TAG" = 1 ]; then
-    echo "$command: an explicit tag cannot be combined with --local" >&2
-    return 2
-  fi
-}
-
-# A local image may have been built outside this checkout. Keep its full
-# recorded commit. For a checkout, let Git disambiguate the short tag.
-build_cache_source_tag() {
-  local repo_root="$1" commit="$2" state="$3" local_image="${4:-0}" tag
-  tag="$commit"
-  if [ "$local_image" = 0 ]; then
-    tag="$(git -C "$repo_root" rev-parse --short=7 "$commit")" || return 2
-  fi
-  if [ "$state" = dirty ]; then tag="$tag-dirty"; fi
-  printf '%s\n' "$tag"
-}
-
-# Preview and publish use the same checkout or local image.
-# Print commit, state, publish tag and optional local image ID.
-build_cache_publish_source() {
-  local repo="$1" image="$2" allow_dirty="$3" tag="$4"
-  local commit state meta image_id="" local_mode=0
-  if [ -n "$image" ]; then
-    local_mode=1
-    meta="$(build_cache_local_image_meta "$image")" || return $?
-    read -r commit state image_id <<< "$meta"
-    if [ "$state" = dirty ] && [ "$allow_dirty" != 1 ]; then
-      echo "build-cache: publishing a dirty candidate requires --allow-dirty" >&2
-      return 2
-    fi
-  else
-    commit="$(git -C "$repo" rev-parse HEAD)" || return 2
-    state="$(build_cache_check_worktree "$repo" "$allow_dirty")" || return $?
-  fi
-  if [ -z "$tag" ]; then
-    tag="$(build_cache_source_tag "$repo" "$commit" "$state" "$local_mode")" || return $?
-  fi
-  build_cache_validate_publish_tag "$tag" "$state" || return $?
-  printf '%s %s %s %s\n' "$commit" "$state" "$tag" "$image_id"
-}
-
 build_cache_default_tag() {
   local repo_root="${1:-$(_build_cache_default_repo_root)}"
   local allow_dirty="${2:-0}"
-  local commit state
-  commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null)" || {
+  local tag state
+  tag="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null)" || {
     echo "build-cache: not inside a git work tree: $repo_root" >&2
     return 2
   }
   state="$(build_cache_check_worktree "$repo_root" "$allow_dirty")" || return $?
-  build_cache_source_tag "$repo_root" "$commit" "$state"
+  if [ "$state" = dirty ]; then tag="$tag-dirty"; fi
+  printf '%s\n' "$tag"
 }
 
 build_cache_usage() {
@@ -558,7 +369,7 @@ build_cache_usage() {
 build_cache_cli() {
   local command="${1:-}"
   shift || true
-  local repo_root platform_arg="" repo_set=0 allow_dirty=0 offline=0 arg
+  local repo_root platform_arg="" repo_set=0 allow_dirty=0 arg
   while [ $# -gt 0 ]; do
     arg="$1"
     case "$arg" in
@@ -575,9 +386,6 @@ build_cache_cli() {
         ;;
       --allow-dirty)
         allow_dirty=1
-        ;;
-      --offline)
-        offline=1
         ;;
       -h|--help)
         build_cache_usage
@@ -597,13 +405,6 @@ build_cache_cli() {
   case "$command" in
     deps-hash) build_cache_deps_hash "$repo_root" ;;
     deps-tag) build_cache_deps_tag "$repo_root" "$platform_arg" ;;
-    acr-host)
-      if [ "$offline" -eq 1 ]; then
-        build_cache_acr_host --offline
-      else
-        build_cache_acr_host
-      fi
-      ;;
     python-pin) build_cache_python_pin "$repo_root" ;;
     python-image) build_cache_python_image "$repo_root" ;;
     gateway-version) build_cache_gateway_version "$repo_root" ;;

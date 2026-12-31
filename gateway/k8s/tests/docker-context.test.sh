@@ -36,7 +36,7 @@ cat > "$CASES" <<'CASES'
 yes pyproject.toml
 yes requirements.lock
 yes k8s/Dockerfile
-yes k8s/build-app.yaml
+no k8s/jenkins/Dockerfile
 yes sau_gateway/__init__.py
 yes sau_gateway/app.py
 yes sau_gateway/alembic/env.py

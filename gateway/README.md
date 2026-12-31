@@ -139,12 +139,10 @@ For the replacement drill, supply a disposable loopback PostgreSQL database (`GA
 
 From the paired SAU source checkout, build the Gateway candidate with `./gateway/k8s/build-local.sh --platform linux/amd64`. The non-root container entrypoint accepts `migrate` or `serve` (default), serves both ports (8080 and 8081) from one process, and accepts SIGTERM. Idle claims return an empty response during drain. The default 30-second Pod termination grace period includes a 20-second HTTP shutdown budget and time for cleanup.
 
-See [the gateway release guide](k8s/README.md) for local builds, independent DEV and UAT jobs and verified manual recovery. The Jenkins build uses a [fixed Dockerfile](k8s/jenkins/Dockerfile) and installs locked wheels offline. Each job publishes a short Git tag and `latest`, runs the migration, then requests the short tag for the main container. Only port 8080 is probed for readiness. Check port 8081 separately on the private network.
+See [the gateway release guide](k8s/README.md) for local builds, independent DEV and UAT jobs and verified manual recovery. Use **Build Now** in the target Jenkins job. Jenkins prepares the locked wheels and calls `az acr build` to install them offline in the [runtime image](k8s/jenkins/Dockerfile). Each job publishes a short Git tag and `latest`, runs the migration, then requests the short tag for the main container. Only port 8080 is probed for readiness. Check port 8081 separately on the private network.
 
 ```sh
 ./gateway/k8s/build-local.sh                       # local candidate image + provenance
-./gateway/k8s/publish-and-deploy.sh --namespace dev --dry-run
-./gateway/k8s/publish-and-deploy.sh --namespace uat --dry-run
 ```
 
 The built-image test requires Docker Desktop, OpenSSL, the Gateway test dependencies and a disposable PostgreSQL administrator that can create databases and roles. Set `GATEWAY_TEST_DATABASE_URL` to that admin's local URL. `GATEWAY_TEST_PG_HOST` and `GATEWAY_TEST_PG_PORT` can override the PostgreSQL address visible inside Docker (defaults to `host.docker.internal` and the admin URL port). Run `GATEWAY_TEST_IMAGE="publish-task-gateway-candidate:$(git rev-parse HEAD)" python -m pytest -q gateway/tests/test_linux_image.py`. The test migrates a fresh database twice as its non-superuser owner, probes readiness, sends desktop requests through a temporary loopback TLS terminator, disconnects and stops active long polls, restarts the container, and checks the durable self-check receipt.

@@ -1,4 +1,4 @@
-# ACR builds all stages together. Local builds may supply a cached deps target.
+# Local builds may reuse a cached deps stage. Jenkins uses k8s/jenkins/Dockerfile.
 ARG PYTHON_IMAGE=python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
 ARG DEPS_IMAGE=deps
 

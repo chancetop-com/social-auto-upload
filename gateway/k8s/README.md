@@ -27,7 +27,7 @@
 点击所选任务的 **Build Now**，无需填写参数。同一任务串行，后一次开始时重新检出分支。记录 Jenkins 构建号、应用提交、镜像标签和实际服务版本。
 
 1. Jenkins 在干净的 `source` 检出目录内运行 `bash gateway/k8s/jenkins/build.sh "$WORKSPACE/image"`。[打包脚本](jenkins/build.sh)将网关及[锁定的运行依赖](../requirements.lock)制成 wheel，在 `$WORKSPACE/gateway-venv` 从这些 wheel 离线安装迁移命令。每次重建的 `image` 只含 [Dockerfile](jenkins/Dockerfile) 和 `wheelhouse/`。
-2. FBR 用 `az acr build` 构建镜像，离线安装同一套 wheel，执行一次 `pip check`。每次发布应用短提交号和 `latest` 两个标签。短号来自本次检出的应用提交，使用 `git rev-parse --short=7`。
+2. Jenkins 对该目录调用 `az acr build`。Azure 容器注册表（ACR）按 Dockerfile 离线安装同一套 wheel，执行一次 `pip check` 并生成运行镜像。每次发布应用短提交号和 `latest` 两个标签。短号来自本次检出的应用提交，使用 `git rev-parse --short=7`。
 3. 仅在 `db-migration` 阶段将上述 Secret Text 绑定为 `GATEWAY_DATABASE_URL`，直接运行 `"$WORKSPACE/gateway-venv/bin/publish-task-gateway-web-api" migrate`。DEV、UAT 都可从已建空库开始，也可升级已有表。迁移失败时任务停止，线上镜像保持不变。此时镜像仓库的标签可能已经更新。
 4. Jenkins 用现有服务账号执行 `kubectl set image`，只改本命名空间已有 Deployment 的同名主容器，使用短提交号标签。命令成功只说明更新已提交，任务不等待滚动结束。下一轮可以马上开始。中间版本可能从未接到流量，不能直接当作恢复目标。
 
@@ -67,15 +67,17 @@ kubectl --context FBRDevAKSCluster --namespace "$ns" set image deployment/publis
 
 Jenkins 使用 Linux x86_64、Bash、curl、tar、gzip 和 sha256sum。节点可以没有 pip、编译器、uv 或 Python 3.11。[脚本](jenkins/build.sh)优先使用已安装的 uv 0.11.32 和 Python 3.11。缺少工具时在 `$WORKSPACE/gateway-tools` 校验并解压 [uv 发行包](https://github.com/astral-sh/uv/releases/tag/0.11.32)，再由 uv 安装受管的 Python 3.11.15。首次打包需要访问工具发行源和 Python 包源。构建依赖单列在 [tools.lock](jenkins/tools.lock)，运行依赖以 [pyproject.toml](../pyproject.toml) 为准，更新时在 Linux 构建环境按 [requirements.lock](../requirements.lock) 顶部的命令重新生成并审阅。
 
-仓库根目录的 `gateway/k8s/build-local.sh` 只构建本地候选。独立工具 `build-gateway.sh` 和 `publish-and-deploy.sh` 要求显式指定环境，只发布镜像，不迁移或更新集群。以下命令使用本地替身或离线预览。
+在仓库根目录运行 [`./gateway/k8s/build-local.sh`](build-local.sh)，只生成本地候选镜像和 `gateway/k8s/BUILD_PROVENANCE.json`。DEV 和 UAT 统一通过对应 Jenkins 任务的 **Build Now** 发布。任务重新检出应用分支并准备 wheel，不读取本地候选镜像。
+
+以下检查在本机运行，使用模拟的 Docker 命令或直接检查构建配置。
 
 ```sh
 bash gateway/k8s/tests/cache-layers.test.sh
 bash gateway/k8s/tests/pipeline.test.sh
 bash gateway/k8s/tests/runtime-contract.test.sh
-bash gateway/k8s/publish-and-deploy.sh --namespace dev --dry-run
-bash gateway/k8s/publish-and-deploy.sh --namespace uat --dry-run
 ```
+
+另可在本机 Docker 可用时运行 `bash gateway/k8s/tests/docker-context.test.sh`，验证构建上下文只包含所需文件。
 
 在预装上述版本 uv 和 Python 3.11 的 Linux x86_64 主机上，将 `OFFLINE_WHEELS` 指向包含两份锁文件所列原始 wheel 的绝对目录。数据库测试只使用本机一次性 PostgreSQL。将 `GATEWAY_RELEASE_TEST_DATABASE_URL` 设为其 `127.0.0.1` 的 `postgres` 库连接串，测试会创建和清理临时库及角色。可将 `GATEWAY_RELEASE_TEST_CLI` 指向已打包 CLI 的绝对路径，未设置时测试源码入口。
 

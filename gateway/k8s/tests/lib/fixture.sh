@@ -20,12 +20,8 @@ GATEWAY_FIXTURE_FILES=(
   gateway/sau_gateway/alembic/script.py.mako
   gateway/sau_gateway/alembic/versions/__init__.py
   gateway/k8s/Dockerfile
-  gateway/k8s/build-app.yaml
   gateway/k8s/build-local.sh
-  gateway/k8s/build-gateway.sh
-  gateway/k8s/publish-and-deploy.sh
   gateway/k8s/lib/build-cache.sh
-  gateway/k8s/lib/acr-run.sh
   gateway/k8s/lib/json.sh
 )
 
@@ -47,8 +43,6 @@ setup_gateway_fixture_repo() {
   done
   chmod +x \
     "$dest/gateway/k8s/build-local.sh" \
-    "$dest/gateway/k8s/build-gateway.sh" \
-    "$dest/gateway/k8s/publish-and-deploy.sh" \
     "$dest/gateway/k8s/lib/build-cache.sh" \
     "$dest/gateway/k8s/lib/json.sh"
 

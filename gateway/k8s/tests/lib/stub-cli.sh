@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# Stateful, offline stubs for docker, az and kubectl used by
+# Offline Docker double and guards against az and kubectl for
 # gateway/k8s/tests/pipeline.test.sh.
 #
 # Wrappers pass the tool name as the first argument. All calls are appended to
@@ -14,7 +14,7 @@ shift || true
 
 : "${STUB_CALLS:?set STUB_CALLS}"
 : "${STUB_STATE:?set STUB_STATE}"
-mkdir -p "$STUB_STATE/images" "$STUB_STATE/acr"
+mkdir -p "$STUB_STATE/images"
 
 printf '%s %s\n' "$tool" "$*" >> "$STUB_CALLS"
 
@@ -61,12 +61,10 @@ find_image_dir() {
 }
 
 save_image() {
-  local tag="$1" id="$2" revision="${3:-}" worktree="${4:-}" dir
+  local tag="$1" id="$2" dir
   dir="$(image_dir "$tag")"
   mkdir -p "$dir"
   printf '%s\n' "$id" > "$dir/id"
-  if [ -n "$revision" ]; then printf '%s\n' "$revision" > "$dir/revision"; fi
-  if [ -n "$worktree" ]; then printf '%s\n' "$worktree" > "$dir/worktree"; fi
   return 0
 }
 
@@ -82,24 +80,14 @@ case "$tool" in
         [ "${DOCKER_BUILDKIT:-}" = 0 ] || { echo "expected classic builder" >&2; exit 1; }
         tag=""
         iid=""
-        revision=""
-        worktree=""
         file=""
         context=""
         while [ $# -gt 0 ]; do
           case "$1" in
             --tag) tag="$2"; shift 2 ;;
             --iidfile) iid="$2"; shift 2 ;;
-            --build-arg|--target) shift 2 ;;
+            --build-arg|--target|--label|--platform) shift 2 ;;
             --file) file="$2"; shift 2 ;;
-            --label)
-              case "$2" in
-                org.opencontainers.image.revision=*) revision="${2#*=}" ;;
-                io.publish-task-gateway.worktree=*) worktree="${2#*=}" ;;
-              esac
-              shift 2
-              ;;
-            --platform) shift 2 ;;
             --no-cache|--pull) shift ;;
             -*)
               echo "stub docker: unknown build flag: $1" >&2
@@ -123,7 +111,7 @@ case "$tool" in
         [ -f "$context/pyproject.toml" ] ||
           { echo "stub docker: context has no pyproject.toml: $context" >&2; exit 2; }
         id="sha256:$(hash_str "$tag")"
-        save_image "$tag" "$id" "$revision" "$worktree"
+        save_image "$tag" "$id"
         [ -n "$iid" ] && printf '%s\n' "$id" > "$iid"
         echo "Successfully built $id"
         ;;
@@ -148,12 +136,6 @@ case "$tool" in
               '{{.Id}}') cat "$dir/id" ;;
               '{{.Architecture}}') echo "amd64" ;;
               '{{.Os}}') echo "linux" ;;
-              *'org.opencontainers.image.revision'*)
-                if [ -f "$dir/revision" ]; then cat "$dir/revision"; else echo "<no value>"; fi
-                ;;
-              *'io.publish-task-gateway.worktree'*)
-                if [ -f "$dir/worktree" ]; then cat "$dir/worktree"; else echo "<no value>"; fi
-                ;;
               *) cat "$dir/id" ;;
             esac
             ;;
@@ -178,165 +160,12 @@ case "$tool" in
         dstdir="$(image_dir "$dst")"
         mkdir -p "$dstdir"
         cp "$srcdir/id" "$dstdir/id"
-        if [ -f "$srcdir/revision" ]; then cp "$srcdir/revision" "$dstdir/revision"; fi
-        if [ -f "$srcdir/worktree" ]; then cp "$srcdir/worktree" "$dstdir/worktree"; fi
-        ;;
-      push)
-        image="$1"
-        tag="${image##*:}"
-        printf '%s: digest: sha256:%s size: 100\n' "$tag" "$(hash_str "$image")"
-        ;;
-      buildx)
-        sub="${1:-}"
-        shift || true
-        if [ "$sub" != "imagetools" ]; then
-          echo "stub docker: unsupported buildx subcommand: $sub" >&2
-          exit 2
-        fi
-        sub="${1:-}"
-        shift || true
-        if [ "$sub" != "create" ]; then
-          echo "stub docker: unsupported imagetools subcommand: $sub" >&2
-          exit 2
-        fi
-        tags=()
-        source_ref=""
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --tag) tags+=("$2"); shift 2 ;;
-            --prefer-index=false) shift ;;
-            *) source_ref="$1"; shift ;;
-          esac
-        done
-        id="${source_ref##*@}"
-        for tag in ${tags[@]+"${tags[@]}"}; do
-          save_image "$tag" "$id"
-        done
         ;;
       *)
         echo "stub docker: unsupported command: $cmd" >&2
         exit 2
         ;;
     esac
-    ;;
-
-  az)
-    cmd="${1:-}"
-    sub="${2:-}"
-    shift 2 || true
-    case "$cmd $sub" in
-      "acr login")
-        exit 0
-        ;;
-      "acr show")
-        echo "fbrdevacr.azurecr.io"
-        ;;
-      "acr repository")
-        action="${1:-}"
-        shift || true
-        image=""
-        repository=""
-        query=""
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --image) image="$2"; shift 2 ;;
-            --repository) repository="$2"; shift 2 ;;
-            --query) query="$2"; shift 2 ;;
-            --name|--output) shift 2 ;;
-            *) shift ;;
-          esac
-        done
-        if [ "$action" = "${STUB_FAIL_ACR_QUERY:-}" ]; then
-          echo "ACR query failed: $action" >&2
-          exit 17
-        fi
-        file="$STUB_STATE/acr/${image%:*}/${image##*:}.digest"
-        case "$action" in
-          list|show-tags)
-            value=${query#"length([?@=='"}
-            value=${value%"'])"}
-            [ "$query" = "length([?@=='$value'])" ] || exit 2
-            if [ "$action" = list ]; then
-              if [ -d "$STUB_STATE/acr/$value" ]; then echo 1; else echo 0; fi
-            else
-              [ -d "$STUB_STATE/acr/$repository" ] || exit 1
-              if [ -f "$STUB_STATE/acr/$repository/$value.digest" ]; then echo 1; else echo 0; fi
-            fi
-            ;;
-          show)
-            if [ -f "$file" ]; then
-              cat "$file"
-            else
-              echo "ERROR: the specified tag does not exist." >&2
-              exit 1
-            fi
-            ;;
-          untag)
-            rm -f "$file"
-            ;;
-          *)
-            echo "stub az: unsupported repository action: $action" >&2
-            exit 2
-            ;;
-        esac
-        ;;
-      "acr run")
-        file="" image="" context=""
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --set)
-              case "$2" in image=*) image="${2#image=}" ;; esac
-              shift 2 ;;
-            --registry|--platform|--query|--output|--timeout) shift 2 ;;
-            --file) file="$2"; shift 2 ;;
-            --no-wait) shift ;;
-            -*) echo "unexpected task flag: $1" >&2; exit 2 ;;
-            *) context="$1"; shift ;;
-          esac
-        done
-        [ -f "$context/$file" ] && [ -f "$context/pyproject.toml" ] && [ -n "$image" ] || exit 2
-        printf 'acr-build-context %s\n' "$(cd -- "$context" && pwd -P)" >> "$STUB_CALLS"
-        mkdir -p "$STUB_STATE/runs"
-        printf 'sha256:%s\n' "$(hash_str "$image")" > "$STUB_STATE/runs/test42"
-        echo 'WARNING: Queued a run with ID: test42' >&2
-        ;;
-      "acr task")
-        action="$1"
-        shift
-        run_id="" query=""
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --run-id) run_id="$2"; shift 2 ;;
-            --query) query="$2"; shift 2 ;;
-            --registry|--output) shift 2 ;;
-            *) exit 2 ;;
-          esac
-        done
-        [ "$run_id" = test42 ] || exit 2
-        case "$action" in
-          logs)
-            echo 'streamed build output'
-            if [ -n "${STUB_INTERRUPT_STATUS:-}" ]; then kill -INT 0; fi ;;
-          cancel-run) [ "${STUB_INTERRUPT_STATUS:-}" = Running ] || exit 2 ;;
-          show-run)
-            case "$query" in
-              status*) if [ -n "${STUB_TASK_FAIL:-}" ]; then echo Failed; else echo "${STUB_INTERRUPT_STATUS:-Succeeded}"; fi ;;
-              *outputImages*) if [ -n "${STUB_TASK_DIGEST:-}" ]; then echo "$STUB_TASK_DIGEST"; else cat "$STUB_STATE/runs/test42"; fi ;;
-              *) exit 2 ;;
-            esac ;;
-          *) exit 2 ;;
-        esac
-        ;;
-      *)
-        echo "stub az: unsupported command: $cmd $sub" >&2
-        exit 2
-        ;;
-    esac
-    ;;
-
-  kubectl)
-    echo "manual publication must never access a cluster" >&2
-    exit 2
     ;;
 
   *)

@@ -104,13 +104,6 @@ else
   no "deps-tag differs per platform (both [$tag_amd64])"
 fi
 
-# --- registry resolution ---
-assert_eq "acr-host defaults to the dev registry" "$("$HELPER" acr-host)" "fbrdevacr.azurecr.io"
-assert_eq "acr-host honours BUILD_ACR_HOST" \
-  "$(BUILD_ACR_HOST=registry.example.test "$HELPER" acr-host)" "registry.example.test"
-assert_eq "acr-host --offline names a non-default registry without calling az" \
-  "$(BUILD_ACR=otherregistry "$HELPER" acr-host --offline)" "<login server for otherregistry>"
-
 # --- pinned toolchain metadata ---
 expected_pin="$(grep -oE 'sha256:[0-9a-f]{64}' "$FIXTURE/gateway/k8s/Dockerfile" | head -n 1)"
 assert_eq "python-pin reports the pinned Python base digest" "$("$HELPER" python-pin --repo "$FIXTURE")" "$expected_pin"
@@ -144,17 +137,11 @@ assert_eq "default-tag appends -dirty when allowed" \
   "$("$HELPER" default-tag --repo "$FIXTURE" --allow-dirty)" "$FIXTURE_TAG-dirty"
 git -C "$FIXTURE" checkout -- gateway/sau_gateway/app.py
 
-# --- publish tag validation (sourced helper) ---
+# --- local image reference and platform validation ---
 # shellcheck source=lib/build-cache.sh
 . "$FIXTURE/gateway/k8s/lib/build-cache.sh"
-build_cache_validate_publish_tag latest dirty >/dev/null 2>&1
-assert_eq "a dirty build cannot publish latest" "$?" "2"
-build_cache_validate_publish_tag latest clean >/dev/null 2>&1
-assert_eq "a clean build may publish latest" "$?" "0"
-build_cache_validate_publish_tag 'bad tag' clean >/dev/null 2>&1
-assert_eq "invalid image tags are rejected" "$?" "2"
 build_cache_validate_tag_syntax latest >/dev/null 2>&1
-assert_eq "tag syntax ignores publish-only rules" "$?" "0"
+assert_eq "latest is a valid local tag" "$?" "0"
 build_cache_validate_tag_syntax 'bad tag' >/dev/null 2>&1
 assert_eq "tag syntax rejects invalid tags" "$?" "2"
 build_cache_validate_platform linux/arm64 >/dev/null 2>&1

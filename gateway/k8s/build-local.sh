@@ -20,7 +20,6 @@
 #   ./gateway/k8s/build-local.sh --rebuild-cache      # rebuild the dependency layer
 #   ./gateway/k8s/build-local.sh --platform linux/amd64
 #
-# For a separate manual publish use ./gateway/k8s/build-gateway.sh.
 # DEV and UAT deployments run in their respective Jenkins jobs.
 # ============================================================
 set -euo pipefail
@@ -231,5 +230,4 @@ echo "Image ID  : $IMAGE_ID"
 echo "Provenance: $PROVENANCE"
 echo ""
 echo "This script did not publish or deploy anything."
-echo "To publish this image separately, set TARGET_NAMESPACE to dev or uat."
-echo "  ./gateway/k8s/build-gateway.sh --namespace \"\${TARGET_NAMESPACE:?}\" --local $TAG"
+echo "For release use Build Now in the postiz-publish-task-gateway-web-api-dev or postiz-publish-task-gateway-web-api-uat Jenkins job."
